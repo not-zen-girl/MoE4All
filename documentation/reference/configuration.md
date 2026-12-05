@@ -103,6 +103,33 @@ Error: config `device.ctx`: expected a size/count like 8192, 256k or 50% (got "b
 
 ## `--set`
 
+### Pager 传输诊断 / Pager Transfer Diagnostics
+
+两个开关默认均为 `true`，相互独立，不改变 RAM 专家缓存预算或 GPU 的 LRU 所有权。
+Both switches default to `true` and are independent; neither changes the RAM cache budget or GPU LRU ownership.
+
+| 配置 / Setting | 控制内容 / Controls |
+| --- | --- |
+| `paging.host_dma` | 导入 RAM 专家缓存供 Vulkan 访问；关闭后无法通过该导入路径由 GPU 自取专家，改走 CPU 协助的直接或 staging 上传。Import RAM expert-cache buffers for Vulkan access; disabling it removes this GPU self-copy source and retains CPU-assisted direct/staged uploads. |
+| `paging.dedicated_transfer` | 可用时使用独立传输队列；关闭后，需提交的复制走主队列或既有直接上传路径，不关闭 GPU 的 CU 自复制。Use a dedicated transfer queue when available; disabling it retains main-queue/direct fallbacks and does not disable shader-based GPU self-copy. |
+
+保持其他参数、模型和输入相同，分别追加以下配置进行对比：
+Keep the model, input and other parameters identical and compare these configurations:
+
+```text
+--set paging.host_dma=true  --set paging.dedicated_transfer=true
+--set paging.host_dma=true  --set paging.dedicated_transfer=false
+--set paging.host_dma=false --set paging.dedicated_transfer=true
+--set paging.host_dma=false --set paging.dedicated_transfer=false
+```
+
+环境变量 `INFR_NO_HOST_DMA=1` 和 `INFR_NO_DEDICATED_TRANSFER=1` 分别关闭对应功能；CLI `--set` 优先。
+Environment variables `INFR_NO_HOST_DMA=1` and `INFR_NO_DEDICATED_TRANSFER=1` disable the respective features; CLI `--set` takes precedence.
+启动日志 `pager transfer policy` 显示请求值和实际是否创建独立队列；请求开启不代表设备一定支持。RAM 导入实际覆盖量仍查看 `host DMA import total` 日志。
+The startup `pager transfer policy` log reports requested settings and whether a dedicated queue was created; requested does not mean supported. Check `host DMA import total` for actual imported RAM coverage.
+
+### 通用用法 / General Usage
+
 大多数配置调节项没有专用标志。`--set <config.path>=<value>` 可访问全部调节项，并使用与 TOML 文件相同的路径语法：
 
 ```bash
@@ -151,9 +178,9 @@ infr run "$M" "hi" --set kv.type_k=q8_0 --set kv.type_v=q8_0
 
 **`[device]`** — 使用哪块 GPU（`dev`）、上下文大小（`ctx`）、预填充微批（`ubatch`、`ubatch_parallel`）、CPU `threads`，以及两个低层设备调节项（用于 iGPU 提交拆分器的 `submit_dispatches`，以及强制子组为 16 或 32 的 `subgroup_pref`）。
 
-`device.auto_profile` 可设为 `conservative`（默认）或 `aggressive`。未显式指定 RAM 预算或旧分页覆盖时，启动阶段将保守档的“当前可用 RAM - 3 GiB”、激进档的“总物理 RAM - 14 GiB”写入 `device.ram_budget`，之后按显式总进程预算路径处理。离散 GPU 默认 Prefill ubatch 分别从 2048/4096 行开始，并可因显存放置不足而下调；并发 ubatch 未单独指定时继承最终值，iGPU 使用独立的小批默认值。
+`device.auto_profile` 可设为 `conservative`（默认）或 `aggressive`。未显式指定 RAM 预算或旧分页覆盖时，启动阶段将保守档的“当前可用 RAM - 3 GiB”、激进档的“总物理 RAM - 13 GiB”写入 `device.ram_budget`，之后按显式总进程预算路径处理。离散 GPU 两档的 Prefill ubatch 都从 4096 行开始，并可因显存放置不足而下调；并发 ubatch 未单独指定时继承最终值，iGPU 使用独立的小批默认值。
 
-`device.vram_budget` / `INFR_VRAM_BUDGET` 限制后端的总设备内存占用：常驻权重、KV、运行时分配以及专家/稠密分页器都计入其中。`device.vram_reserve` / `INFR_VRAM_RESERVE` 还会在 Vulkan 内置的 256 MiB 安全保护之上额外保留相应的物理 VRAM。例如，`INFR_VRAM_BUDGET=23g` 和 `INFR_VRAM_RESERVE=512m` 表示严格的 23 GiB 进程上限加 512 MiB 额外物理余量。两者都未显式指定时，保守自动档在分配器 guard 外再留 768 MiB（合计约 1 GiB），激进档以“总显存 - 2 GiB”为进程上限，且仍受设备实时剩余量约束。任一显式值出现时走显式约束路径；统一 arena 仍以固定资源落地后的真实余量定容。
+`device.vram_budget` / `INFR_VRAM_BUDGET` 限制后端的总设备内存占用：常驻权重、KV、运行时分配以及专家/稠密分页器都计入其中。`device.vram_reserve` / `INFR_VRAM_RESERVE` 还会在 Vulkan 内置的 256 MiB 安全保护之上额外保留相应的物理 VRAM。例如，`INFR_VRAM_BUDGET=23g` 和 `INFR_VRAM_RESERVE=512m` 表示严格的 23 GiB 进程上限加 512 MiB 额外物理余量。两者都未显式指定时，保守自动档在分配器 guard 外再留 768 MiB（合计约 1 GiB），激进档直接使用扣除 guard 后的设备当前可用量。任一显式值出现时走显式约束路径；统一 arena 仍以固定资源落地后的真实余量定容，物理分配失败时会缩小 arena 或下调 Ubatch 后重新探测。
 
 **`[sampling]`** — `temp`（0 = 贪心）、`top_k`、`top_p`、`seed`、`max_new`、`ignore_eos`、`no_think`、`reasoning_effort`、`preserve_thinking`。`reasoning_effort` 和 `preserve_thinking` 没有 `INFR_*` 环境变量别名；省略它们即可保留内嵌聊天模板的默认值。
 
@@ -167,7 +194,7 @@ infr run "$M" "hi" --set kv.type_k=q8_0 --set kv.type_v=q8_0
 
 **`[kernels]`** — 两个与后端无关的图形状门控（`qkv_fuse`、`gated_rmsnorm`）以及每个后端的一个子节。其下的所有项都是内核**层级**覆盖：引擎会选择设备支持的最佳层级，而这些设置用于在二分定位正确性或性能问题时强制禁用某一层级。
 
-- **`[kernels.vulkan]`**（最大节，62 个键）：能力掩码（`coopmat`、`f16`、`i8_dot`、`coopmat_8x8`、`i8_coopmat`）、GEMM/GEMV 层级（`gemm_warp`、`mmq`、`mmv`、`mrow`、`moe_small_m`、`[kernels.vulkan.gemv]` 子表）、注意力（`flash_warp`、`flash_splits`、`flash_min_rows`、`pv_splits`）、DeltaNet（`dn_chunk_scan`、`dn_chunk`、`dn_split`）以及管线开关（`push_desc`、`pipeline_cache_disk`、`no_replay`、`no_vram_guard`、BDA 块上限）。注意：无论 `coopmat` 为何值，`f16 = false` 都会禁用 coopmat，与当前 `INFR_NO_F16` 的效果一致。
+- **`[kernels.vulkan]`**（最大节，63 个键）：能力掩码（`coopmat`、`f16`、`i8_dot`、`coopmat_8x8`、`i8_coopmat`）、GEMM/GEMV 层级（`gemm_warp`、`mmq`、`mmv`、`mrow`、`moe_small_m`、`[kernels.vulkan.gemv]` 子表）、注意力（`flash_warp`、`flash_splits`、`flash_min_rows`、`pv_splits`、`amdvlk_hd256_flash`）、DeltaNet（`dn_chunk_scan`、`dn_chunk`、`dn_split`）以及管线开关（`push_desc`、`pipeline_cache_disk`、`no_replay`、`no_vram_guard`、BDA 块上限）。注意：无论 `coopmat` 为何值，`f16 = false` 都会禁用 coopmat，与当前 `INFR_NO_F16` 的效果一致。`amdvlk_hd256_flash` 默认开启：AMD 专有驱动（amdvlk）上 hd256 prefill 走 bm16 融合 flash，LLPC 无法编译其全展开 IR，因此该内核同时构建展开版与 `-DNO_UNROLL` 版并按驱动选用；设为 `false` 时 hd256 prefill 退回 coopmat `nonfa` 层级（供仍会故障的驱动使用）。
 - **`[kernels.metal]`** — Apple 后端按 dtype 区分的原生/CMM/RT 内核家族，以及 `deltanet`、`moe` 和 `pipeline_cache`（将编译后的 `MTLComputePipelineState` 作为 `MTLBinaryArchive` 持久化到 `~/.cache/infr`，这样每次启动无需为每个内核重新运行驱动的 AIR → GPU-ISA 后端；MSL → AIR 前端不可缓存，仍会在每次启动时运行）。与 `kernels.cpu.reference` 一样，它没有 `INFR_*` 对应项。
 - **`[kernels.cpu]`** — `spin`（自旋池空闲上限）、`spinpool`、`repack_mb` 和 `reference`（位参考内核路径，没有也从未有过 `INFR_*` 对应项）。`repack_mb` 同样是兼容名称；其数值表示 MiB。
 

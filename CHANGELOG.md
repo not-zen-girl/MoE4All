@@ -6,6 +6,81 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Routed the MoE router (`ffn_gate_inp`) at prefill rows through the same tiled cooperative-matrix GEMM a dense `Op::Linear` of that shape takes, instead of the per-row GEMV that re-reads the whole router weight once per token, and added the missing bf16 A_GLOBAL warptiles so the tier is reachable for bf16 weights (the BN=64 twin covers the Qwen3.8 hyper-connection widths, `10240x320` / `320x10240`, which used to fall back to the legacy 64x64 bf16 GEMM). Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S (bf16 router + bf16 HC), paired `pp30000 --ctx 32768`: 1222.4 / 1217.5 → **1276.0 / 1272.4 t/s (+4.4%)**. Models whose router ships F32 and whose HC tensors are not bf16 keep the unchanged path — Qwen3.8-Flash-Next base measured 1565.8 → 1568.4 t/s (+0.2%, within noise). The logits buffer is padded to whole 64-row tiles only when the GEMM tier is chosen, so the GEMV route stays byte-identical.
+
+### Fixed
+
+- Made the hd256 fused flash-attention prefill kernel compile on the AMD proprietary driver instead of crashing it. `attn_flash_warp_hd256_bm16` faulted LLPC inside `vkCreateComputePipelines` (`0xc0000005` at `amdvlk64.dll+0x2b65705`) whenever it was handed the shader's FULLY-UNROLLED IR — reproducible on amdvlk 26.10.1 as the first full-attention layer of a ragged 4K prefill (4001 query rows). `[[unroll]]` is now a build variant: the kernel ships as the unrolled default plus a `-DNO_UNROLL` twin, and the recorder selects the twin on `VK_DRIVER_ID_AMD_PROPRIETARY` only, so RADV and every other driver keep the unrolled IR and the math and dispatch shape are identical in both. The tier is therefore enabled on amdvlk; `INFR_AMDVLK_HD256_FLASH=0` (`--set kernels.vulkan.amdvlk_hd256_flash=false`) still drops hd256 prefill back to the coopmat `attn_qk`/`softmax`/`attn_pv` tier for a driver that faults anyway. Measured on Qwen3.6-35B at 26.10.1: paired 4001-row runs 3824.4 vs 3767.4 t/s for non-FA, and in a fast-clock window 4001 / 8000 / 12001 rows ran 4643 / 4532 / 4062 against 3834 / 3646 / 3703 (+21% / +24% / +10%).
+
+## [1.0.2] - 2026-10-15
+
+### Added
+
+- Added an experimental Apple Silicon release package with a system-zsh Metal launcher for text run, single-slot serve, benchmark, and explicit MTP workflows; it has no Homebrew, Python, jq, or Rust runtime dependency.
+
+### Fixed
+
+- Made Windows managed-package updates stream progress, relaunch the replaced wizard, verify the reported engine version, and restore the previous installation if the new launcher fails.
+- Made Linux managed-package updates validate the replacement launcher and restart directly into the updated version after releasing updater resources.
+
+## [1.0.1] - 2026-10-15
+
+### Changed
+
+- Moved additive repeat, frequency, and presence penalties onto Vulkan where supported, avoiding the CPU logit round trip while retaining the existing fallback path.
+- Removed the Agent distribution and bundled plugin sources from the Engine repository; they are now maintained independently from the backend release.
+
+### Fixed
+
+- Unified resident Decode handling through eight simultaneous rows and reserved head-projection scratch before the Vulkan arena is frozen, preventing multi-slot Qwen3.6 35B allocation and execution regressions.
+- Routed raw Vulkan timeline-label controls through the resolved profiler configuration so per-backend settings no longer depend on process-global cached environment state.
+- Applied a single startup RAM budget to unified-memory GPUs, preventing the device arena and a duplicate host expert cache from consuming the same physical memory twice.
+
+## [1.0.0] - 2026-10-15
+
+### Added
+
+- The Windows and Linux launch wizards provide a package-local download menu for selecting one or more Qwen3.6 35B, Qwen3.8 Flash-Next, Vision, and Embedding GGUF bundles. Downloads show progress, retry transient failures, resume from `.part` files, and return to local model selection without choosing a model automatically.
+- GPU-resident paged-MoE Decode scheduling, later generalized to resident MoE layouts and Qwen3.5/Qwen3.6 layer-synchronous batched Decode.
+- Native Qwen3.5/Qwen3.6 multimodal serving and model-aware reasoning-effort controls.
+- Release benchmark and profiling coverage for resident hit/miss handoff, queue overlap, MTP cycles, and 30K/150K concurrency.
+
+### Changed
+
+- Removed MTP selection from both release wizards. MTP remains available through direct engine CLI/configuration, and the Linux launcher still accepts an explicit `--mtp`; ordinary interactive wizard launches use the ordinary Decode path.
+- Synchronized the Linux release wizard with the post-0.10.0 Windows flow without adding Python or jq dependencies. Model downloads use curl or wget and can install curl through common Linux package managers after explicit confirmation when neither tool exists.
+- Separated model downloads from Quick Start and added a same-host, methodology-qualified Strata v0.1.44.1 comparison to both READMEs.
+- Resident paging is enabled by default on supported Decode paths; full-graph scheduling and queued miss retirement reduce host-side layer bubbles.
+- Q8 long-context attention, very-wide Q8 projections, exact Flash-Next Decode kernels, and four-token MTP verification received targeted Vulkan optimization.
+- The 1.0.0 release reference reports single-, dual-, and triple-stream 30K/150K throughput for Flash-Next and Qwen3.6 35B.
+
+### Fixed
+
+- Preserved frozen automatic RAM budgets, removed duplicate UMA host-cache allocation, and kept paged-MoE Prefill resident instead of rereading experts from disk.
+- Applied Qwen3.6 anti-repeat sampling defaults and aligned suffix checkpoints in mixed parallel execution.
+- Rejected stale numeric session-cache state, removed launch-time wizard probe stalls, and preserved pager cleanup after the main synchronization point.
+
+## [0.10.0] - 2026-10-09
+
+### Added
+
+- Experimental CPU expert-miss computation with bounded worker pools and wizard controls for miss count and compute cores.
+- Simplified Windows wizard setup with reusable saved settings, local SSD K/V defaults, and per-slot plus aggregate live throughput reporting.
+- Experimental Linux release packages and an aligned single-shell launch wizard; native Vision decoding gained bounded HEIC and AVIF support.
+
+### Changed
+
+- Qwen3.8 Prefill gained fused QSA, KV reuse across GQA heads, scratch reuse, dynamic live-lane planning, and overlapped expert uploads.
+- Decode and MTP paths gained faster sigmoid routing, fused DeltaNet/HC operations, cached quantization tables, and tighter router-to-hit handoff.
+- Automatic GPU profiles and current-transaction KV/Prefill budgeting were rebalanced for larger useful ubatch and lane counts when memory permits.
+
+### Fixed
+
+- Smoothed chunked-Prefill progress, raised the API request-body limit to 64 MiB, and allowed idle SSD K/V writes to yield the inference gate.
+- Preserved auxiliary Vulkan workspaces and serialized state transfers, corrected mixed-batch sampling suffix projection, and improved host-allocation failure diagnostics.
+
 ## [0.9.0] - 2026-09-28
 
 ### Added

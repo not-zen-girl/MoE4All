@@ -10,6 +10,29 @@ use infr_core::{backend::BufferUsage, error::Result, Backend};
 
 use super::{as_vk_buf, VulkanBackend};
 
+/// Exact widening builds used by the measured narrow projection policy.
+pub(crate) fn weight_f32_build_spv(
+    dtype: infr_core::DType,
+) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            Some((
+                $name,
+                S.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            ))
+        }};
+    }
+    match dtype {
+        infr_core::DType::Q8_0 => variant!("weight_f32_q8_0"),
+        infr_core::DType::Bf16 => variant!("weight_f32_bf16"),
+        _ => None,
+    }
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn spv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -24,6 +47,27 @@ pub(crate) fn spv_words(bytes: &[u8]) -> Vec<u32> {
 // its `-DSTREAMED` arena-addressed twin (see build.rs and the Recorder's `matmul_native_*` streamed
 // remap). Uses `spv_words`/`OnceLock` from this module scope.
 include!(concat!(env!("OUT_DIR"), "/native_gemm_map.rs"));
+
+pub(crate) fn verify_pair_spv(name: &str) -> &'static [u32] {
+    macro_rules! shader {
+        ($name:literal) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            WORDS
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice()
+        }};
+    }
+    match name {
+        "gpu_resident_hit_check_pair" => shader!("gpu_resident_hit_check_pair"),
+        "gpu_resident_copy_prepare_pair" => shader!("gpu_resident_copy_prepare_pair"),
+        "verify_pair_iq2s_nr8" => shader!("verify_pair_iq2s_nr8"),
+        "verify_pair_iq3s_nr1" => shader!("verify_pair_iq3s_nr1"),
+        "verify_pair_iq3s_nr1_shared" => shader!("verify_pair_iq3s_nr1_shared"),
+        _ => panic!("unknown VERIFY pair shader: {name}"),
+    }
+}
 
 /// Kernel-cache NAME of the multi-row native GEMV (m = 2..8 — the spec-decode verify /
 /// short-suffix-prefill shape) for `dtype`, or `None` for formats without an mrow build (they keep
@@ -134,6 +178,32 @@ pub(crate) fn native_streamed_build_spv(
     }
 }
 
+/// Bit-identical Wave32 Q8_0 Decode GEMV. The shader preserves the 64-thread kernel's reduction
+/// tree and is therefore suitable for exact A/B tests on large-K fixed projections.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn native_q8_wave32_spv(res: bool, nr: u32) -> Option<(&'static str, &'static [u32])> {
+    macro_rules! v {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            let s = S
+                .get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice();
+            ($name, s)
+        }};
+    }
+    Some(match (res, nr) {
+        (false, 1) => v!("native_q8_0_wave32"),
+        (false, 2) => v!("native_q8_0_wave32_nr2"),
+        (false, 4) => v!("native_q8_0_wave32_nr4"),
+        (true, 1) => v!("native_q8_0_wave32_res"),
+        (true, 2) => v!("native_q8_0_wave32_nr2_res"),
+        (true, 4) => v!("native_q8_0_wave32_nr4_res"),
+        _ => return None,
+    })
+}
+
 /// SPIR-V (kernel-cache name + words) for [`native_mrow_kernel_name`]'s pick — the multi-row GEMV's
 /// weight read from a `bufferDeviceAddress` arena; the sole weight build. Production dispatches it
 /// via [`crate::recorder::Recorder::linear_native_mrow`]; parity tests call the streamed entry
@@ -158,6 +228,7 @@ pub(crate) fn native_mrow_spv(
     }
     match (dtype, rows) {
         (Q8_0, 2) => v!("native_mrow_q8_0_m2"),
+        (Q8_0, 4) => v!("native_mrow_q8_0_m4"),
         (Q8_0, _) => v!("native_mrow_q8_0"),
         (Bf16, _) => v!("native_mrow_bf16"),
         (Q4_0, _) => v!("native_mrow_q4_0"),
@@ -425,6 +496,36 @@ pub(crate) fn native_idm_grid_nr_paged_build_spv(
 /// Hybrid paged-Qwen decode GEMV: routed slots use `dtype`, while the final slot reads a fixed
 /// dense Q8_0 shared-expert matrix. Kept separate from the ordinary paged table so unsupported
 /// graphs cannot accidentally select the larger push-constant ABI.
+pub(crate) fn native_idm_grid_buffer_paged_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+) -> Option<(&'static str, &'static [u32])> {
+    use infr_core::DType::*;
+    macro_rules! variant {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            Some((
+                $name,
+                S.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            ))
+        }};
+    }
+    match (dtype, nr) {
+        (Iq2S, 1) => variant!("native_idm_iq2s_buffer_paged"),
+        (Iq2S, 2) => variant!("native_idm_iq2s_buffer_nr2_paged"),
+        (Iq2S, 4) => variant!("native_idm_iq2s_buffer_nr4_paged"),
+        (Iq2S, 8) => variant!("native_idm_iq2s_buffer_nr8_paged"),
+        (Iq3S, 1) => variant!("native_idm_iq3s_buffer_paged"),
+        (Iq3S, 2) => variant!("native_idm_iq3s_buffer_nr2_paged"),
+        (Iq3S, 4) => variant!("native_idm_iq3s_buffer_nr4_paged"),
+        (Iq3S, 8) => variant!("native_idm_iq3s_buffer_nr8_paged"),
+        _ => None,
+    }
+}
+
 pub(crate) fn native_idm_paged_shared_build_spv(
     dtype: infr_core::DType,
 ) -> Option<(&'static str, &'static [u32])> {
@@ -447,6 +548,57 @@ pub(crate) fn native_idm_paged_shared_build_spv(
         Iq3S => v!("native_idm_iq3s_paged_shexp"),
         Iq4Nl => v!("native_idm_iq4nl_paged_shexp"),
         Iq4Xs => v!("native_idm_iq4xs_paged_shexp"),
+        _ => None,
+    }
+}
+
+/// Staged-grid shared IQ2_S NR8; admission remains an explicit causal-Verify policy.
+pub(crate) fn native_idm_grid_nr_paged_shared_build_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+) -> Option<(&'static str, &'static [u32])> {
+    if dtype != infr_core::DType::Iq2S || nr != 8 {
+        return None;
+    }
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    Some((
+        "native_idm_iq2s_nr8_paged_shexp",
+        S.get_or_init(|| {
+            spv_words(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/native_idm_iq2s_nr8_paged_shexp.spv"
+            )))
+        })
+        .as_slice(),
+    ))
+}
+
+pub(crate) fn native_idm_grid_buffer_shared_spv(
+    dtype: infr_core::DType,
+    nr: u32,
+) -> Option<(&'static str, &'static [u32])> {
+    use infr_core::DType::*;
+    macro_rules! variant {
+        ($name:literal) => {{
+            static S: OnceLock<Vec<u32>> = OnceLock::new();
+            Some((
+                $name,
+                S.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            ))
+        }};
+    }
+    match (dtype, nr) {
+        (Iq2S, 1) => variant!("native_idm_iq2s_buffer_paged_shexp"),
+        (Iq2S, 2) => variant!("native_idm_iq2s_buffer_nr2_paged_shexp"),
+        (Iq2S, 4) => variant!("native_idm_iq2s_buffer_nr4_paged_shexp"),
+        (Iq2S, 8) => variant!("native_idm_iq2s_buffer_nr8_paged_shexp"),
+        (Iq3S, 1) => variant!("native_idm_iq3s_buffer_paged_shexp"),
+        (Iq3S, 2) => variant!("native_idm_iq3s_buffer_nr2_paged_shexp"),
+        (Iq3S, 4) => variant!("native_idm_iq3s_buffer_nr4_paged_shexp"),
+        (Iq3S, 8) => variant!("native_idm_iq3s_buffer_nr8_paged_shexp"),
         _ => None,
     }
 }
@@ -1217,6 +1369,38 @@ pub(crate) fn linear_f32r_mrow8_v4_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }
+/// Paired two-weight/two-output twins of the F32 projection family. They preserve the scalar,
+/// vec4 and row-tiled reduction shapes above while sharing one command submission.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn linear_f32r_pair_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_f32r_pair.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn linear_f32r_pair_v4_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_f32r_pair_v4.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn linear_f32r_pair_mrow8_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_f32r_pair_mrow8.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn linear_f32r_pair_mrow4_v4_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_f32r_pair_mrow4_v4.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn linear_f32r_pair_mrow8_v4_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_f32r_pair_mrow8_v4.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
 /// `-DSTREAMED` twin SPIR-V of `linear_res` (slice A4; see the shader's
 /// STREAMED doc — weight read through a typed 64-bit buffer_reference). Parity-test entry.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -1438,6 +1622,11 @@ pub(crate) fn moe_accumulate_shared_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }
+pub(crate) fn moe_accumulate_shared_cpu_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_accumulate_shared_cpu.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
 /// SPIR-V for the MoE weighted-accumulate with a per-expert down-output scale (diffusion-gemma
 /// `ffn_down_exps.scale`).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -1457,6 +1646,29 @@ pub(crate) fn moe_topk_spv() -> &'static [u32] {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn moe_topk_sg_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_sg.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+/// Wave32 register-resident router for bias-free Qwen sigmoid top-k.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn moe_topk_sigmoid_wave32_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_sigmoid_wave32.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn moe_topk_tap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_tap.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn moe_topk_sg_tap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_sg_tap.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn moe_topk_sigmoid_wave32_tap_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_sigmoid_wave32_tap.spv"));
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }
@@ -1537,8 +1749,15 @@ pub(crate) fn params_advance_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
 }
-/// SPIR-V for the vocab sampler's slice pass (256 workgroups → 256*k (val, idx) candidates).
+/// Separate additive-penalty pass before argmax/top-k; counts persist between steps.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn sampling_penalty_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sampling_penalty.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+/// SPIR-V for the vocab sampler's slice pass (256 workgroups -> 256*k candidates).
 pub(crate) fn sample_topk_part_spv() -> &'static [u32] {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sample_topk_part.spv"));
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -1732,6 +1951,7 @@ pub(crate) fn native_gemm_warp_cm8_build_spv(
 pub(crate) fn native_gemm_warp_ag_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     use infr_core::DType::*;
     Some(match dtype {
+        Bf16 => "native_gemm_warp_bf16_ag",
         Iq4Nl => "native_gemm_warp_iq4nl_ag",
         Iq4Xs => "native_gemm_warp_iq4xs_ag",
         Q2K => "native_gemm_warp_q2k_ag",
@@ -1752,6 +1972,7 @@ pub(crate) fn native_gemm_warp_n128_ag_kernel_name(
 ) -> Option<&'static str> {
     use infr_core::DType::*;
     Some(match dtype {
+        Bf16 => "native_gemm_warp_bf16_n128_ag",
         Iq4Nl => "native_gemm_warp_iq4nl_n128_ag",
         Iq4Xs => "native_gemm_warp_iq4xs_n128_ag",
         Q2K => "native_gemm_warp_q2k_n128_ag",
@@ -1765,12 +1986,25 @@ pub(crate) fn native_gemm_warp_n128_ag_kernel_name(
     })
 }
 
-/// BN=64/BK=64 A_GLOBAL warptile for Q8_0 output widths divisible by 64 but not 128.
+/// BM128 variants built only for qualified dense Prefill projections.
+pub(crate) fn native_gemm_warp_n128_ag_bm128_kernel_name(
+    dtype: infr_core::DType,
+) -> Option<&'static str> {
+    match dtype {
+        infr_core::DType::Q8_0 => Some("native_gemm_warp_q8_0_n128_ag_bm128"),
+        infr_core::DType::Q6K => Some("native_gemm_warp_q6k_n128_ag_bm128"),
+        _ => None,
+    }
+}
+
+/// BN=64/BK=64 A_GLOBAL warptile for output widths divisible by 64 but not 128.
 /// This keeps the logical output width while avoiding the legacy BN=64/BK=32 fallback.
+/// Bf16 is Qwen3.8-Flash-Next's HC-projection width (320x10240 / 10240x320 at prefill m).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn native_gemm_warp_n64_ag_kernel_name(dtype: infr_core::DType) -> Option<&'static str> {
     match dtype {
         infr_core::DType::Q8_0 => Some("native_gemm_warp_q8_0_n64_ag"),
+        infr_core::DType::Bf16 => Some("native_gemm_warp_bf16_n64_ag"),
         _ => None,
     }
 }
@@ -1966,6 +2200,10 @@ const ATTN_FLASH_WARP_BM32_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp_bm32.spv"));
 const ATTN_FLASH_WARP_HD256_BM16_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp_hd256_bm16.spv"));
+const ATTN_FLASH_WARP_HD256_BM16_NOUNROLL_SPV_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/attn_flash_warp_hd256_bm16_nounroll.spv"
+));
 // Lever 2 on the warp kernel: dequant-in-flash builds that keep the register-tiled warp path.
 const ATTN_FLASH_WARP_DEQ_Q4_0_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_flash_warp_deq_q4_0.spv"));
@@ -2046,6 +2284,8 @@ const ATTN_PV_REDUCE_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_pv_reduce.spv"));
 const RMSNORM_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const RMSNORM_GATE_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate.spv"));
+const RMSNORM_GATE_SIGMOID_SPV_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_gate_sigmoid.spv"));
 const DELTANET_SPV_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deltanet.spv"));
 const DELTANET_CHUNKED_SPV_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/deltanet_chunked.spv"));
@@ -2106,6 +2346,7 @@ static ATTN_FLASH_PARTIAL_DEQ_Q5_1_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new(
 static ATTN_FLASH_WARP_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_HD256_BM16_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+static ATTN_FLASH_WARP_HD256_BM16_NOUNROLL_SPV_BYTES_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_0_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_0_BM32_SPV: OnceLock<Vec<u32>> = OnceLock::new();
 static ATTN_FLASH_WARP_DEQ_Q4_1_SPV: OnceLock<Vec<u32>> = OnceLock::new();
@@ -2433,6 +2674,13 @@ pub(crate) fn attn_flash_reg_hd256_br64_cw4_bda_spv() -> &'static [u32] {
 pub(crate) fn attn_flash_warp_hd256_bm16_spv() -> &'static [u32] {
     ATTN_FLASH_WARP_HD256_BM16_SPV.get_or_init(|| spv_words(ATTN_FLASH_WARP_HD256_BM16_SPV_BYTES))
 }
+/// Same kernel built with `-DNO_UNROLL` — the build amdvlk's LLPC can compile (see the shader's
+/// `UNROLL` macro doc). Selected per driver by [`crate::recorder::Recorder`].
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_flash_warp_hd256_bm16_nounroll_spv() -> &'static [u32] {
+    ATTN_FLASH_WARP_HD256_BM16_NOUNROLL_SPV_BYTES_WORDS
+        .get_or_init(|| spv_words(ATTN_FLASH_WARP_HD256_BM16_NOUNROLL_SPV_BYTES))
+}
 /// hd=256 split-K combine: 128 invocations write two output dimensions each.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn attn_flash_combine_hd256_spv() -> &'static [u32] {
@@ -2560,6 +2808,12 @@ pub(crate) fn rmsnorm_gate_spv() -> &'static [u32] {
     static RMSNORM_GATE_SPV: OnceLock<Vec<u32>> = OnceLock::new();
     RMSNORM_GATE_SPV.get_or_init(|| spv_words(RMSNORM_GATE_SPV_BYTES))
 }
+/// SPIR-V for the Qwen3.8 fused per-head RMSNorm + Sigmoid gate multiply.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn rmsnorm_gate_sigmoid_spv() -> &'static [u32] {
+    static RMSNORM_GATE_SIGMOID_SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    RMSNORM_GATE_SIGMOID_SPV.get_or_init(|| spv_words(RMSNORM_GATE_SIGMOID_SPV_BYTES))
+}
 /// SPIR-V for fused RMSNorm + in-place add (`rmsnorm.comp`'s -DADD build, `Op::RmsNormAdd`).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn rmsnorm_add_spv() -> &'static [u32] {
@@ -2683,6 +2937,16 @@ pub(crate) fn qwen_hc_mix_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/qwen_hc_mix.spv"))))
 }
+/// SPIR-V for Qwen3.8 grouped residual-stream normalization.
+pub(crate) fn qwen_hc_norm_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_norm.spv"
+        )))
+    })
+}
 /// SPIR-V for Qwen3.8's per-stream block injection.
 pub(crate) fn qwen_hc_inject_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -2693,6 +2957,44 @@ pub(crate) fn qwen_hc_inject_spv() -> &'static [u32] {
         )))
     })
 }
+/// SPIR-V for fused Qwen3.8 residual injection and grouped normalization.
+pub(crate) fn qwen_hc_inject_norm_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_inject_norm.spv"
+        )))
+    })
+}
+/// SPIR-V for Qwen3.8's one-row Q8_0 HC down + scaled SiLU + F32 inject projection.
+pub(crate) fn qwen_hc_down_inject_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_down_inject.spv"
+        )))
+    })
+}
+pub(crate) fn qwen_hc_down_inject_pf4_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_down_inject_pf4.spv"
+        )))
+    })
+}
+pub(crate) fn qwen_hc_down_inject_q8_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_down_inject_q8.spv"
+        )))
+    })
+}
 /// SPIR-V for Qwen3.8 PLE's signed-sqrt dot-product gate.
 pub(crate) fn qwen_ple_gate_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -2700,6 +3002,16 @@ pub(crate) fn qwen_ple_gate_spv() -> &'static [u32] {
         spv_words(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/qwen_ple_gate.spv"
+        )))
+    })
+}
+/// Fixed-Wave32 O07 LDS2560 variant; no global-materialization fallback is registered.
+pub(crate) fn qwen_ple_gate_norm_lds2560_spv() -> &'static [u32] {
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_ple_gate_norm_lds2560.spv"
         )))
     })
 }
@@ -2865,6 +3177,168 @@ pub(crate) fn native_gemm_mmq_q4_1_xpg32_spv() -> &'static [u32] {
         include_bytes!(concat!(env!("OUT_DIR"), "/native_gemm_mmq_q4_1_xpg32.spv"));
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn iq4_pair_lut_kernel(small: bool, paged: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (small, paged) {
+        (false, false) => variant!("native_gemm_mmq_iq4_nl_pair_xp"),
+        (true, false) => variant!("native_gemm_mmq_iq4_nl_pair_xp32"),
+        (false, true) => variant!("native_gemm_mmq_iq4_nl_pair_xpg"),
+        (true, true) => variant!("native_gemm_mmq_iq4_nl_pair_xpg32"),
+    }
+}
+
+pub(crate) fn silu_quant_q8_kernel(fused_gu: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    if fused_gu {
+        variant!("silu_mul_quant_q8_gu")
+    } else {
+        variant!("silu_mul_quant_q8")
+    }
+}
+
+pub(crate) fn qwen_hc_up_mix_wave32_spv() -> &'static [u32] {
+    static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    SPV.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/qwen_hc_up_mix_e14_wave32.spv"
+        )))
+    })
+}
+
+pub(crate) fn linear_native_q8_pair_spv() -> &'static [u32] {
+    static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+    SPV.get_or_init(|| {
+        spv_words(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/linear_native_q8_pair.spv"
+        )))
+    })
+}
+
+pub(crate) fn attn_decode_segmented_kernel(
+    gqa4: bool,
+    chunk1024: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (gqa4, chunk1024) {
+        (false, false) => variant!("attn_decode_hd256_q8_seg_d8"),
+        (false, true) => variant!("attn_decode_hd256_q8_seg_d8_c1024"),
+        (true, false) => variant!("attn_decode_hd256_q8_seg_gqa4"),
+        (true, true) => variant!("attn_decode_hd256_q8_seg_gqa4_c1024"),
+    }
+}
+
+pub(crate) fn flash_pv_reuse_kernel(br128: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    if br128 {
+        variant!("attn_flash_reg_hd256_br128_f16score_qk4_pvreuse")
+    } else {
+        variant!("attn_flash_reg_hd256_br64_cw4_pvreuse")
+    }
+}
+
+pub(crate) fn kquant_packed_kernel(
+    dtype: infr_core::DType,
+    paged: bool,
+    wide_bn: bool,
+) -> (&'static str, &'static [u32]) {
+    use infr_core::DType;
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (dtype, paged, wide_bn) {
+        (DType::Q3K, false, false) => variant!("native_gemm_mmq_q3_k_packed_xp32"),
+        (DType::Q3K, true, false) => variant!("native_gemm_mmq_q3_k_packed_xpg32"),
+        (DType::Q6K, true, false) => variant!("native_gemm_mmq_q6k_packed_xpg32"),
+        (DType::Q6K, false, true) => variant!("native_gemm_mmq_q6k_packed_xp32w"),
+        _ => unreachable!("packed MMQ selected outside measured format/route gate"),
+    }
+}
+
+pub(crate) fn qsa_ordered_topk_kernel(
+    scan: bool,
+    collect: bool,
+    mask: bool,
+) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    match (scan, collect, mask) {
+        (false, false, false) => variant!("qsa_indexer_topk_ordered"),
+        (true, false, false) => variant!("qsa_indexer_topk_ordered_scan"),
+        (false, false, true) => variant!("qsa_indexer_topk_mask"),
+        (true, false, true) => variant!("qsa_indexer_topk_mask_scan"),
+        (false, true, false) => variant!("qsa_indexer_topk_collect_ordered"),
+        (true, true, false) => variant!("qsa_indexer_topk_collect_ordered_scan"),
+        (false, true, true) => variant!("qsa_indexer_topk_collect_mask"),
+        (true, true, true) => variant!("qsa_indexer_topk_collect_mask_scan"),
+    }
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -3392,9 +3866,22 @@ macro_rules! qsa_spv {
         }
     };
 }
+qsa_spv!(qsa_prepare_spv, "qsa_prepare");
+qsa_spv!(qsa_prepare_mrope_spv, "qsa_prepare_mrope");
+qsa_spv!(qsa_prepare_seg_spv, "qsa_prepare_seg");
+qsa_spv!(qsa_prepare_mrope_seg_spv, "qsa_prepare_mrope_seg");
 qsa_spv!(qsa_indexer_topk_hist_spv, "qsa_indexer_topk_hist");
 qsa_spv!(qsa_indexer_topk_select_spv, "qsa_indexer_topk_select");
 qsa_spv!(qsa_indexer_topk_collect_spv, "qsa_indexer_topk_collect");
+qsa_spv!(qsa_indexer_topk_scan_spv, "qsa_indexer_topk_scan");
+qsa_spv!(
+    qsa_indexer_topk_select_scan_spv,
+    "qsa_indexer_topk_select_scan"
+);
+qsa_spv!(
+    qsa_indexer_topk_collect_scan_spv,
+    "qsa_indexer_topk_collect_scan"
+);
 qsa_spv!(qsa_indexer_compress_seg_spv, "qsa_indexer_compress_seg");
 qsa_spv!(qsa_indexer_compress_mrope_spv, "qsa_indexer_compress_mrope");
 qsa_spv!(
@@ -3404,6 +3891,14 @@ qsa_spv!(
 qsa_spv!(qsa_indexer_score_seg_spv, "qsa_indexer_score_seg");
 qsa_spv!(qsa_indexer_score_h4_spv, "qsa_indexer_score_h4");
 qsa_spv!(qsa_indexer_score_h4_seg_spv, "qsa_indexer_score_h4_seg");
+qsa_spv!(
+    qsa_indexer_score_h4_t32_seg_spv,
+    "qsa_indexer_score_h4_t32_seg"
+);
+qsa_spv!(
+    qsa_indexer_score_h4_t64_seg_spv,
+    "qsa_indexer_score_h4_t64_seg"
+);
 qsa_spv!(
     qsa_indexer_score_decode8_seg_spv,
     "qsa_indexer_score_decode8_seg"
@@ -3438,6 +3933,26 @@ qsa_spv!(
     "qsa_attention_batch_vq8_seg"
 );
 qsa_spv!(qsa_attention_batch_q8_seg_spv, "qsa_attention_batch_q8_seg");
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa2_spv,
+    "qsa_attention_batch_q8_seg_gqa2"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa12_spv,
+    "qsa_attention_batch_q8_seg_gqa12"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa12_flash_spv,
+    "qsa_attention_batch_q8_seg_gqa12_flash"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv,
+    "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk"
+);
+qsa_spv!(
+    qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv_spv,
+    "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv"
+);
 /// SPIR-V for Ling KDA recurrent attention.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn kda_spv() -> &'static [u32] {
@@ -3446,6 +3961,27 @@ pub(crate) fn kda_spv() -> &'static [u32] {
     S.get_or_init(|| spv_words(BYTES))
 }
 /// SPIR-V for DeltaNet reading q/k/v from a single strided source buffer (env-gated).
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn deltanet_fused_norm_kernel(sigmoid: bool) -> (&'static str, &'static [u32]) {
+    macro_rules! variant {
+        ($name:literal) => {{
+            static SPV: OnceLock<Vec<u32>> = OnceLock::new();
+            (
+                $name,
+                SPV.get_or_init(|| {
+                    spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")))
+                })
+                .as_slice(),
+            )
+        }};
+    }
+    if sigmoid {
+        variant!("deltanet_fused_norm_sigmoid")
+    } else {
+        variant!("deltanet_fused_norm")
+    }
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 pub(crate) fn deltanet_strided_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
@@ -3544,6 +4080,429 @@ pub(crate) fn conv1d_silu_par_spv() -> &'static [u32] {
 pub(crate) fn copy_strided_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(COPY_STRIDED_SPV_BYTES))
+}
+pub(crate) fn gpu_resident_check_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_check.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn gpu_owned_recovery_seed_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_recovery_seed.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn gpu_resident_dispatch_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_dispatch.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn zero_words_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zero_words.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn gpu_resident_hit_check_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_hit_check.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+pub(crate) fn gpu_resident_silu_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_silu.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_resident_copy_prepare_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_copy_prepare.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_fast_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare_fast.spv"));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_fast_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+pub(crate) fn gpu_owned_prepare_slow_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare_slow.spv"));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_slow_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+pub(crate) fn gpu_owned_prepare_fast_split_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_fast_split.spv"
+    ));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_fast_split_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+pub(crate) fn gpu_owned_prepare_slow_subgroup_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_slow_subgroup.spv"
+    ));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_slow_subgroup_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_owned_prepare_reference_spv() -> &'static [u32] {
+    const BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare_reference.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_owned_prepare_reference_overlap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_reference_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_publish_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_publish.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_copy_publish_spv(wide: bool) -> &'static [u32] {
+    const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_copy_publish.spv"));
+    const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_copy_publish1024.spv"));
+    static SMALL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static WIDE_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if wide {
+        WIDE_WORDS.get_or_init(|| spv_words(WIDE))
+    } else {
+        SMALL_WORDS.get_or_init(|| spv_words(SMALL))
+    }
+}
+
+pub(crate) fn gpu_owned_prepare_overlap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare_overlap.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_resident_copy_prepare_overlap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_resident_copy_prepare_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_resident_silu_misses_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_silu_misses.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_topk_fused_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_topk_fused_overlap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_topk_fused_two_row_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused_two_row.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_topk_fused_two_row_overlap_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused_two_row_overlap.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_topk_fused_many_row_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused_many_row.spv"
+    ));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_topk_fused_many_row_overlap.spv"
+    ));
+    static SERIAL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        SERIAL_WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_owned_topk_many_row_classify_probe_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_topk_many_row_classify_probe.spv"
+    ));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_prepare_fused_spv(overlap: bool) -> &'static [u32] {
+    const SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_prepare_fused.spv"));
+    const OVERLAP: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_prepare_fused_overlap.spv"
+    ));
+    static SERIAL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static OVERLAP_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if overlap {
+        OVERLAP_WORDS.get_or_init(|| spv_words(OVERLAP))
+    } else {
+        SERIAL_WORDS.get_or_init(|| spv_words(SERIAL))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_owned_indirect_jobs_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_indirect_jobs.spv"));
+    static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    WORDS.get_or_init(|| spv_words(BYTES))
+}
+
+pub(crate) fn gpu_owned_hit_splitk_spv(dtype: infr_core::DType, reduce: bool) -> &'static [u32] {
+    const IQ2_PARTIAL: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_hit_splitk_iq2s_32.spv"
+    ));
+    const IQ3_PARTIAL: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_hit_splitk_iq3s_32.spv"
+    ));
+    const REDUCE: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_owned_hit_splitk_reduce_32.spv"
+    ));
+    static IQ2_PARTIAL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static IQ3_PARTIAL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static REDUCE_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if reduce {
+        REDUCE_WORDS.get_or_init(|| spv_words(REDUCE))
+    } else {
+        match dtype {
+            infr_core::DType::Iq2S => IQ2_PARTIAL_WORDS.get_or_init(|| spv_words(IQ2_PARTIAL)),
+            infr_core::DType::Iq3S => IQ3_PARTIAL_WORDS.get_or_init(|| spv_words(IQ3_PARTIAL)),
+            _ => panic!("splitk-hit partial requires IQ2S or IQ3S Gate/Up"),
+        }
+    }
+}
+
+pub(crate) fn gpu_owned_role_copy_spv(wide: bool) -> &'static [u32] {
+    const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_role_copy.spv"));
+    const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_owned_role_copy1024.spv"));
+    static SMALL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static WIDE_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if wide {
+        WIDE_WORDS.get_or_init(|| spv_words(WIDE))
+    } else {
+        SMALL_WORDS.get_or_init(|| spv_words(SMALL))
+    }
+}
+
+pub(crate) fn gpu_owned_miss_gu_tree64_spv(
+    dtype: infr_core::DType,
+    local: u32,
+    nr: u32,
+) -> Option<&'static [u32]> {
+    use infr_core::DType::*;
+    macro_rules! variant {
+        ($file:literal) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            Some(
+                WORDS
+                    .get_or_init(|| {
+                        spv_words(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/gpu_owned_miss_gu_tree64_",
+                            $file,
+                            ".spv"
+                        )))
+                    })
+                    .as_slice(),
+            )
+        }};
+    }
+    #[cfg(not(test))]
+    return match (dtype, local, nr) {
+        (Q5K, 256, 2) => variant!("q5k_256_nr2"),
+        _ => None,
+    };
+    #[cfg(test)]
+    match (dtype, local, nr) {
+        (Q4K, 64, 1) => variant!("q4k_64_nr1"),
+        (Q4K, 64, 2) => variant!("q4k_64_nr2"),
+        (Q4K, 128, 1) => variant!("q4k_128_nr1"),
+        (Q4K, 128, 2) => variant!("q4k_128_nr2"),
+        (Q4K, 128, 4) => variant!("q4k_128_nr4"),
+        (Q4K, 128, 8) => variant!("q4k_128_nr8"),
+        (Q4K, 256, 1) => variant!("q4k_256_nr1"),
+        (Q4K, 256, 2) => variant!("q4k_256_nr2"),
+        (Q4K, 256, 4) => variant!("q4k_256_nr4"),
+        (Q4K, 256, 8) => variant!("q4k_256_nr8"),
+        (Q5K, 64, 1) => variant!("q5k_64_nr1"),
+        (Q5K, 64, 2) => variant!("q5k_64_nr2"),
+        (Q5K, 128, 1) => variant!("q5k_128_nr1"),
+        (Q5K, 128, 2) => variant!("q5k_128_nr2"),
+        (Q5K, 128, 4) => variant!("q5k_128_nr4"),
+        (Q5K, 128, 8) => variant!("q5k_128_nr8"),
+        (Q5K, 256, 1) => variant!("q5k_256_nr1"),
+        (Q5K, 256, 2) => variant!("q5k_256_nr2"),
+        (Q5K, 256, 4) => variant!("q5k_256_nr4"),
+        (Q5K, 256, 8) => variant!("q5k_256_nr8"),
+        (Q6K, 64, 1) => variant!("q6k_64_nr1"),
+        (Q6K, 64, 2) => variant!("q6k_64_nr2"),
+        (Q6K, 128, 1) => variant!("q6k_128_nr1"),
+        (Q6K, 128, 2) => variant!("q6k_128_nr2"),
+        (Q6K, 128, 4) => variant!("q6k_128_nr4"),
+        (Q6K, 128, 8) => variant!("q6k_128_nr8"),
+        (Q6K, 256, 1) => variant!("q6k_256_nr1"),
+        (Q6K, 256, 2) => variant!("q6k_256_nr2"),
+        (Q6K, 256, 4) => variant!("q6k_256_nr4"),
+        (Q6K, 256, 8) => variant!("q6k_256_nr8"),
+        (Iq2S, 64, 1) => variant!("iq2s_64_nr1"),
+        (Iq2S, 64, 2) => variant!("iq2s_64_nr2"),
+        (Iq2S, 128, 1) => variant!("iq2s_128_nr1"),
+        (Iq2S, 128, 2) => variant!("iq2s_128_nr2"),
+        (Iq2S, 128, 4) => variant!("iq2s_128_nr4"),
+        (Iq2S, 128, 8) => variant!("iq2s_128_nr8"),
+        (Iq2S, 256, 1) => variant!("iq2s_256_nr1"),
+        (Iq2S, 256, 2) => variant!("iq2s_256_nr2"),
+        (Iq2S, 256, 4) => variant!("iq2s_256_nr4"),
+        (Iq2S, 256, 8) => variant!("iq2s_256_nr8"),
+        (Iq3S, 64, 1) => variant!("iq3s_64_nr1"),
+        (Iq3S, 64, 2) => variant!("iq3s_64_nr2"),
+        (Iq3S, 128, 1) => variant!("iq3s_128_nr1"),
+        (Iq3S, 128, 2) => variant!("iq3s_128_nr2"),
+        (Iq3S, 128, 4) => variant!("iq3s_128_nr4"),
+        (Iq3S, 128, 8) => variant!("iq3s_128_nr8"),
+        (Iq3S, 256, 1) => variant!("iq3s_256_nr1"),
+        (Iq3S, 256, 2) => variant!("iq3s_256_nr2"),
+        (Iq3S, 256, 4) => variant!("iq3s_256_nr4"),
+        (Iq3S, 256, 8) => variant!("iq3s_256_nr8"),
+        _ => None,
+    }
+}
+
+/// IQ buffer codebook at binding 0; Input/Ids/Tape/ACT at 1/2/3/4, push 40 bytes.
+#[cfg(test)]
+pub(crate) fn gpu_owned_miss_gu_tree64_grid_buffer_spv(
+    dtype: infr_core::DType,
+    local: u32,
+    nr: u32,
+) -> Option<&'static [u32]> {
+    use infr_core::DType::*;
+    macro_rules! variant {
+        ($file:literal) => {{
+            static WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+            Some(
+                WORDS
+                    .get_or_init(|| {
+                        spv_words(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/gpu_owned_miss_gu_tree64_grid_buffer_",
+                            $file,
+                            ".spv"
+                        )))
+                    })
+                    .as_slice(),
+            )
+        }};
+    }
+    match (dtype, local, nr) {
+        (Iq2S, 64, 1) => variant!("iq2s_64_nr1"),
+        (Iq2S, 64, 2) => variant!("iq2s_64_nr2"),
+        (Iq3S, 64, 1) => variant!("iq3s_64_nr1"),
+        (Iq3S, 64, 2) => variant!("iq3s_64_nr2"),
+        _ => None,
+    }
+}
+
+pub(crate) fn gpu_resident_copy_payload_spv(wide: bool) -> &'static [u32] {
+    const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gpu_resident_copy_payload.spv"));
+    const WIDE: &[u8] = include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/gpu_resident_copy_payload1024.spv"
+    ));
+    static SMALL_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    static WIDE_WORDS: OnceLock<Vec<u32>> = OnceLock::new();
+    if wide {
+        WIDE_WORDS.get_or_init(|| spv_words(WIDE))
+    } else {
+        SMALL_WORDS.get_or_init(|| spv_words(SMALL))
+    }
 }
 /// SPIR-V for the elementwise sigmoid gate `y = a * sigmoid(b)`.
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -3719,6 +4678,14 @@ dyn_spv!(qk_norm_rope_dyn_spv, "qk_norm_rope_dyn");
 dyn_spv!(qk_norm_rope_dyn_ff_spv, "qk_norm_rope_dyn_ff");
 dyn_spv!(qk_norm_rope_seg_spv, "qk_norm_rope_seg");
 dyn_spv!(
+    qk_norm_rope_q8_segmented_spv,
+    "qk_norm_rope_q8_segmented_q8"
+);
+dyn_spv!(
+    qk_norm_rope_q8_segmented_mrope_spv,
+    "qk_norm_rope_q8_segmented_mrope_q8"
+);
+dyn_spv!(
     qk_norm_rope_interleaved_seg_spv,
     "qk_norm_rope_interleaved_seg"
 );
@@ -3816,6 +4783,7 @@ dyn_spv!(rope_f16_bda_spv, "rope_f16_bda");
 dyn_spv!(rope_f16_dyn_bda_spv, "rope_f16_dyn_bda");
 dyn_spv!(qk_norm_rope_bda_spv, "qk_norm_rope_bda");
 dyn_spv!(qk_norm_rope_dyn_bda_spv, "qk_norm_rope_dyn_bda");
+dyn_spv!(qk_norm_rope_dyn_q8_bda_spv, "qk_norm_rope_dyn_q8_bda");
 dyn_spv!(qk_norm_rope_ff_bda_spv, "qk_norm_rope_ff_bda");
 dyn_spv!(qk_norm_rope_dyn_ff_bda_spv, "qk_norm_rope_dyn_ff_bda");
 dyn_spv!(
@@ -3964,8 +4932,21 @@ dyn_spv!(attn_decode_swa_spv, "attn_decode_swa");
 dyn_spv!(attn_decode_swa_dynac_spv, "attn_decode_swa_dynac");
 dyn_spv!(attn_decode_hd256_spv, "attn_decode_hd256");
 dyn_spv!(attn_decode_hd256_q8_spv, "attn_decode_hd256_q8");
+dyn_spv!(attn_decode_hd256_q8_dynac_spv, "attn_decode_hd256_q8_dynac");
+dyn_spv!(
+    attn_decode_hd256_q8_i8_dynac_spv,
+    "attn_decode_hd256_q8_i8_dynac"
+);
+dyn_spv!(
+    attn_decode_hd256_q8_i8_c512_dynac_spv,
+    "attn_decode_hd256_q8_i8_c512_dynac"
+);
 dyn_spv!(attn_decode_hd256_q8_gqa2_spv, "attn_decode_hd256_q8_gqa2");
 dyn_spv!(attn_decode_hd256_q8_gqa4_spv, "attn_decode_hd256_q8_gqa4");
+dyn_spv!(
+    attn_decode_hd256_q8_gqa4_dynac_spv,
+    "attn_decode_hd256_q8_gqa4_dynac"
+);
 dyn_spv!(attn_decode_hd256_q8_c512_spv, "attn_decode_hd256_q8_c512");
 dyn_spv!(attn_decode_hd256_q8_ls64_spv, "attn_decode_hd256_q8_ls64");
 dyn_spv!(attn_decode_hd256_q8_ls128_spv, "attn_decode_hd256_q8_ls128");
@@ -4042,6 +5023,7 @@ pub(crate) fn attn_decode_q8_kernel(
     d8: bool,
     ls128: bool,
     ls256: bool,
+    qk_i8: bool,
     qk_f16: bool,
     pv_f16: bool,
     chunk1024: bool,
@@ -4049,6 +5031,22 @@ pub(crate) fn attn_decode_q8_kernel(
     gqa4: bool,
 ) -> Option<(&'static str, &'static [u32])> {
     match (hd, swa, dynac) {
+        (256, false, true) if d8 && ls256 && qk_i8 && pv_f16 && chunk1024 => Some((
+            "attn_decode_hd256_q8_i8_dynac",
+            attn_decode_hd256_q8_i8_dynac_spv(),
+        )),
+        (256, false, true) if d8 && ls256 && qk_i8 && pv_f16 => Some((
+            "attn_decode_hd256_q8_i8_c512_dynac",
+            attn_decode_hd256_q8_i8_c512_dynac_spv(),
+        )),
+        (256, false, true) if d8 && ls256 && qk_f16 && pv_f16 && chunk1024 && gqa4 => Some((
+            "attn_decode_hd256_q8_gqa4_dynac",
+            attn_decode_hd256_q8_gqa4_dynac_spv(),
+        )),
+        (256, false, true) if d8 && ls256 && qk_f16 && pv_f16 && chunk1024 => Some((
+            "attn_decode_hd256_q8_dynac",
+            attn_decode_hd256_q8_dynac_spv(),
+        )),
         (256, false, false) if d8 && ls256 && qk_f16 && pv_f16 && chunk1024 && gqa4 => {
             Some(("attn_decode_hd256_q8_gqa4", attn_decode_hd256_q8_gqa4_spv()))
         }
@@ -4175,6 +5173,13 @@ pub(crate) fn attn_partial_dynac_spv() -> &'static [u32] {
 pub(crate) fn attn_combine_live_spv() -> &'static [u32] {
     static S: OnceLock<Vec<u32>> = OnceLock::new();
     S.get_or_init(|| spv_words(ATTN_COMBINE_LIVE_SPV_BYTES))
+}
+/// Depth-adaptive serial/Wave32 live-count combine used by record-once replay.
+#[cfg_attr(infr_profile, infr_prof::instrument)]
+pub(crate) fn attn_combine_live_hybrid_spv() -> &'static [u32] {
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine_live_hybrid.spv"));
+    static S: OnceLock<Vec<u32>> = OnceLock::new();
+    S.get_or_init(|| spv_words(BYTES))
 }
 /// SPIR-V for the split-K replay prologue (indirect args + live count from kv_len).
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -4397,6 +5402,67 @@ impl VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q8_mrow_uses_fixed_row_specializations() {
+        assert_eq!(
+            native_mrow_spv(infr_core::DType::Q8_0, 2).unwrap().0,
+            "native_mrow_q8_0_m2"
+        );
+        assert_eq!(
+            native_mrow_spv(infr_core::DType::Q8_0, 4).unwrap().0,
+            "native_mrow_q8_0_m4"
+        );
+        assert_eq!(
+            native_mrow_spv(infr_core::DType::Q8_0, 3).unwrap().0,
+            "native_mrow_q8_0"
+        );
+    }
+
+    /// Qwen3.8-Flash-Next ships its hyper-connected projections (bf16 `10240x320` / `320x10240`)
+    /// and its MoE router (`ffn_gate_inp`, bf16 `2560x512`) as Bf16. Those are the prefill shapes,
+    /// and the `lin_a16` scratch gate in `adapter_stages::linear_scratch_requests` asks the WIDE
+    /// table even when `n%128!=0` and dispatch later uses the `_n128_ag` / `_n64_ag` twin. So the
+    /// three must stay in lockstep: with Bf16 absent from the wide table, `use_ag` is false, no
+    /// `lin_a16` is allocated, and every bf16 prefill GEMM silently drops to the 64x64
+    /// `native_gemm_bf16` fallback — measured at 2.6 ms per `10240x320` dispatch vs 0.85 ms tiled.
+    #[test]
+    fn bf16_owns_the_whole_ag_family() {
+        use infr_core::DType::Bf16;
+        assert_eq!(
+            native_gemm_warp_ag_kernel_name(Bf16),
+            Some("native_gemm_warp_bf16_ag")
+        );
+        assert_eq!(
+            native_gemm_warp_n128_ag_kernel_name(Bf16),
+            Some("native_gemm_warp_bf16_n128_ag")
+        );
+        assert_eq!(
+            native_gemm_warp_n64_ag_kernel_name(Bf16),
+            Some("native_gemm_warp_bf16_n64_ag")
+        );
+        // The `n%128!=0` dispatch path must find a tile for every dtype the wide table claims:
+        // a wide-only dtype would allocate `lin_a16` and then have no kernel to run with it.
+        for dt in [
+            infr_core::DType::Iq4Nl,
+            infr_core::DType::Iq4Xs,
+            infr_core::DType::Q2K,
+            infr_core::DType::Q3K,
+            infr_core::DType::Q4_0,
+            infr_core::DType::Q4K,
+            infr_core::DType::Q5K,
+            infr_core::DType::Q6K,
+            infr_core::DType::Q8_0,
+            Bf16,
+        ] {
+            if native_gemm_warp_ag_kernel_name(dt).is_some() {
+                assert!(
+                    native_gemm_warp_n128_ag_kernel_name(dt).is_some(),
+                    "{dt:?} has a wide A_GLOBAL tile but no NARROW_N twin"
+                );
+            }
+        }
+    }
 
     /// B7 slice 3a — the decode specialization's reduction must be a PLAIN subgroup reduce, never
     /// a clustered one. `attn_partial_dsplit.comp` (the width probe) spells the same width-32

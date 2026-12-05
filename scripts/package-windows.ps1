@@ -2,7 +2,10 @@
 param(
     [string]$BinaryPath = 'target\release\infr.exe',
     [string]$OutputDirectory = 'dist',
-    [string]$Version = ''
+    [string]$Version = '',
+    [string]$CodecDirectory = 'target\image-codecs',
+    [string]$LauncherBuildDirectory = '',
+    [switch]$WithoutImageCodecs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,8 +76,37 @@ foreach ($file in $rootFiles) {
     }
     Copy-Item -LiteralPath $sourcePath -Destination (Join-Path $stagingPath $file)
 }
+
+# Build the inbox .NET window entry independently of the supplied Rust binary.
+# It must be present before hashing the managed-file allowlist for OTA.
+$launcherBuildScript = Join-Path $PSScriptRoot 'build-windows-launcher.ps1'
+if (-not (Test-Path -LiteralPath $launcherBuildScript -PathType Leaf)) {
+    throw "Required launcher build script is missing: $launcherBuildScript"
+}
+$windowLauncherPath = Join-Path $stagingPath 'MoE4All Engine.exe'
+$launcherBuildParameters = @{ OutputPath = $windowLauncherPath; Version = $Version }
+if ($LauncherBuildDirectory) { $launcherBuildParameters.BuildDirectory = Resolve-RepoPath $LauncherBuildDirectory }
+& $launcherBuildScript @launcherBuildParameters
+if (-not (Test-Path -LiteralPath $windowLauncherPath -PathType Leaf)) {
+    throw "Launcher build did not produce $windowLauncherPath"
+}
+
 $packagedScripts = @(
+    'moe4all.ico'
+    'benchmark-hardware.ps1'
     'infr-wizard.ps1'
+    'infr-dashboard.ps1'
+    'infr-dashboard-state.ps1'
+    'wizard-console.cs'
+    'wizard-desktop.cs'
+    'wizard-theme.cs'
+    'wizard-prompts.cs'
+    'wizard-runtime.cs'
+    'wizard-downloads.cs'
+    'wizard-markdown.cs'
+    'wizard-workspaces.cs'
+    'wizard-api-status.cs'
+    'wizard-runtime-bridge.ps1'
     'moe4all-update-common.ps1'
     'apply-engine-update.ps1'
 )
@@ -84,6 +116,19 @@ foreach ($script in $packagedScripts) {
         throw "Required release script is missing: $sourcePath"
     }
     Copy-Item -LiteralPath $sourcePath -Destination (Join-Path $stagingPath "scripts\$script")
+}
+
+if (-not $WithoutImageCodecs) {
+    $codecPath = Resolve-RepoPath $CodecDirectory
+    $codecFiles = @('heif.dll', 'libde265.dll', 'libheif-LICENSE.txt', 'libde265-LICENSE.txt', 'SOURCES.txt')
+    if (Test-Path -LiteralPath (Join-Path $codecPath 'dav1d.dll')) {
+        $codecFiles += @('dav1d.dll', 'dav1d-LICENSE.txt')
+    }
+    New-Item -ItemType Directory -Path (Join-Path $stagingPath 'image-codecs') -Force | Out-Null
+    foreach ($file in $codecFiles) {
+        Copy-Item -LiteralPath (Join-Path $codecPath $file) -Destination (Join-Path $stagingPath "image-codecs\$file")
+    }
+    Copy-Item -LiteralPath (Join-Path (Split-Path $codecPath -Parent) 'image-codec-sources.tar.gz') -Destination $outputFullPath -Force
 }
 
 $manifestFiles = foreach ($file in (Get-ChildItem -LiteralPath $stagingPath -File -Recurse | Sort-Object FullName)) {

@@ -134,6 +134,19 @@ cfg_struct! {
         /// Worker threads. Sourced from the CLI's `-t`; still PUBLISHED as `RAYON_NUM_THREADS`
         /// because rayon has no other input. Not an `INFR_*` knob.
         threads: Option<usize> = None,
+        /// Prepare the next token's immutable plan on a bounded CPU worker while the current
+        /// step executes and its result is processed. Backends without CPU-only concurrent
+        /// compilation retain inline preparation. Does not execute unconfirmed tokens.
+        decode_prepare_ahead: bool = true,
+        /// Prepare one unsubmitted Decode command prefix during the current forward.
+        /// Unsupported backends and phase/resource changes retain ordinary execution.
+        decode_command_ahead: bool = true,
+        /// Submit an acknowledged prepared prefix before suffix setup to overlap CPU work.
+        /// Unsupported execution retains the ordinary first submit.
+        decode_command_early_submit: bool = true,
+        /// Extend acknowledged command lookahead through the first resident expert submission.
+        /// Requires command-ahead and early-submit; unsupported shapes keep the shorter prefix.
+        decode_command_resident: bool = true,
     }
 }
 
@@ -230,6 +243,9 @@ cfg_struct! {
         /// Upload future streamed MoE layers on the host worker while the GPU computes the current
         /// layer. `INFR_SYNC_PREFILL_UPLOAD` disables the overlap for diagnostics.
         prefill_upload_async: bool = true,
+        /// Keep the streamed-MoE lane pipeline warm across consecutive Prefill chunks. The final
+        /// layers upload the next chunk's opening layers without executing that chunk early.
+        prefill_cross_chunk: bool = true,
         /// Predict the next Qwen3.8 Decode router from the current layer input and admit useful
         /// expert blocks at the cold LRU edge while the GPU executes intervening work.
         /// Experimental and opt-in: `INFR_EXPERT_PREFETCH` enables it for A/B diagnostics.
@@ -261,8 +277,12 @@ cfg_struct! {
         /// machine whose RAM is better spent elsewhere.
         dram_bypass: bool = false,
         /// Alias eligible DRAM pager arenas through `VK_EXT_external_memory_host` so Vulkan can
-        /// DMA promotions into VRAM. Unsupported devices transparently keep CPU ReBAR copies.
+        /// read them from shaders or copy them into VRAM. Does not control the transfer queue.
+        /// Unsupported devices transparently keep direct or staged uploads.
         host_dma: bool = true,
+        /// Use a transfer-only Vulkan queue for pager uploads when supported. Independent from
+        /// `host_dma`: staging can use this queue without importing the RAM expert cache.
+        dedicated_transfer: bool = true,
         /// `INFR_LAYER_MAJOR`, TRI-state syntax: `None` and `Some(false)` use the chunk-major
         /// default; `Some(true)` forces layer-major where the backend and architecture support it.
         ///
@@ -297,6 +317,14 @@ cfg_struct! {
         sg_nr: u32 = 2,
         /// `INFR_GEMV_ID_GRID_NR`: output rows handled per 64-thread paged IQ id-GEMV workgroup.
         id_grid_nr: u32 = 8,
+        /// Output rows per immutable-codebook paged IQ2_S/IQ3_S workgroup. None selects the
+        /// measured device policy; Some(1/2/4/8) is an explicit A/B override.
+        id_grid_buffer_nr: Option<u32> = None,
+        /// Immutable IQ codebooks. None selects measured Windows/RDNA3 Decode shapes only.
+        id_grid_buffer: Option<bool> = None,
+        /// Bit-identical Wave32 large-K Q8_0 Decode GEMV. None selects measured Windows/RDNA3
+        /// Decode shapes only; Some(false/true) is an explicit A/B override.
+        q8_wave32: Option<bool> = None,
         /// The selected GEMV variant, COMPUTED from two keys exactly as `GemvKnobs::resolve`
         /// does it: `INFR_NO_GEMV_REG` present ⇒ `None` (and it silently wins over
         /// `INFR_GEMV_VARIANT`); otherwise `INFR_GEMV_VARIANT`, else `Some("reg")`.
@@ -337,6 +365,9 @@ cfg_struct! {
 
         /// `INFR_NO_GEMM_WARP` (inverted).
         gemm_warp: bool = true,
+        /// `INFR_NO_NARROW_F32_GEMV` (inverted). Expand measured Q8_0/BF16 narrow
+        /// projections once per chunk, then use batched F32 GEMV on qualified Navi31.
+        narrow_f32_gemv: bool = true,
         /// `INFR_GEMM_WIDE_TILE`.
         gemm_wide_tile: bool = false,
         /// `INFR_GEMM_DIRECT_A` — fuse the store_f16 pass into the A_GLOBAL warp GEMM by
@@ -348,6 +379,9 @@ cfg_struct! {
         bm16: bool = true,
         /// `INFR_NO_MMQ` (inverted).
         mmq: bool = true,
+        /// `INFR_NO_QWEN_HC_DOWN_PREFETCH` (inverted): use the measured PF4 HC-down kernel on
+        /// Windows RDNA3 for Qwen3.8's exact Q8_0 single-row shape.
+        qwen_hc_down_prefetch: bool = true,
         /// `INFR_NO_MMQ_FALLBACK` (inverted).
         mmq_fallback: bool = true,
         /// `INFR_NO_MMV` (inverted). NOT a presence knob — both sites are `is_err()`. Getting
@@ -383,12 +417,123 @@ cfg_struct! {
         moe_topk_sg: bool = true,
         /// Fill all eight wave32 subgroups when QSA scores a single decode row.
         qsa_score_decode8: bool = true,
+        /// Experimental Qwen3.8 QSA prepare fusion. Concatenates the indexer Q/K projections and
+        /// fuses raw-K cache write with query norm/RoPE. Kept off until model-level A/B validation.
+        qsa_prepare_fused: bool = false,
+        /// Down promotion overlap. None selects measured Windows/RDNA3 deep two/three-row Decode.
+        decode_down_overlap: Option<bool> = None,
+        /// Sparse routed LUTs. None selects measured Windows/RDNA3 Qwen3.8 scalar/parallel Decode.
+        decode_sparse_lut: Option<bool> = None,
+        /// Earlier FFN submit. None selects measured Qwen3.8 Decode without expert prefetch.
+        decode_early_submit: Option<bool> = None,
+        /// Paged Decode: continue full-hit MoE layers on GPU and pause only at the first miss.
+        /// Unsupported devices, expert formats and execution modes fall back automatically.
+        decode_gpu_resident: bool = true,
+        /// Bound speculative work and missed-layer recovery; ordinary Decode only.
+        decode_gpu_resident_layers: usize = 16,
+        /// Resident rolling-submit depth. 0 selects the graph's model-tuned value.
+        decode_gpu_resident_submit_layers: usize = 0,
+        /// Experiment: coalesce only certified GPU-owned mapped runs; 0 disables, 4 enables.
+        /// Host-required entries retain their original submit cadence. No preparation horizon grows.
+        decode_gpu_resident_pure_mapped_layers: usize = 0,
+        /// Rolling retirement depth (clamped to 1..2). GPU-owned HOST-sensitive runs allow
+        /// one extra speculative segment; certified mapped-only spans may continue freely.
+        decode_gpu_resident_inflight: usize = 1,
+        /// Keep resident predicates and LUT tape in coherent mapped VRAM when the device supports it.
+        decode_gpu_resident_mapped_metadata: bool = true,
+        /// Keep the published routing journal in coherent mapped VRAM, with readback fallback.
+        decode_gpu_resident_mapped_journal: bool = true,
+        /// Drain resident chunks to their own fence instead of waiting for the entire queue (A/B).
+        decode_gpu_resident_fence_wait: bool = false,
+        /// Cache immutable physical addresses and use dense slot protection for resident LUTs.
+        decode_gpu_resident_fast_lut: bool = true,
+        /// Fuse ordinary 3..=8-row router selection with GPU-owned admission when supported.
+        /// False retains the established separate router/owner recording for diagnosis.
+        decode_gpu_resident_many_row: bool = true,
+        /// Continue resident hits while a miss notice starts host-side recovery.
+        decode_gpu_resident_hit_first: bool = true,
+        /// GPU miss copy from imported RAM. None selects ordinary 1..=8-row Decode;
+        /// true also permits experimental multirow/Verify, false disables it.
+        /// Unmapped sources, bounded host tiers and exhausted safe destinations retain recovery.
+        decode_gpu_resident_copy: Option<bool> = None,
+        /// GPU copy workgroups for serial and overlap paths. 0 selects 8 for both variants;
+        /// explicit values clamp to 1..=8. Performance qualified on RX 7900 XTX only.
+        decode_gpu_resident_copy_groups: usize = 0,
+        /// Bounded compute copy concurrent with resident hit projections.
+        /// Requires serial-copy eligibility; false preserves its copy-then-full-FFN path.
+        decode_gpu_resident_copy_overlap: bool = true,
+        /// Split owned GPU role copies around miss Gate/Up. False retains the unsplit schedule.
+        decode_gpu_resident_role_pipeline: bool = false,
+        /// Trial H-only chunk32 FFN for independent rows4 IQ2S/IQ4NL, NE2560/NFF640/top-k10.
+        decode_gpu_resident_splitk_hit: bool = false,
+        /// Extend the splitk-hit trial to qualified rows4 IQ3S/IQ4NL geometry.
+        /// Requires decode_gpu_resident_splitk_hit; false preserves IQ2S-only admission.
+        decode_gpu_resident_splitk_iq3_hit: bool = false,
+        /// Submit guarded ordinary-Decode recovery while a certified CPU-only upload completes.
+        /// The independent host timeline also retires the old notice epoch.
+        decode_gpu_resident_host_ready: bool = true,
+        /// Reuse a bounded CPU upload helper so old SKIP/ACK observations can overlap uploads.
+        /// False retains inline upload on the notice producer; ownership/protocol are unchanged.
+        decode_gpu_resident_upload_worker: bool = true,
+        /// Wait submitted resident fences on a dedicated host thread (driver scheduling A/B).
+        decode_gpu_resident_waiter: bool = false,
+        /// Give each checked layer immutable predicate words to avoid predicate read/write barriers.
+        decode_gpu_resident_immutable_predicates: bool = true,
+        /// Receive GPU notices and prepare miss uploads on a separate host producer thread.
+        decode_gpu_resident_notice_thread: bool = true,
+        /// Copy small mapped miss batches on the notice producer. None selects the context-aware
+        /// Decode policy; Some(0) disables it and Some(KiB) is an explicit A/B override.
+        /// Capped at 8192; imported DMA and ordinary/Prefill uploads are unchanged.
+        decode_gpu_resident_mapped_serial_max_kib: Option<usize> = None,
+        /// Queue miss recovery before retiring old resident chunks (rolling cap one).
+        decode_gpu_resident_early_recovery: bool = true,
+        /// Plain MoE Decode full-graph mode. None enables models without a host interlock and uses
+        /// the measured context policy for FlashNext PLE; Some(false/true) is a diagnostic override.
+        decode_gpu_resident_full_graph: Option<bool> = None,
+        /// A/B GPU-produced indirect dispatch sizes instead of conditional-rendering commands.
+        decode_gpu_resident_indirect_predicates: bool = false,
+        /// Submit a CPU-miss result/merge immediately instead of waiting for the next router (A/B).
+        cpu_miss_early_submit: bool = false,
+        /// Fuse the one-row F32 CPU input readback into routing, avoiding a separate copy.
+        cpu_miss_input_tap: bool = false,
+        /// Write completed CPU outputs into disjoint mapped miss slots, avoiding staging copies.
+        cpu_miss_direct_result: bool = false,
+        /// Experimental single-miss merge reads the small host result without a scatter copy.
+        cpu_miss_host_result: bool = false,
+        /// Experimental scalar Decode offload, excluding the PLE layer. AVX2+FMA is required;
+        /// zero or unsupported geometry/source tiers keep GPU. Counts are physical workers.
+        cpu_miss_threads: usize = 0,
+        /// Offload the whole missing set only when its assignment count is within 1..=this cap.
+        /// Supported caps are 1-3; invalid values disable offload rather than pruning experts.
+        cpu_miss_max: usize = 1,
+        /// IQ3_S remains GPU-only unless explicitly included for diagnostic comparison.
+        cpu_miss_iq3: bool = false,
+        /// Bounded idle spin for the private miss pool only (iterations, not microseconds).
+        cpu_miss_spin: u32 = 16384,
+        /// Bounded coordinator polling inside a Decode burst; zero retains channel sleeping.
+        cpu_miss_poll: u32 = 0,
+        /// Park private helpers after publishing compute/promotion, without an empty pool job.
+        cpu_miss_idle_park: bool = false,
+        /// End the private CPU burst once per completed forward, freeing helpers for next PLE.
+        cpu_miss_token_park: bool = false,
+        /// Promote miss weights with the private CPU pool after submitting the result, not DMA.
+        cpu_miss_push: bool = false,
+        /// Diagnostic only: retain GPU miss computation and compare its raw output to the CPU.
+        cpu_miss_validate: bool = false,
+        /// Experimental independent FMA chains; changes reduction order, never activation dtype.
+        cpu_miss_split_acc: bool = false,
+        /// Experimental scale-grouped F32 dot; changes rounding, not activation precision.
+        cpu_miss_grouped_dot: bool = false,
+        /// Match GPU denormal flushing inside CPU miss tasks only, restoring each thread's MXCSR.
+        cpu_miss_flush_denormals: bool = false,
         /// Multi-workgroup exact radix selection for deep single-row QSA decode.
         qsa_topk_parallel: bool = true,
+        /// Exact QSA count prefixes. None selects the measured Windows RDNA3 parallel top-512 path.
+        qsa_topk_scan: Option<bool> = None,
         /// `INFR_CANVAS_CHUNK_N` (`tier::EnvRows`, floored at 1).
         canvas_chunk_n: usize = 3,
 
-        /// `INFR_FLASH_SPLITS`.
+        /// `INFR_FLASH_SPLITS`: 1..=8, or `None` for automatic selection.
         flash_splits: Option<usize> = None,
         /// `INFR_FLASH_BM`: compared to the LITERAL `"32"`, not parsed as an int.
         flash_bm32: bool = false,
@@ -400,13 +545,22 @@ cfg_struct! {
         flash_dequant: bool = false,
         /// `INFR_NO_FLASH_WARP` (inverted).
         flash_warp: bool = true,
+        /// `INFR_AMDVLK_HD256_FLASH` — value-aware (empty or `0` turns it off). hd256 prefill on the AMD
+        /// proprietary driver (amdvlk / LLPC) uses the fused flash warp kernel. LLPC faults
+        /// (`0xc0000005` inside `vkCreateComputePipelines`, `amdvlk64.dll+0x2b65705`) when it
+        /// compiles that shader's FULLY-UNROLLED IR, so `attn_flash_warp_hd256.comp` now ships two
+        /// builds — the unrolled default and a `-DNO_UNROLL` twin — and the recorder gives amdvlk
+        /// the twin. Same math, same dispatch shape: the pick is only about which IR this compiler
+        /// can take. Set false to drop hd256 prefill back to the coopmat
+        /// `attn_qk`/`softmax`/`attn_pv` tier on a driver that still faults.
+        amdvlk_hd256_flash: bool = true,
         /// `INFR_NO_NC_FA` (inverted).
         nc_fa: bool = true,
         /// `INFR_NO_QK_WARP` (inverted).
         qk_warp: bool = true,
         /// `INFR_NO_PV_WARP` (inverted).
         pv_warp: bool = true,
-        /// `INFR_PV_SPLITS`.
+        /// `INFR_PV_SPLITS`: 1..=8, or `None` for automatic selection.
         pv_splits: Option<usize> = None,
         /// `INFR_NO_ATTN_HD`: a `presence` knob despite the `NO_` spelling — sanctioned negative
         /// field (§4).
@@ -429,9 +583,23 @@ cfg_struct! {
         /// kernel to use 1024-key chunks. All f16, prefill and other head-dim paths stay capped at
         /// 512; disabling this restores the previous Q8 split/combine geometry.
         q8_decode_chunk1024: bool = true,
+        /// `INFR_Q8_DECODE_REPLAY_CHUNK1024` — extend the record-once Q8 hd256 decode tape from
+        /// 512 to 1024 keys per split. The isolated kernel is faster, but the Qwen3.6-35B paged-MoE
+        /// end-to-end path regressed at both 30K and 150K, so production replay keeps 512 by default.
+        q8_decode_replay_chunk1024: bool = false,
         /// `INFR_NO_Q8_QK_F16` (inverted) — use packed fp16 products for the Q8 hd256 Q.K pass;
         /// softmax and P.V accumulation remain fp32. The fp32 Q.K build remains a fallback.
         q8_qk_f16: bool = true,
+        /// `INFR_NO_Q8_QK_I8` (inverted) — allow measured devices to quantize the one-token query
+        /// per native Q8 block and use packed signed-int8 dot products against cached K codes.
+        /// Device policy keeps unmeasured drivers on the fp16 Q.K path.
+        q8_qk_i8: bool = true,
+        /// `INFR_Q8_KV_WRITE_FUSION` — in record-once decode, quantize the rotated K
+        /// row directly from QkNormRope's LDS into the planar Q8 cache. Disabling it restores the
+        /// f16 scratch write followed by the standalone Q8 quantization dispatch.
+        q8_kv_write_fusion: bool = false,
+        /// Bounded static segmented Q8 K norm/RoPE+write. Flat replay remains independently off.
+        q8_kv_write_segmented: bool = true,
         /// `INFR_NO_Q8_PV_F16` (inverted) — use packed fp16 only for Q8 V dequantization before
         /// converting back to fp32; softmax weighting and P.V accumulation remain fp32.
         q8_pv_f16: bool = true,
@@ -439,6 +607,59 @@ cfg_struct! {
         q8_decode_gqa2: bool = true,
         /// Reuse each Q8 K/V read across four adjacent GQA query heads when occupancy permits.
         q8_decode_gqa4: bool = true,
+        /// Reuse the measured hd256 Q8 decode kernels for segmented KV address tables.
+        q8_decode_segmented: bool = true,
+        /// Pair-codebook decode for IQ4_NL expert MMQ on measured Windows/RDNA3 devices.
+        /// Other devices and matrix shapes retain the established scalar lookup path.
+        iq4_pair_lut: bool = true,
+        /// Packed Q3_K/Q6_K byte decode for measured BM32 expert MMQ shapes only.
+        kquant_packed_decode: bool = true,
+        /// Qualified Q8/Q6_K BN128 Prefill projections on measured Windows RX 7900 XTX.
+        /// The original BM64 path remains the per-feature fallback.
+        q8_prefill_bm128: bool = true,
+        /// Exact chronological QSA Top-K collection on measured devices.
+        qsa_topk_ordered: bool = true,
+        /// Reuse probability fragments in measured hd256 Prefill register-O kernels.
+        flash_pv_reuse: bool = true,
+        /// Independent native-Q8 scalar projection pair; other row counts retain split Linears.
+        q8_linear_pair: bool = true,
+        /// Exact one-row Q8 HC up projection and ordered mix, when scratch views are disjoint.
+        hc_up_mix: bool = true,
+        /// Measured HC4/2560 PLE gate+norm LDS pair on qualified Windows/RDNA3 shapes.
+        /// Unsupported rows, devices, aliases and MTP keep the original two operations.
+        ple_gate_norm_lds: bool = true,
+        /// Preserve the exact F32 SwiGLU -> planar-Q8 boundary in one measured dispatch.
+        silu_quant_q8: bool = true,
+        /// Memoize graph-only scratch analysis within one immutable compiled plan.
+        static_scratch_memo: bool = true,
+        /// Retire earlier paged Decode submissions while its final submission executes.
+        /// The forward still drains completely before results, callbacks or phase changes.
+        static_decode_tail_overlap: bool = true,
+        /// QSA Prefill Q8 K/V reuse mode. `2` keeps two heads in registers; `12` uses the
+        /// Qwen3.8-specific LDS-tiled full-GQA path. Unsupported shapes fall back safely.
+        qsa_prefill_gqa: usize = 12,
+        /// K/V tile used by the Qwen3.8 LDS GQA12 path. `16` keeps per-key online softmax;
+        /// `32` uses a FlashAttention-style tile merge.
+        qsa_prefill_tile: usize = 32,
+        /// Use F16 cooperative-matrix QK inside the Qwen3.8 Flash32 QSA Prefill path when the
+        /// active Vulkan device exposes the trusted 16x16x16 shape.
+        qsa_prefill_coopmat: bool = true,
+        /// Also use cooperative-matrix PV in that path. Kept separate so QK-only remains an
+        /// exact runtime A/B fallback on drivers where F16 probability staging is not profitable.
+        qsa_prefill_coopmat_pv: bool = true,
+        /// Use per-row causal split-K for small target Verify QSA cohorts. Larger Prefill
+        /// batches retain the tiled kernel, and false keeps that path for same-binary A/B.
+        qsa_verify_split: bool = true,
+        /// Opt into exact-shape causal Verify IQ2_S shared-slot fusion and staged NR8.
+        /// Default off pending real-engine E2E qualification against the nonfused graph.
+        /// Other shapes, independent rows, SG and buffer-grid paths remain unchanged.
+        verify_shared_iq2_nr8: bool = false,
+        /// Reuse native expert weight decoding across adjacent causal Verify rows.
+        /// Unqualified dtypes/shapes and insufficient row reuse keep the baseline kernel.
+        verify_pair: bool = true,
+        /// Block width of the Qwen3.8 Prefill indexer scorer's 8-query F32 tile. Supported values
+        /// are 32 and 64; other values keep the established 2-query x 4-block path.
+        qsa_score_tile: usize = 32,
         /// Wave32 max/sum reduction for the coupled Q8 hd256 decode combine pass.
         q8_decode_combine_sg: bool = true,
         /// `INFR_NO_MROWS_ATTN` / `INFR_MROWS_ATTN`, an ASYMMETRIC tri-state: `Some(false)` (the
@@ -463,6 +684,9 @@ cfg_struct! {
         /// default after dense-vs-strided output/state parity; `INFR_NO_DELTA_STRIDED` disables it
         /// and the historical `INFR_DELTA_STRIDED` opt-in remains accepted.
         delta_strided: bool = true,
+        /// Fuse single-token interleaved DeltaNet with its in-place gated norm on measured
+        /// devices. Multi-token, independent-state rows and checkpoint traces keep split ops.
+        delta_fused_norm: bool = true,
         /// `INFR_NO_PUSH_DESC` (inverted).
         push_desc: bool = true,
         /// `INFR_NO_PIPELINE_CACHE` (inverted).
@@ -487,6 +711,32 @@ cfg_struct! {
         /// `INFR_BDA_CHUNK_BYTES`: byte cap per BDA addressing unit.
         bda_chunk_bytes: Option<u64> = None,
         }
+    }
+}
+
+impl VulkanCfg {
+    /// Capacity of the FlashAttention and non-flash PV partial-result buffers.
+    pub const MAX_ATTENTION_SPLITS: usize = 8;
+
+    /// Reject unsafe overrides after layer resolution, before creating a Vulkan device.
+    pub fn validate_attention_splits(&self) -> Result<(), ConfigError> {
+        for (path, configured) in [
+            ("kernels.vulkan.flash_splits", self.flash_splits),
+            ("kernels.vulkan.pv_splits", self.pv_splits),
+        ] {
+            if let Some(splits) = configured {
+                if !(1..=Self::MAX_ATTENTION_SPLITS).contains(&splits) {
+                    return Err(ConfigError::Value {
+                        path: path.to_owned(),
+                        message: format!(
+                            "must be in 1..={} (received {splits}); omit the override for automatic selection",
+                            Self::MAX_ATTENTION_SPLITS,
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -586,6 +836,10 @@ cfg_struct! {
             qkv_fuse: bool = true,
             /// `INFR_NO_GATED_RMSNORM` (inverted), ANDed with `caps.gated_rmsnorm` at the site.
             gated_rmsnorm: bool = true,
+            /// `INFR_NO_DELTA_AB_FUSE` (inverted), ANDed with `caps.linear_pair_f32` at the site.
+            delta_ab_fuse: bool = true,
+            /// `INFR_NO_QWEN_HC_DOWN_INJECT` (inverted), ANDed with the Vulkan-only capability.
+            qwen_hc_down_inject: bool = true,
             /// `INFR_NO_PLE_SINGLE_PAR` (inverted): use the persistent gather pool for one row.
             ple_single_parallel: bool = true,
         }
@@ -598,18 +852,44 @@ cfg_struct! {
         /// `INFR_MTP`: the EXACT string `"1"`. `INFR_MTP=true` does nothing today; the `== "1"`
         /// mapping is the behaviour-preserving one.
         mtp: bool = false,
+        /// Exact prompt-lookup proposals, independent of draft-model weights. Requests outside
+        /// the target's transactional Verify capabilities retain ordinary decode.
+        lookup: bool = false,
+        /// Maximum proposed suffix, excluding the already selected pending token (1..=3).
+        lookup_max_draft: usize = 3,
+        /// Minimum exact suffix match before proposing historical continuation tokens.
+        lookup_min_match: usize = 8,
+        /// Narrow Lookup drafts using recent acceptance; false keeps the configured maximum.
+        /// Rejection cooldown and caller/context/output budgets apply to both policies.
+        lookup_adaptive_width: bool = true,
         /// `INFR_NO_MTP_CKPT` (inverted).
         mtp_ckpt: bool = true,
         /// `INFR_NO_MTP_REPRIME` (inverted). ANDed with [`SpecCfg::mtp_ckpt`] at the site (R5).
         mtp_reprime: bool = true,
         /// `INFR_NO_MTP_DRAFT_CHAIN` (inverted).
         mtp_draft_chain: bool = true,
+        /// Compute only the required K/V writes in the last draft step; false retains the
+        /// full-step reference path for same-binary performance/correctness comparison.
+        mtp_tail_kv_only: bool = true,
+        /// Optional sorted u32 token IDs for a compact draft-only output projection.
+        /// The target always validates against its full vocabulary.
+        mtp_vocab: Option<PathBuf> = None,
         /// `INFR_NO_MTP_PLE_OVERLAP` (inverted): run VERIFY layer 0 while PLE rows are gathered.
         mtp_ple_overlap: bool = true,
         /// `INFR_SPEC_DRAFT`: draft-model path.
         draft: Option<PathBuf> = None,
         /// `INFR_SPEC_K`: draft-length upper bound.
         k: usize = 6,
+        /// Maximum attention horizon for the Qwen3.8 MTP head. The target model keeps its full
+        /// context; this only bounds the detached draft head's attention work.
+        mtp_context: usize = 32768,
+        /// Maximum target context at which automatic Qwen3.8 MTP remains enabled. Above this
+        /// boundary the target verification cost exceeds the saved decode work on the reference
+        /// RDNA3 configuration. Zero disables this automatic cutoff.
+        mtp_max_context: usize = 49152,
+        /// Let two active Qwen3.8 lanes probe batched MTP VERIFY. Disabled by default because the
+        /// ordinary batched path is faster and does not need to maintain detached side state.
+        mtp_concurrent: bool = false,
         /// `INFR_SPEC_DEBUG`.
         debug: bool = false,
         /// `INFR_DECODE_CHAIN`: decode iterations per submission.
@@ -730,6 +1010,30 @@ cfg_struct! {
         /// Runtime-only wall timing, deliberately separate from `INFR_PROF_OPS` because Vulkan
         /// timestamp profiling changes the paged ring's nowait behaviour.
         pager_profile: bool = false,
+        /// Bounded asynchronous Decode trace; independent of the blocking per-op profiler.
+        timeline_path: Option<PathBuf> = None,
+        /// Capture host spans without Vulkan timestamp queries or clock calibration.
+        timeline_cpu_only: bool = false,
+        /// Capture GPU timestamps and routing metadata without CPU phase spans.
+        timeline_gpu_only: bool = false,
+        /// `INFR_TIMELINE_RAW_KERNELS`: retain every kernel name instead of category labels.
+        timeline_raw_kernels: bool = false,
+        /// `INFR_TIMELINE_RAW_UNKNOWN`: retain names for kernels outside known categories.
+        timeline_raw_unknown: bool = false,
+        /// Diagnostic-only comma-separated device label substrings; unset captures all.
+        timeline_device_select: Option<String> = None,
+        /// Diagnostic-only GPU layer restriction. Unlabelled frontend work is excluded.
+        timeline_device_layer: Option<usize> = None,
+        /// Diagnostic-only comma-separated host span substrings; unset captures all.
+        timeline_host_select: Option<String> = None,
+        /// Optional one-shot CPU-miss weight/input fixture for local kernel diagnostics.
+        cpu_miss_fixture_dir: Option<PathBuf> = None,
+        timeline_skip_steps: usize = 64,
+        timeline_steps: usize = 16,
+        timeline_stride: usize = 128,
+        timeline_windows: usize = 12,
+        /// Zero captures any cohort size; otherwise capture exactly this many Decode lanes.
+        timeline_lanes: usize = 0,
         /// `INFR_PROF_OUT`: write the exit report as JSON to this path, in addition to stderr.
         /// (`INFR_PROFILE` — the BUILD-time host-instrumentation input read by `build.rs` — is
         /// deliberately NOT config; see [`manifest::NOT_MIGRATED`].)
@@ -1145,4 +1449,37 @@ fn edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
+}
+
+#[cfg(test)]
+#[test]
+fn resident_iq3_splitk_default_off_and_explicitly_independent_of_splitk_hit() {
+    let defaults = Config::default();
+    assert!(!defaults.kernels.vulkan.decode_gpu_resident_splitk_iq3_hit);
+    assert!(!defaults.kernels.vulkan.decode_gpu_resident_splitk_hit);
+    for splitk in [false, true] {
+        for iq3 in [false, true] {
+            let cli = ConfigLayer::cli(&ConfigOverrides {
+                sets: vec![
+                    format!("kernels.vulkan.decode_gpu_resident_splitk_hit={splitk}"),
+                    format!("kernels.vulkan.decode_gpu_resident_splitk_iq3_hit={iq3}"),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+            let (file, warnings) = file::parse_str(
+                &format!(
+                    "[kernels.vulkan]\ndecode_gpu_resident_splitk_hit={splitk}\ndecode_gpu_resident_splitk_iq3_hit={iq3}\n"
+                ),
+                Path::new("infr.toml"),
+            )
+            .unwrap();
+            assert!(warnings.is_empty());
+            for layer in [cli, file] {
+                let cfg = Config::load_from_layers(&[layer]);
+                assert_eq!(cfg.kernels.vulkan.decode_gpu_resident_splitk_iq3_hit, iq3);
+                assert_eq!(cfg.kernels.vulkan.decode_gpu_resident_splitk_hit, splitk);
+            }
+        }
+    }
 }

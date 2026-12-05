@@ -8,17 +8,221 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use ash::vk;
 
-use infr_core::{backend::Buffer, error::Result, pager_profile};
+use infr_core::{
+    backend::{Backend, Buffer},
+    config::VulkanCfg,
+    error::Result,
+    pager_profile,
+};
 
 use super::ops::ComputeKernel;
 use super::{as_vk_buf, be, Backing, VkBuffer, VulkanBackend};
 
+#[path = "recorder_owned_topk.rs"]
+pub(crate) mod owned_topk;
+
+#[path = "recorder_owned_role_pipeline.rs"]
+pub(crate) mod owned_role_pipeline;
+
+#[path = "recorder_owned_splitk_runtime.rs"]
+pub(crate) mod owned_splitk_hit;
+
+#[cfg(test)]
+#[path = "recorder_owned_indirect.rs"]
+mod owned_indirect;
+
+#[cfg(test)]
+#[path = "recorder_owned_indirect_tests.rs"]
+mod owned_indirect_tests;
+
+#[cfg(test)]
+#[path = "segmented_attention_contract.rs"]
+mod segmented_attention_contract;
+
+#[cfg(test)]
+#[path = "flash_pv_reuse_contract.rs"]
+mod flash_pv_reuse_contract;
+#[cfg(test)]
+#[path = "hd256_flash_ports_contract.rs"]
+mod hd256_flash_ports_contract;
+
+#[cfg(test)]
+#[path = "g01_cold_state_contract.rs"]
+mod g01_cold_state_contract;
+
+#[cfg(test)]
+#[path = "swiglu_quant_contract.rs"]
+mod swiglu_quant_contract;
+
+#[cfg(test)]
+#[path = "kquant_decode_contract.rs"]
+mod kquant_decode_contract;
+
+#[cfg(test)]
+#[path = "pair_verify_contract.rs"]
+mod pair_verify_contract;
+#[path = "recorder_verify_pair.rs"]
+mod verify_pairs;
+pub(crate) use verify_pairs::baseline_policy as verify_pair_baseline_policy;
+pub(crate) use verify_pairs::shared_iq2_verify_fusion_allowed;
+
+#[cfg(test)]
+#[path = "recorder_gpu_copy_overlap_tests.rs"]
+mod gpu_copy_overlap_tests;
+
+#[cfg(test)]
+#[path = "recorder_owned_payload_sync_tests.rs"]
+mod owned_payload_sync_tests;
+
+#[cfg(test)]
+#[path = "recorder_host_ready_probe_tests.rs"]
+mod host_ready_probe_tests;
+
+#[cfg(test)]
+#[path = "recorder_fence_handoff_probe_tests.rs"]
+mod fence_handoff_probe_tests;
+
+#[cfg(test)]
+#[path = "recorder_gpu_copy_payload_sweep_tests.rs"]
+mod gpu_copy_payload_sweep_tests;
+
+#[cfg(test)]
+#[path = "hc_inject_norm_sync_contract.rs"]
+mod hc_inject_norm_sync_contract;
+
 pub(crate) const QSA_TOPK_PARALLEL_MIN_BLOCKS: u32 = 4096;
 pub(crate) const QSA_TOPK_PARALLEL_WORK_BYTES: usize = (64 * 256 + 2) * 4;
 const QSA_TOPK_PARALLEL_MAX_GROUPS: u32 = 64;
+// Shader ABI: five status words, two predicates per checked layer, one immutable seed.
+pub(crate) const RESIDENT_MAX_LAYERS: usize = 128;
+pub(crate) const RESIDENT_SEED_WORD: usize = 5 + 2 * RESIDENT_MAX_LAYERS;
+pub(crate) const RESIDENT_CONTROL_BYTES: usize = (RESIDENT_SEED_WORD + 1) * 4;
+// Resident journal ABI shared with gpu_resident_{check,hit_check}.comp. Keep routed ids and
+// per-row masks disjoint for every supported cohort, including eight rows x top-16.
+pub(crate) const RESIDENT_JOURNAL_ID_WORDS: usize = infr_core::backend::MAX_DECODE_ROWS * 16;
+pub(crate) const RESIDENT_JOURNAL_MASK_WORD: usize = RESIDENT_JOURNAL_ID_WORDS;
+pub(crate) const RESIDENT_JOURNAL_MASK_WORDS: usize = infr_core::backend::MAX_DECODE_ROWS;
+pub(crate) const RESIDENT_JOURNAL_JOB_COUNT_WORD: usize =
+    RESIDENT_JOURNAL_MASK_WORD + RESIDENT_JOURNAL_MASK_WORDS;
+pub(crate) const GPU_COPY_PREDICATE_WORDS: usize = 4;
+const GPU_COPY_PREPARE_PUSH_BYTES: u32 = 19 * 4;
+const GPU_OWNED_FAST_PUSH_BYTES: u32 = 31 * 4;
+pub(crate) const RESIDENT_JOURNAL_STATUS_WORD: usize =
+    RESIDENT_JOURNAL_MASK_WORD + RESIDENT_JOURNAL_MASK_WORDS + 3;
+pub(crate) const RESIDENT_JOURNAL_WORDS: usize = RESIDENT_JOURNAL_STATUS_WORD + 1;
+pub(crate) const RESIDENT_JOURNAL_BYTES: usize = RESIDENT_JOURNAL_WORDS * 4;
+
+fn owned_recovery_seed_shape_valid(
+    control_bytes: usize,
+    journal_bytes: usize,
+    candidate_bytes: usize,
+    params: [u32; 4],
+) -> bool {
+    control_bytes == RESIDENT_CONTROL_BYTES
+        && candidate_bytes >= 48
+        && candidate_bytes.is_multiple_of(16)
+        && journal_bytes.is_multiple_of(RESIDENT_JOURNAL_BYTES)
+        && params[0] < params[1]
+        && params[1] as usize <= RESIDENT_MAX_LAYERS
+        && (params[0] as usize) < journal_bytes / RESIDENT_JOURNAL_BYTES
+}
+
+fn owned_notice_ranges(ordinal: usize, lengths: [usize; 3]) -> [(usize, usize); 3] {
+    assert!(ordinal < RESIDENT_MAX_LAYERS);
+    let job_bytes = RESIDENT_JOURNAL_ID_WORDS * 3 * 32;
+    let ranges = [
+        (0, 16),
+        (ordinal * RESIDENT_JOURNAL_BYTES, RESIDENT_JOURNAL_BYTES),
+        (ordinal * job_bytes, job_bytes),
+    ];
+    for ((offset, bytes), length) in ranges.into_iter().zip(lengths) {
+        assert!(offset <= length && bytes <= length - offset);
+    }
+    ranges
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_owned_notice_ranges_cover_only_current_ordinal() {
+    let job_bytes = RESIDENT_JOURNAL_ID_WORDS * 3 * 32;
+    let lengths = [
+        RESIDENT_CONTROL_BYTES,
+        RESIDENT_MAX_LAYERS * RESIDENT_JOURNAL_BYTES,
+        RESIDENT_MAX_LAYERS * job_bytes,
+    ];
+    for ordinal in [0, 1, 16, 47, RESIDENT_MAX_LAYERS - 1] {
+        let ranges = owned_notice_ranges(ordinal, lengths);
+        assert_eq!(ranges[0], (0, 16));
+        assert_eq!(
+            ranges[1],
+            (ordinal * RESIDENT_JOURNAL_BYTES, RESIDENT_JOURNAL_BYTES)
+        );
+        assert_eq!(ranges[2], (ordinal * job_bytes, job_bytes));
+        for component in 0..3 {
+            let mut truncated = lengths;
+            truncated[component] = ranges[component].0 + ranges[component].1 - 1;
+            assert!(std::panic::catch_unwind(|| owned_notice_ranges(ordinal, truncated)).is_err());
+        }
+    }
+    assert!(
+        std::panic::catch_unwind(|| owned_notice_ranges(RESIDENT_MAX_LAYERS, lengths)).is_err()
+    );
+}
+
+const RESIDENT_DISPATCH_CAPACITY: usize = 8192;
+const RESIDENT_REGION_CAPACITY: usize = 4096;
+const RESIDENT_DIMENSIONS_BASE: usize = RESIDENT_REGION_CAPACITY * 4;
+
+pub(crate) struct ResidentIndirect {
+    metadata: std::sync::Arc<dyn Buffer>,
+    commands: std::sync::Arc<dyn Buffer>,
+    dispatch_cursor: std::sync::atomic::AtomicUsize,
+    region_cursor: std::sync::atomic::AtomicUsize,
+}
+
+impl ResidentIndirect {
+    pub(crate) fn new(be_: &VulkanBackend) -> Result<Self> {
+        Ok(Self {
+            metadata: std::sync::Arc::from(be_.alloc_uninit(
+                (RESIDENT_DIMENSIONS_BASE + RESIDENT_DISPATCH_CAPACITY * 3) * 4,
+                infr_core::backend::BufferUsage::Staging,
+            )?),
+            commands: std::sync::Arc::from(be_.alloc_uninit(
+                RESIDENT_DISPATCH_CAPACITY * 12,
+                infr_core::backend::BufferUsage::Activations,
+            )?),
+            dispatch_cursor: std::sync::atomic::AtomicUsize::new(0),
+            region_cursor: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn reset_after_drain(&self) {
+        self.dispatch_cursor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.region_cursor
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn write_words(&self, start: usize, words: &[u32]) {
+        let ptr = as_vk_buf(self.metadata.as_ref())
+            .unwrap()
+            .mapped_ptr()
+            .unwrap();
+        assert!((start + words.len()) * 4 <= self.metadata.len_bytes());
+        // Each region is finalized before submission and retained until its GPU readers drain.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr(),
+                ptr.add(start * 4).cast::<u32>(),
+                words.len(),
+            );
+        }
+    }
+}
 
 /// Coopmat prefill shmem-staging mode for `attention_prefill_flash` (Levers 2 & 5,
 /// kv-decode-perf-levers). `Off` = the default direct coopMatLoad from the bound descriptor.
@@ -45,13 +249,13 @@ fn flash_split_count(
 ) -> u32 {
     match configured.and_then(|v| u32::try_from(v).ok()) {
         Some(v) => v,
-        None if prefer_deep_splits && kv_len >= 65_536 => 8,
+        None if prefer_deep_splits && kv_len >= 65_536 => VulkanCfg::MAX_ATTENTION_SPLITS as u32,
         None => {
             if base_wg >= 1024 || kv_len < 4096 {
                 1
             } else {
                 (2048 / base_wg.max(1))
-                    .clamp(2, 8)
+                    .clamp(2, VulkanCfg::MAX_ATTENTION_SPLITS as u32)
                     .min((kv_len / 2048).max(1) as u32)
             }
         }
@@ -213,6 +417,16 @@ fn native_sg_choice(
     matches!(nr, 2 | 4 | 8).then_some(nr)
 }
 
+fn native_q8_wave32_choice(
+    dtype: infr_core::DType,
+    in_f: usize,
+    out_f: usize,
+    enabled: bool,
+) -> Option<u32> {
+    (dtype == infr_core::DType::Q8_0 && enabled && out_f >= 1024 && in_f.is_multiple_of(32))
+        .then_some(if in_f <= 2560 && out_f < 131072 { 4 } else { 2 })
+}
+
 /// NUM_ROWS for the reassociation-tolerant subgroup id-indexed decode GEMV
 /// (`native_gemv_id_multi_sg.comp`), or `None` to keep the tree id kernel. Same projection-band
 /// discipline as [`native_sg_choice`], but covers BOTH Q6_K (Qwen3-30B expert down, out_f≈2048 — the
@@ -351,6 +565,167 @@ fn splitk_reduce_extents(m: usize, n: usize) -> (usize, usize) {
 
 /// A batched-MoE expert-GEMM kernel variant: `(kernel name, SPIR-V)`.
 type MmqKern = (&'static str, &'static [u32]);
+
+pub(crate) fn q8_prefill_bm128_applies(
+    enabled: bool,
+    measured: bool,
+    default_ag: bool,
+    dtype: infr_core::DType,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    enabled
+        && measured
+        && default_ag
+        && dtype == infr_core::DType::Q8_0
+        && matches!(
+            (k, n, m),
+            (3072, 8192, 512)
+                | (8192, 3072, 1024)
+                | (3072, 12288, 512 | 1024)
+                | (2560, 10240, 1024)
+                | (2560, 12288, 1024)
+        )
+}
+
+/// Extend the original six Q8 tuples only to measured large projection shapes.
+/// BM128 writes complete row tiles: ragged Prefill tails must retain BM64.
+/// Windows RX 7900 XTX qualification and the existing A_GLOBAL debug overrides
+/// are supplied by the caller. No expert MMQ, small-M or BF16 routing changes.
+pub(crate) fn dense_prefill_bm128_applies(
+    enabled: bool,
+    measured: bool,
+    default_ag: bool,
+    dtype: infr_core::DType,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    if q8_prefill_bm128_applies(enabled, measured, default_ag, dtype, m, k, n) {
+        return true;
+    }
+    let min_rows = match (dtype, k, n) {
+        (infr_core::DType::Q8_0, 2560, 10240 | 12288)
+        | (infr_core::DType::Q8_0, 2048, 4096 | 8192) => 1024,
+        (infr_core::DType::Q6K, 2048, 4096 | 8192) => 2048,
+        _ => return false,
+    };
+    enabled && measured && default_ag && (min_rows..=12288).contains(&m) && m.is_multiple_of(128)
+}
+
+fn kquant_packed_applies(
+    enabled: bool,
+    measured: bool,
+    small: bool,
+    paged: bool,
+    wide_bn: bool,
+    dtype: infr_core::DType,
+    k: usize,
+    n: usize,
+) -> bool {
+    enabled
+        && measured
+        && small
+        && match (dtype, paged, wide_bn) {
+            (infr_core::DType::Q3K, _, false) => {
+                matches!((k, n), (3072, 1024) | (1024, 3072))
+            }
+            (infr_core::DType::Q6K, true, false) | (infr_core::DType::Q6K, false, true) => {
+                matches!((k, n), (2048, 512) | (512, 2048))
+            }
+            _ => false,
+        }
+}
+
+#[test]
+fn packed_mmq_preserves_wide_and_unmeasured_fallbacks() {
+    use infr_core::DType;
+    for enabled in [false, true] {
+        for measured in [false, true] {
+            for small in [false, true] {
+                for paged in [false, true] {
+                    for wide_bn in [false, true] {
+                        for dtype in [
+                            DType::Q2K,
+                            DType::Q3K,
+                            DType::Q4K,
+                            DType::Q5K,
+                            DType::Q6K,
+                            DType::Q8_0,
+                        ] {
+                            for (k, n) in [
+                                (3072, 1024),
+                                (1024, 3072),
+                                (2048, 512),
+                                (512, 2048),
+                                (2560, 640),
+                                (640, 2560),
+                                (512, 1920),
+                            ] {
+                                let geometry = match dtype {
+                                    DType::Q3K => matches!((k, n), (3072, 1024) | (1024, 3072)),
+                                    DType::Q6K => matches!((k, n), (2048, 512) | (512, 2048)),
+                                    _ => false,
+                                };
+                                let route = match dtype {
+                                    DType::Q3K => !wide_bn,
+                                    DType::Q6K => paged != wide_bn,
+                                    _ => false,
+                                };
+                                assert_eq!(
+                                    kquant_packed_applies(
+                                        enabled, measured, small, paged, wide_bn, dtype, k, n
+                                    ),
+                                    enabled && measured && small && geometry && route,
+                                    "dtype={dtype:?} paged={paged} wide={wide_bn} k={k} n={n}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn iq4_pair_lut_applies(
+    enabled: bool,
+    measured_device: bool,
+    dtype: infr_core::DType,
+    k: usize,
+    n: usize,
+) -> bool {
+    enabled && measured_device && dtype == infr_core::DType::Iq4Nl && k == 640 && n == 2560
+}
+
+#[cfg(test)]
+#[test]
+fn iq4_pair_lut_keeps_unmeasured_devices_and_shapes_on_fallback() {
+    use infr_core::DType::*;
+    for dtype in [
+        Iq4Nl, Iq4Xs, Iq2S, Iq2Xs, Iq3S, Iq3Xxs, Q2K, Q3K, Q4K, Q5K, Q6K, Q8_0,
+    ] {
+        for (k, n) in [
+            (640, 2560),
+            (2560, 640),
+            (512, 2048),
+            (1024, 3072),
+            (32, 64),
+            (640, 512),
+        ] {
+            for enabled in [false, true] {
+                for measured in [false, true] {
+                    let expected = enabled && measured && dtype == Iq4Nl && (k, n) == (640, 2560);
+                    assert_eq!(
+                        iq4_pair_lut_applies(enabled, measured, dtype, k, n),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// ONE dtype-keyed source of truth for batched-MoE expert-GEMM kernel selection, driving BOTH the
 /// resident (`_xp`) dispatch in [`Recorder::matmul_mmq_experts`] and the paged (`_xpg`) one in
@@ -920,15 +1295,358 @@ fn bda_out_f_chunks(
     Ok(chunks)
 }
 
+struct PreparedPool {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+}
+
+/// Idle pools only: every recording or pending prefix exclusively owns its pool.
+#[derive(Default)]
+pub(crate) struct PreparedPoolCache {
+    pools: std::sync::Mutex<Vec<PreparedPool>>,
+}
+
+impl PreparedPoolCache {
+    const RETAIN: usize = 4;
+
+    /// Called by VulkanShared teardown before destroying the device.
+    pub(crate) fn destroy(&self, device: &ash::Device) {
+        for entry in self.pools.lock().unwrap().drain(..) {
+            unsafe { device.destroy_command_pool(entry.pool, None) };
+        }
+    }
+}
+
+struct PreparedPoolLease {
+    shared: std::sync::Arc<crate::VulkanShared>,
+    entry: Option<PreparedPool>,
+}
+
+impl PreparedPoolLease {
+    fn new(backend: &VulkanBackend) -> Result<Self> {
+        let shared = &backend.shared;
+        let cached = shared.recorder_prepared_pools.pools.lock().unwrap().pop();
+        let entry = match cached {
+            Some(entry) => entry,
+            None => {
+                let pool = unsafe {
+                    shared.device.create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(shared.queue_family_index)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )
+                }
+                .map_err(|e| be(format!("create prepared command pool: {e}")))?;
+                let cmd = match unsafe {
+                    shared.device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                } {
+                    Ok(cmds) => cmds[0],
+                    Err(e) => {
+                        unsafe { shared.device.destroy_command_pool(pool, None) };
+                        return Err(be(format!("allocate prepared command buffer: {e}")));
+                    }
+                };
+                PreparedPool { pool, cmd }
+            }
+        };
+        Ok(Self {
+            shared: std::sync::Arc::clone(shared),
+            entry: Some(entry),
+        })
+    }
+}
+
+impl Drop for PreparedPoolLease {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let device = &self.shared.device;
+        // The owner drops only before submission or after completion; neither needs an idle wait.
+        let reset =
+            unsafe { device.reset_command_pool(entry.pool, vk::CommandPoolResetFlags::empty()) };
+        if reset.is_ok() {
+            let mut cache = self.shared.recorder_prepared_pools.pools.lock().unwrap();
+            if cache.len() < PreparedPoolCache::RETAIN {
+                cache.push(entry);
+                return;
+            }
+        }
+        unsafe { device.destroy_command_pool(entry.pool, None) };
+    }
+}
+
+/// An unsubmitted, single-use primary prefix. Bound buffers remain caller-owned unless retained
+/// explicitly; the decode plan must validate their epoch and bindings before attaching this packet.
+pub struct PreparedCommand {
+    shared: std::sync::Arc<crate::VulkanShared>,
+    cmd: vk::CommandBuffer,
+    dispatches: usize,
+    private_pool: Option<PreparedPoolLease>,
+    pools: Vec<vk::DescriptorPool>,
+    buffer_keepalive: Vec<std::sync::Arc<dyn Buffer>>,
+    dedicated_transfer_wait: u64,
+    timeline_query: Option<crate::timeline::Query>,
+}
+
+impl PreparedCommand {
+    pub fn dispatches(&self) -> usize {
+        self.dispatches
+    }
+
+    pub(crate) fn trace_compatible(&self) -> bool {
+        // A packet recorded outside a sampled window has no timestamps. Re-record the first
+        // sampled consumer rather than silently reporting only its suffix as the whole step.
+        !infr_core::timeline::device_enabled()
+            || infr_core::timeline::context().is_none()
+            || self.timeline_query.is_some()
+    }
+
+    /// Submit the acknowledged primary directly; its private pool travels to the fence.
+    pub(crate) fn submit(mut self, backend: &VulkanBackend) -> Result<PendingSegment> {
+        if crate::adapter::preparing_commands()
+            || !std::sync::Arc::ptr_eq(&self.shared, &backend.shared)
+        {
+            return Err(be(
+                "prepared submission requires the owning execution device",
+            ));
+        }
+        let device = &self.shared.device;
+        let fence = match self.shared.recorder_fences.lock().unwrap().pop() {
+            Some(fence) => {
+                if let Err(error) = unsafe { device.reset_fences(&[fence]) } {
+                    unsafe { device.destroy_fence(fence, None) };
+                    return Err(be(format!("reset prepared fence: {error}")));
+                }
+                fence
+            }
+            None => unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+                .map_err(|error| be(format!("create prepared fence: {error}")))?,
+        };
+        let submit_span = infr_core::timeline::span("queue_submit");
+        if let Some(query) = self.timeline_query.as_mut() {
+            query.activate_prepared(infr_core::timeline::context());
+            query.submitted();
+        }
+        let result = self.shared.queue_submit_commands_recovering(
+            &[self.cmd],
+            fence,
+            Some(self.dispatches),
+            "prepared queue_submit",
+            self.dedicated_transfer_wait,
+        );
+        drop(submit_span);
+        if let Err(error) = result {
+            self.shared.recorder_fences.lock().unwrap().push(fence);
+            return Err(be(format!("prepared queue_submit: {error}")));
+        }
+        let dedicated_transfer_wait = self.dedicated_transfer_wait;
+        Ok(PendingSegment {
+            shared: std::sync::Arc::clone(&self.shared),
+            fence: Some(fence),
+            cmd: vk::CommandBuffer::null(),
+            pools: Vec::new(),
+            buffer_keepalive: Vec::new(),
+            dispatches: self.dispatches,
+            dedicated_transfer_wait,
+            prepared_prefix: Some(self),
+            submit_query_pool: vk::QueryPool::null(),
+            submit_timing_token: None,
+            submit_pager_profile: false,
+            timeline_query: None,
+            waiter: None,
+            notice_producer: None,
+            notice_fence_lease: None,
+            host_ready_wait: None,
+        })
+    }
+}
+
+impl Drop for PreparedCommand {
+    fn drop(&mut self) {
+        // Invalidate command-buffer references before returning descriptor pools and buffers.
+        self.private_pool.take();
+        self.shared
+            .recorder_desc_pools
+            .lock()
+            .unwrap()
+            .extend(self.pools.drain(..));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DescriptorAccess {
+    buffer: vk::Buffer,
+    start: u64,
+    end: u64,
+    write: bool,
+}
+
+impl DescriptorAccess {
+    fn overlaps(self, other: Self) -> bool {
+        self.buffer == other.buffer && self.start < other.end && other.start < self.end
+    }
+}
+
+#[derive(Default)]
+struct IndependentDispatchBatch {
+    accesses: Vec<DescriptorAccess>,
+    closed: bool,
+}
+
+impl IndependentDispatchBatch {
+    fn accept(&mut self, buffers: &[vk::DescriptorBufferInfo], outputs: usize) -> bool {
+        if self.closed || outputs > buffers.len() || self.accesses.len() + buffers.len() > 64 {
+            self.closed = true;
+            return false;
+        }
+        let split = buffers.len() - outputs;
+        let mut current = Vec::with_capacity(buffers.len());
+        for (index, buffer) in buffers.iter().enumerate() {
+            let end = if buffer.range == vk::WHOLE_SIZE {
+                Some(u64::MAX)
+            } else {
+                buffer.offset.checked_add(buffer.range)
+            };
+            if buffer.range == 0 || end.is_none_or(|end| end <= buffer.offset) {
+                self.closed = true;
+                return false;
+            }
+            let access = DescriptorAccess {
+                buffer: buffer.buffer,
+                start: buffer.offset,
+                end: end.unwrap(),
+                write: index >= split,
+            };
+            if self
+                .accesses
+                .iter()
+                .any(|&old| (old.write || access.write) && access.overlaps(old))
+            {
+                // An internal helper dependency ends the optimization, not its barrier.
+                self.closed = true;
+                return false;
+            }
+            current.push(access);
+        }
+        self.accesses.extend(current);
+        true
+    }
+}
+
+fn gpu_copy_overlap_eligible(
+    requested: bool,
+    verify: bool,
+    _rows: usize,
+    _independent_rows: bool,
+    pair_enabled: bool,
+    immutable: bool,
+    miss_predicate: bool,
+    indirect: bool,
+    mtp_enabled: bool,
+) -> bool {
+    requested
+        && !mtp_enabled
+        // Lookup and MTP Verify keep the existing serial-copy schedule.
+        && !verify
+        && !pair_enabled
+        && immutable
+        && miss_predicate
+        && !indirect
+}
+
+fn gpu_copy_prepare_push(
+    params: [u32; 8],
+    immutable: bool,
+    extra: [u32; 9],
+    groups: u32,
+) -> [u32; 19] {
+    assert!((1..=8).contains(&groups));
+    let mut push = [0u32; 19];
+    push[..8].copy_from_slice(&params);
+    push[8] = u32::from(immutable);
+    push[9..18].copy_from_slice(&extra);
+    push[18] = groups;
+    push
+}
+
+fn gpu_owned_fast_push(base: &[u32; 19], geometry: &[u32; 12]) -> [u32; 31] {
+    let mut push = [0; 31];
+    push[..19].copy_from_slice(base);
+    push[19..].copy_from_slice(geometry);
+    push
+}
+
+fn owned_prepare_fused_eligible(subgroup_scan: bool, base: &[u32; 19], wider_trial: bool) -> bool {
+    let used = base[6];
+    subgroup_scan
+        && (base[0] == base[6]
+            || (wider_trial && matches!(used, 8 | 10) && base[0] == used * 2)
+            // extra[3] is pool_start0 at base[12]. Only READY recovery was qualified
+            // beyond two rows; ordinary non-TopK admission keeps split preparation.
+            || (wider_trial
+                && base[12] == 1
+                && ((matches!(used, 8 | 10)
+                    && base[0].is_multiple_of(used)
+                    && (3..=8).contains(&(base[0] / used)))
+                    || (used == 16 && base[0] == 8 * 16))))
+}
+
+fn gpu_copy_payload_args_barrier(
+    buffer: vk::Buffer,
+    sub_offset: usize,
+    ordinal: usize,
+) -> vk::BufferMemoryBarrier<'static> {
+    vk::BufferMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer)
+        .offset((sub_offset + (ordinal * GPU_COPY_PREDICATE_WORDS + 1) * 4) as u64)
+        .size(12)
+}
+
+fn serial_owned_payload_read_retirement_eligible(
+    payload_reset: bool,
+    normal_tracking: bool,
+    writes_empty: bool,
+    dirty_transfer: bool,
+) -> bool {
+    payload_reset && normal_tracking && writes_empty && !dirty_transfer
+}
+
+pub(crate) struct IndependentDispatchScope<'r, 'a> {
+    recorder: &'r Recorder<'a>,
+}
+
+impl Drop for IndependentDispatchScope<'_, '_> {
+    fn drop(&mut self) {
+        self.recorder.independent_dispatch.borrow_mut().take();
+        // Payload writes use BDA, outside descriptor tracking. Always join even if a
+        // helper forced an earlier conservative barrier or recording unwinds.
+        self.recorder.global_barrier();
+    }
+}
+
 pub struct Recorder<'a> {
     be: &'a VulkanBackend,
     cmd: vk::CommandBuffer,
     /// Owns `cmd`, `pools` and `query_pool` until a submitted or persistent command takes them.
     /// The drop guard closes every recording-time `?`/unwind path without burdening each caller.
     owns_transient: std::cell::Cell<bool>,
+    prepared_pool: RefCell<Option<PreparedPoolLease>>,
+    prepared_prefix: RefCell<Option<PreparedCommand>>,
+    first_submit: RefCell<Option<std::sync::mpsc::SyncSender<()>>>,
     /// Descriptor pools, GROWN on exhaustion (a batched-MoE prefill chunk records ~50k dispatches
     /// — far beyond any fixed max_sets). The last entry is the active pool; `alloc_set` appends a
-    /// fresh one on ERROR_OUT_OF_POOL_MEMORY.
+    /// fresh one on ERROR_OUT_OF_POOL_MEMORY. Empty when push descriptors are available.
     pools: std::cell::RefCell<Vec<vk::DescriptorPool>>,
     /// Buffers referenced only by commands recorded in this recorder. Keeping an `Arc` here makes
     /// temporary transfer sources survive until blocking finish, or move into `PendingSegment`
@@ -937,6 +1655,8 @@ pub struct Recorder<'a> {
     /// Highest dedicated-transfer timeline value whose writes this command buffer consumes.
     /// Zero preserves the ordinary main-queue submit byte-for-byte.
     dedicated_transfer_wait: std::cell::Cell<u64>,
+    /// Independent host release owns its semaphore until this recording's fence retires.
+    host_ready_wait: RefCell<Option<crate::host_ready::HostReadyWait>>,
     /// Buffers written since the last barrier (for read-after-write / write-after-write detection).
     dirty_writes: RefCell<HashSet<vk::Buffer>>,
     /// Buffers read since the last barrier (for write-after-read detection).
@@ -947,6 +1667,11 @@ pub struct Recorder<'a> {
     /// Set while recording an indirect dispatch so `sync` widens the barrier to cover the
     /// indirect-command read of GPU-written dispatch args.
     indirect_pending: std::cell::Cell<bool>,
+    conditional_active: std::cell::Cell<bool>,
+    conditional_mutable: std::cell::Cell<bool>,
+    immutable_condition: std::cell::Cell<Option<(vk::Buffer, usize, usize)>>,
+    resident_indirect: RefCell<Option<std::sync::Arc<ResidentIndirect>>>,
+    indirect_region: std::cell::Cell<Option<(usize, usize)>>,
     /// Debug knobs, resolved ONCE at construction from the backend's `Config` — `debug.no_barrier`,
     /// `debug.full_barrier`, `prof.stages` (S5b). Per-dispatch paths read these fields, never a
     /// config tree walk and never the environment.
@@ -968,6 +1693,8 @@ pub struct Recorder<'a> {
     submit_query_pool: std::cell::Cell<vk::QueryPool>,
     submit_timing_token: std::cell::Cell<Option<crate::SubmitTimingToken>>,
     submit_pager_profile: std::cell::Cell<bool>,
+    timeline_query: RefCell<Option<crate::timeline::Query>>,
+    timeline_lifetime: RefCell<Option<infr_core::timeline::Span>>,
     ts_labels: RefCell<Vec<&'static str>>,
     /// Dispatches past the query-pool capacity: counted (and reported) instead of stamped.
     ts_dropped: std::cell::Cell<usize>,
@@ -984,6 +1711,7 @@ pub struct Recorder<'a> {
     t0: std::time::Instant,
     /// See [`Self::suppress_sync`]: while set, `sync` accumulates hazards without emitting.
     suppress: std::cell::Cell<bool>,
+    independent_dispatch: RefCell<Option<IndependentDispatchBatch>>,
     /// Dispatches recorded into THIS command buffer so far (counted at the `stamp` chokepoint).
     /// The submit splitter reads it to decide when the segment has grown to the device's cap —
     /// see `VulkanShared::submit_dispatch_cap` and `adapter::execute_static`.
@@ -1031,37 +1759,59 @@ fn intern_label(s: String) -> &'static str {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl<'a> Recorder<'a> {
     pub(crate) fn new(backend: &'a VulkanBackend) -> Result<Self> {
-        Self::new_inner(backend, false)
+        Self::new_inner(backend, false, false)
     }
 
     /// A recorder whose command buffer is resubmittable (no ONE_TIME_SUBMIT). `finish_record` returns
     /// a [`RecordedCmd`] the caller can replay instead of re-recording. Profiling is disabled on this
     /// path (the recorder is gone after recording, so per-replay timestamps can't be reported).
     pub(crate) fn new_persistent(backend: &'a VulkanBackend) -> Result<Self> {
-        Self::new_inner(backend, true)
+        Self::new_inner(backend, true, false)
     }
 
-    fn new_inner(backend: &'a VulkanBackend, persistent: bool) -> Result<Self> {
+    /// Record a one-use prefix on a private pool without submitting any GPU work.
+    /// Per-op profiling stays disabled; optional timeline queries travel with the command.
+    pub(crate) fn new_prepared(backend: &'a VulkanBackend) -> Result<Self> {
+        Self::new_inner(backend, false, true)
+    }
+
+    fn new_inner(backend: &'a VulkanBackend, persistent: bool, prepared: bool) -> Result<Self> {
+        let _timeline_acquire = infr_core::timeline::span("recorder_acquire");
         let profile_acquire_t0 = pager_profile::start();
         let device = &backend.shared.device;
-        let cmd_pool = backend.shared.cmd_pool.lock().unwrap();
-        let cmd = match backend.shared.recorder_cmds.lock().unwrap().pop() {
-            Some(cmd) => {
-                unsafe { device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }
-                    .map_err(|e| be(format!("reset recycled cmd buffer: {e}")))?;
-                cmd
-            }
-            None => unsafe {
-                device.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(*cmd_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-            }
-            .map_err(|e| be(format!("alloc cmd buffer: {e}")))?[0],
+        let prepared_pool = if prepared {
+            Some(PreparedPoolLease::new(backend)?)
+        } else {
+            None
         };
-        drop(cmd_pool);
+        let recycle_cmd = |cmd| {
+            if !prepared {
+                backend.shared.recorder_cmds.lock().unwrap().push(cmd);
+            }
+        };
+        let cmd = if let Some(lease) = &prepared_pool {
+            lease.entry.as_ref().unwrap().cmd
+        } else {
+            let cmd_pool = backend.shared.cmd_pool.lock().unwrap();
+            match backend.shared.recorder_cmds.lock().unwrap().pop() {
+                Some(cmd) => {
+                    unsafe {
+                        device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    }
+                    .map_err(|e| be(format!("reset recycled cmd buffer: {e}")))?;
+                    cmd
+                }
+                None => unsafe {
+                    device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(*cmd_pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                }
+                .map_err(|e| be(format!("alloc cmd buffer: {e}")))?[0],
+            }
+        };
         let begin_flags = if persistent {
             // SIMULTANEOUS_USE: the chained decode submits the SAME recorded command buffer n
             // times in one vkQueueSubmit (see RecordedCmd::replay_n) — the buffer must be legal
@@ -1076,29 +1826,36 @@ impl<'a> Recorder<'a> {
                 &vk::CommandBufferBeginInfo::default().flags(begin_flags),
             )
         } {
-            backend.shared.recorder_cmds.lock().unwrap().push(cmd);
+            recycle_cmd(cmd);
             return Err(be(format!("begin cmd buffer: {e}")));
         }
 
-        // Big pool: one descriptor set per recorded op.
-        let pool = match backend.shared.recorder_desc_pools.lock().unwrap().pop() {
-            Some(pool) => {
-                if let Err(e) = unsafe {
-                    device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
-                } {
-                    unsafe { device.destroy_descriptor_pool(pool, None) };
-                    backend.shared.recorder_cmds.lock().unwrap().push(cmd);
-                    return Err(be(format!("reset recycled descriptor pool: {e}")));
-                }
-                pool
-            }
-            None => match Self::new_desc_pool(device) {
-                Ok(pool) => pool,
-                Err(e) => {
-                    backend.shared.recorder_cmds.lock().unwrap().push(cmd);
-                    return Err(e);
-                }
-            },
+        // Only the descriptor-set fallback needs a pool; push descriptors bind inline.
+        let pool = if backend.shared.push_descriptor.is_some() {
+            None
+        } else {
+            Some(
+                match backend.shared.recorder_desc_pools.lock().unwrap().pop() {
+                    Some(pool) => {
+                        if let Err(e) = unsafe {
+                            device
+                                .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                        } {
+                            unsafe { device.destroy_descriptor_pool(pool, None) };
+                            recycle_cmd(cmd);
+                            return Err(be(format!("reset recycled descriptor pool: {e}")));
+                        }
+                        pool
+                    }
+                    None => match Self::new_desc_pool(device) {
+                        Ok(pool) => pool,
+                        Err(e) => {
+                            recycle_cmd(cmd);
+                            return Err(e);
+                        }
+                    },
+                },
+            )
         };
 
         // Per-DISPATCH stamps (auto-labels): a batched prefill chunk can record tens of
@@ -1113,7 +1870,7 @@ impl<'a> Recorder<'a> {
         let dbgcfg = &backend.cfg().debug;
         let (bda_chunk_elem_cap, bda_chunk_byte_cap) =
             bda_chunk_caps(&backend.cfg().kernels.vulkan);
-        let prof_ops = infr_core::prof::enabled(profcfg) && !persistent;
+        let prof_ops = infr_core::prof::enabled(profcfg) && !persistent && !prepared;
         let op_shapes = prof_ops && profcfg.op_shapes;
         let query_pool = if prof_ops {
             let qp = match unsafe {
@@ -1126,13 +1883,15 @@ impl<'a> Recorder<'a> {
             } {
                 Ok(qp) => qp,
                 Err(e) => {
-                    backend.shared.recorder_cmds.lock().unwrap().push(cmd);
-                    backend
-                        .shared
-                        .recorder_desc_pools
-                        .lock()
-                        .unwrap()
-                        .push(pool);
+                    recycle_cmd(cmd);
+                    if let Some(pool) = pool {
+                        backend
+                            .shared
+                            .recorder_desc_pools
+                            .lock()
+                            .unwrap()
+                            .push(pool);
+                    }
                     return Err(be(format!("create query pool: {e}")));
                 }
             };
@@ -1142,56 +1901,103 @@ impl<'a> Recorder<'a> {
             vk::QueryPool::null()
         };
 
-        let (submit_query_pool, submit_timing_token, submit_pager_profile) = if !persistent {
-            backend.shared.take_submit_timing_query().map_or(
-                (vk::QueryPool::null(), None, false),
-                |(pool, token, pager_profile)| {
-                    unsafe {
-                        device.cmd_reset_query_pool(cmd, pool, 0, 2);
-                        device.cmd_write_timestamp(
-                            cmd,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            pool,
-                            0,
-                        );
-                    }
-                    (pool, token, pager_profile)
-                },
-            )
-        } else {
-            (vk::QueryPool::null(), None, false)
-        };
+        let (submit_query_pool, submit_timing_token, submit_pager_profile) =
+            if !persistent && !prepared {
+                backend.shared.take_submit_timing_query().map_or(
+                    (vk::QueryPool::null(), None, false),
+                    |(pool, token, pager_profile)| {
+                        unsafe {
+                            device.cmd_reset_query_pool(cmd, pool, 0, 2);
+                            device.cmd_write_timestamp(
+                                cmd,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                pool,
+                                0,
+                            );
+                        }
+                        (pool, token, pager_profile)
+                    },
+                )
+            } else {
+                (vk::QueryPool::null(), None, false)
+            };
 
         if let Some(elapsed) = pager_profile::elapsed(profile_acquire_t0) {
             pager_profile::record_command_recorder_acquire(elapsed);
         }
+        let timeline_query = if persistent {
+            None
+        } else {
+            match crate::timeline::Query::new(
+                &backend.shared,
+                cmd,
+                "main",
+                backend.shared.submit_timestamp_valid_bits,
+            ) {
+                Ok(query) => query,
+                Err(error) => {
+                    unsafe {
+                        if query_pool != vk::QueryPool::null() {
+                            device.destroy_query_pool(query_pool, None);
+                        }
+                    }
+                    backend.shared.return_submit_timing_query(submit_query_pool);
+                    recycle_cmd(cmd);
+                    if let Some(pool) = pool {
+                        backend
+                            .shared
+                            .recorder_desc_pools
+                            .lock()
+                            .unwrap()
+                            .push(pool);
+                    }
+                    return Err(error);
+                }
+            }
+        };
         Ok(Self {
             be: backend,
             cmd,
             owns_transient: std::cell::Cell::new(true),
-            pools: std::cell::RefCell::new(vec![pool]),
+            prepared_pool: RefCell::new(prepared_pool),
+            prepared_prefix: RefCell::new(None),
+            first_submit: RefCell::new(None),
+            pools: std::cell::RefCell::new(pool.into_iter().collect()),
             buffer_keepalive: std::cell::RefCell::new(Vec::new()),
             dedicated_transfer_wait: std::cell::Cell::new(0),
+            host_ready_wait: RefCell::new(None),
             dirty_writes: RefCell::new(HashSet::new()),
             dirty_reads: RefCell::new(HashSet::new()),
             dirty_transfer: std::cell::Cell::new(false),
             barriers: RefCell::new(0),
             indirect_pending: std::cell::Cell::new(false),
+            conditional_active: std::cell::Cell::new(false),
+            conditional_mutable: std::cell::Cell::new(true),
+            immutable_condition: std::cell::Cell::new(None),
+            resident_indirect: RefCell::new(None),
+            indirect_region: std::cell::Cell::new(None),
             no_barrier: dbgcfg.no_barrier,
             full_barrier: dbgcfg.full_barrier,
-            stages: profcfg.stages,
+            stages: profcfg.stages && !prepared,
             prof_ops,
             op_shapes,
             query_pool,
             submit_query_pool: std::cell::Cell::new(submit_query_pool),
             submit_timing_token: std::cell::Cell::new(submit_timing_token),
             submit_pager_profile: std::cell::Cell::new(submit_pager_profile),
+            timeline_query: RefCell::new(timeline_query),
+            timeline_lifetime: RefCell::new(if prepared {
+                None
+            } else {
+                infr_core::timeline::span("recorder_lifetime")
+            }),
             ts_labels: RefCell::new(Vec::new()),
             ts_dropped: std::cell::Cell::new(0),
             next_label: std::cell::Cell::new(None),
             persistent,
             t0: std::time::Instant::now(),
             suppress: std::cell::Cell::new(false),
+            independent_dispatch: RefCell::new(None),
             dispatches: std::cell::Cell::new(0),
             bda_chunk_elem_cap,
             bda_chunk_byte_cap,
@@ -1224,9 +2030,149 @@ impl<'a> Recorder<'a> {
         (self.bda_chunk_elem_cap, self.bda_chunk_byte_cap)
     }
 
-    /// Dispatches recorded into this command buffer so far — the submit splitter's trigger.
+    /// Dispatches in this submit, including any prepared prefix; the submit splitter's trigger.
     pub fn dispatches(&self) -> usize {
         self.dispatches.get()
+            + self
+                .prepared_prefix
+                .borrow()
+                .as_ref()
+                .map_or(0, |cmd| cmd.dispatches)
+    }
+
+    /// Finish a private-pool recorder without submission or a GPU wait.
+    pub(crate) fn finish_prepared(self) -> Result<PreparedCommand> {
+        if self.host_ready_wait.borrow().is_some() {
+            return Err(be(
+                "host-gated recovery cannot become a reusable preparation",
+            ));
+        }
+        if self.prepared_pool.borrow().is_none() {
+            return Err(be("finish_prepared requires a prepared recorder"));
+        }
+        self.end_conditional();
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            query.close(
+                self.dispatches.get(),
+                self.dedicated_transfer_wait.get(),
+                0,
+                0,
+            );
+        }
+        unsafe { self.be.shared.device.end_command_buffer(self.cmd) }
+            .map_err(|e| be(format!("end prepared cmd: {e}")))?;
+        self.owns_transient.set(false);
+        Ok(PreparedCommand {
+            shared: std::sync::Arc::clone(&self.be.shared),
+            cmd: self.cmd,
+            dispatches: self.dispatches.get(),
+            private_pool: self.prepared_pool.borrow_mut().take(),
+            pools: std::mem::take(&mut *self.pools.borrow_mut()),
+            buffer_keepalive: std::mem::take(&mut *self.buffer_keepalive.borrow_mut()),
+            dedicated_transfer_wait: self.dedicated_transfer_wait.get(),
+            timeline_query: self.timeline_query.borrow_mut().take(),
+        })
+    }
+
+    /// Attach a validated prefix before recording main work. The seed barrier in the main
+    /// command buffer makes prefix writes visible across the two primary command buffers.
+    pub(crate) fn prepend_prepared(&self, mut cmd: PreparedCommand) -> Result<()> {
+        if self.persistent
+            || self.prepared_pool.borrow().is_some()
+            || self.prepared_prefix.borrow().is_some()
+            || self.dispatches.get() != 0
+            || self.conditional_active.get()
+        {
+            return Err(be(
+                "prepared prefix requires an empty transient main recorder",
+            ));
+        }
+        if !std::sync::Arc::ptr_eq(&self.be.shared, &cmd.shared) {
+            return Err(be("prepared prefix belongs to another Vulkan device"));
+        }
+        if let Some(query) = cmd.timeline_query.as_mut() {
+            query.activate_prepared(infr_core::timeline::context());
+        }
+        self.dedicated_transfer_wait.set(
+            self.dedicated_transfer_wait
+                .get()
+                .max(cmd.dedicated_transfer_wait),
+        );
+        *self.prepared_prefix.borrow_mut() = Some(cmd);
+        self.seed_barrier();
+        Ok(())
+    }
+
+    /// Wake bounded host preparation only after this recorder's first successful submission.
+    pub(crate) fn on_first_submit(&self, sender: std::sync::mpsc::SyncSender<()>) {
+        // A speculative resident tail may be discarded and re-armed after miss recovery.
+        // Repeated arming of the same live recorder must still notify only once.
+        self.first_submit.borrow_mut().get_or_insert(sender);
+    }
+
+    fn notify_first_submit(&self) {
+        if let Some(sender) = self.first_submit.borrow_mut().take() {
+            let _ = sender.try_send(());
+        }
+    }
+
+    fn submit_commands(
+        &self,
+        fence: vk::Fence,
+        context: &str,
+    ) -> std::result::Result<(), vk::Result> {
+        let dispatches = self.dispatches();
+        let mut prefix = self.prepared_prefix.borrow_mut();
+        if let Some(query) = prefix
+            .as_mut()
+            .and_then(|prefix| prefix.timeline_query.as_mut())
+        {
+            query.submitted();
+        }
+        let commands = [
+            prefix
+                .as_ref()
+                .map_or(vk::CommandBuffer::null(), |cmd| cmd.cmd),
+            self.cmd,
+        ];
+        let batch = if prefix.is_some() {
+            &commands[..]
+        } else {
+            &commands[1..]
+        };
+        let host_ready = self.host_ready_wait.borrow();
+        let result = self.be.shared.queue_submit_commands_host_ready_recovering(
+            batch,
+            fence,
+            Some(dispatches),
+            context,
+            self.dedicated_transfer_wait.get(),
+            host_ready
+                .as_ref()
+                .map(|wait| (wait.timeline.semaphore, wait.value)),
+        );
+        #[cfg(test)]
+        if result.is_ok() {
+            crate::host_ready_combined_test_support::submitted(
+                &self.be.shared,
+                host_ready.as_ref(),
+                fence,
+            );
+        }
+        result
+    }
+
+    pub(crate) fn wait_for_host_ready(&self, wait: crate::host_ready::HostReadyWait) -> Result<()> {
+        if self.prepared_pool.borrow().is_some()
+            || self.host_ready_wait.borrow().is_some()
+            || !Arc::ptr_eq(&wait.timeline.shared, &self.be.shared)
+        {
+            return Err(be(
+                "host readiness requires a fresh owning-device recovery recorder",
+            ));
+        }
+        *self.host_ready_wait.borrow_mut() = Some(wait);
+        Ok(())
     }
 
     /// Disjoint-batch barrier suppression: while ON, recorded dispatches accumulate hazard state
@@ -1236,14 +2182,60 @@ impl<'a> Recorder<'a> {
     /// so the stage orders after its producers, and turn suppression OFF after the batch (the
     /// next normal dispatch then fences the whole batch with ONE barrier).
     pub fn suppress_sync(&self, on: bool) {
+        if let Some(batch) = self.independent_dispatch.borrow_mut().as_mut() {
+            batch.closed = true;
+        }
         self.suppress.set(on);
     }
 
-    /// Override the label of the NEXT dispatch's timestamp (INFR_PROF_OPS). Consumed once — a
-    /// pre-set override wins over the automatic kernel-name label AND over the shape itemizers
-    /// below. No-op without prof_ops.
+    /// Caller proves BDA payload destinations do not alias hit weights. Descriptor hazards
+    /// are checked independently for every dispatch; any dependency restores normal sync.
+    pub(crate) fn independent_dispatch_scope(&self) -> IndependentDispatchScope<'_, 'a> {
+        assert!(self.independent_dispatch.borrow().is_none());
+        assert!(!self.suppress.get() && !self.indirect_pending.get());
+        assert!(self.resident_indirect.borrow().is_none());
+        assert!(!self.conditional_active.get() || !self.conditional_mutable.get());
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::HOST_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            );
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+        *self.barriers.borrow_mut() += 1;
+        self.dirty_reads.borrow_mut().clear();
+        self.dirty_writes.borrow_mut().clear();
+        self.dirty_transfer.set(false);
+        *self.independent_dispatch.borrow_mut() = Some(IndependentDispatchBatch::default());
+        IndependentDispatchScope { recorder: self }
+    }
+
+    /// Override the label of the NEXT dispatch's timestamp. Consumed once — a pre-set override
+    /// wins over the automatic kernel-name label AND over the shape itemizers below. No-op unless
+    /// per-op profiling or the diagnostic device timeline is active.
     pub fn label_next(&self, label: &'static str) {
-        if self.prof_ops {
+        if self.prof_ops || self.timeline_query.borrow().is_some() {
             self.next_label.set(Some(label));
         }
     }
@@ -1329,6 +2321,13 @@ impl<'a> Recorder<'a> {
     /// longer stamp by hand (use [`label_next`](Self::label_next) to override a too-generic
     /// kernel name).
     fn stamp(&self, label: &'static str) {
+        let explicit_label = self.next_label.take();
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            query.mark(crate::timeline::group(
+                explicit_label.unwrap_or(label),
+                &self.be.cfg().prof,
+            ));
+        }
         // Every dispatch funnels through here, so this is also where the recorder counts them —
         // the submit splitter (`Recorder::dispatches`) needs the count whether or not INFR_PROF_OPS
         // is on.
@@ -1336,7 +2335,7 @@ impl<'a> Recorder<'a> {
         if !self.prof_ops {
             return;
         }
-        let label = self.next_label.take().unwrap_or(label);
+        let label = explicit_label.unwrap_or(label);
         let idx = self.ts_labels.borrow().len() as u32;
         if idx >= Self::MAX_TS - 1 {
             self.ts_dropped.set(self.ts_dropped.get() + 1);
@@ -1358,6 +2357,13 @@ impl<'a> Recorder<'a> {
     /// `dst_transfer` = this op consumes via a transfer (copy) rather than a compute shader.
     /// Returns once any required barrier is recorded; updates the hazard-tracking sets.
     fn sync(&self, reads: &[vk::Buffer], writes: &[vk::Buffer], dst_transfer: bool) {
+        if let Some(batch) = self.independent_dispatch.borrow_mut().as_mut() {
+            batch.closed = true;
+        }
+        self.sync_inner(reads, writes, dst_transfer);
+    }
+
+    fn sync_inner(&self, reads: &[vk::Buffer], writes: &[vk::Buffer], dst_transfer: bool) {
         if self.no_barrier {
             return;
         }
@@ -1556,6 +2562,11 @@ impl<'a> Recorder<'a> {
         args: vk::Buffer,
         args_off: u64,
     ) {
+        assert!(
+            !self.conditional_active.get() || self.resident_indirect.borrow().is_none(),
+            "resident indirect predicates do not nest pre-existing indirect dispatches"
+        );
+        let _timeline_encode = infr_core::timeline::span("command_encode");
         // Auto-label (INFR_PROF_OPS): every dispatch stamps a timestamp tagged with its kernel name
         // — the chokepoint knows the kernel, so no op method needs a manual stamp call. Placed
         // before `sync` so a barrier's cost lands in the op it fences (same as the old
@@ -1581,7 +2592,35 @@ impl<'a> Recorder<'a> {
             write_bufs[i] = b.buffer;
         }
         self.indirect_pending.set(true);
-        self.sync(&all_reads[..split + 1], &write_bufs[..n_out], false);
+        let independent = self
+            .independent_dispatch
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|batch| {
+                if self.full_barrier || self.no_barrier || self.suppress.get() {
+                    batch.closed = true;
+                    return false;
+                }
+                let mut ranges = Vec::with_capacity(n + 1);
+                ranges.extend_from_slice(&buffers[..split]);
+                ranges.push(vk::DescriptorBufferInfo {
+                    buffer: args,
+                    offset: args_off,
+                    range: 12,
+                });
+                ranges.extend_from_slice(&buffers[split..]);
+                batch.accept(&ranges, n_out)
+            });
+        if independent {
+            self.dirty_reads
+                .borrow_mut()
+                .extend(all_reads[..split + 1].iter().copied());
+            self.dirty_writes
+                .borrow_mut()
+                .extend(write_bufs[..n_out].iter().copied());
+        } else {
+            self.sync(&all_reads[..split + 1], &write_bufs[..n_out], false);
+        }
         self.indirect_pending.set(false);
         self.bind_descriptors(k, buffers);
         let device = &self.be.shared.device;
@@ -1610,6 +2649,7 @@ impl<'a> Recorder<'a> {
         gy: u32,
         gz: u32,
     ) {
+        let _timeline_encode = infr_core::timeline::span("command_encode");
         // Auto-label (INFR_PROF_OPS): see `dispatch_indirect` — kernel-name timestamp per dispatch.
         self.stamp(k.name);
         // The last `n_out` bound buffers are outputs; the rest are inputs. Inputs keep in-place
@@ -1623,7 +2663,28 @@ impl<'a> Recorder<'a> {
         for (i, b) in buffers.iter().enumerate() {
             handles[i] = b.buffer;
         }
-        self.sync(&handles[..split], &handles[split..n], false);
+        let independent = self
+            .independent_dispatch
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|batch| {
+                if self.full_barrier || self.no_barrier || self.suppress.get() {
+                    batch.closed = true;
+                    false
+                } else {
+                    batch.accept(buffers, n_out)
+                }
+            });
+        if independent {
+            self.dirty_reads
+                .borrow_mut()
+                .extend(handles[..split].iter().copied());
+            self.dirty_writes
+                .borrow_mut()
+                .extend(handles[split..n].iter().copied());
+        } else {
+            self.sync_inner(&handles[..split], &handles[split..n], false);
+        }
         self.bind_descriptors(k, buffers);
         let device = &self.be.shared.device;
 
@@ -1637,7 +2698,26 @@ impl<'a> Recorder<'a> {
                     push,
                 );
             }
-            device.cmd_dispatch(self.cmd, gx, gy, gz);
+            if self.conditional_active.get() && self.resident_indirect.borrow().is_some() {
+                let state = self.resident_indirect.borrow();
+                let state = state.as_ref().unwrap();
+                let ordinal = state
+                    .dispatch_cursor
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    ordinal < RESIDENT_DISPATCH_CAPACITY,
+                    "resident indirect dispatch tape overflow"
+                );
+                state.write_words(RESIDENT_DIMENSIONS_BASE + ordinal * 3, &[gx, gy, gz]);
+                let buffer = Self::vk_of(state.commands.as_ref());
+                device.cmd_dispatch_indirect(
+                    self.cmd,
+                    buffer.buffer,
+                    (buffer.sub_offset + ordinal * 12) as u64,
+                );
+            } else {
+                device.cmd_dispatch(self.cmd, gx, gy, gz);
+            }
         }
     }
 
@@ -1682,6 +2762,10 @@ impl<'a> Recorder<'a> {
         let backing_len = match &vb.backing {
             Backing::BdaSub(block) => block.buf.size,
             Backing::UnifiedSub(handle) => handle.shard_bytes(),
+            Backing::RecordingAlias {
+                backing_len: Some(len),
+                ..
+            } => *len,
             _ => {
                 return vk::DescriptorBufferInfo {
                     buffer: vb.buffer,
@@ -1711,6 +2795,16 @@ impl<'a> Recorder<'a> {
             offset: vb.sub_offset as u64,
             range,
         }
+    }
+
+    /// Protocol arrays use runtime `.length()` as their logical directory boundary, not padding.
+    fn vkb_exact(b: &dyn Buffer) -> vk::DescriptorBufferInfo {
+        let mut view = Self::vkb(b);
+        assert!(b.len_bytes() != 0, "empty protocol buffer");
+        assert!(b.len_bytes() as u64 <= u64::from(crate::max_storage_buffer_range()));
+        assert!(view.range == vk::WHOLE_SIZE || b.len_bytes() as u64 <= view.range);
+        view.range = b.len_bytes() as u64;
+        view
     }
 
     /// [`Self::vkb`] with a leading f32-element offset, for binding one OUTPUT-row sub-range of an
@@ -2037,6 +3131,35 @@ impl<'a> Recorder<'a> {
         in_f: usize,
         out_f: usize,
     ) {
+        self.linear_f32_inner(arena_addr, None, x, y, rows, in_f, out_f);
+    }
+
+    /// Track the BDA weight read so expansion writes and scratch reuse are ordered.
+    pub(crate) fn linear_f32_tracked(
+        &self,
+        weight: &dyn Buffer,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let addr = weight
+            .device_addr()
+            .expect("narrow F32 scratch requires BDA");
+        self.linear_f32_inner(addr, Some(weight), x, y, rows, in_f, out_f);
+    }
+
+    fn linear_f32_inner(
+        &self,
+        arena_addr: u64,
+        weight_track: Option<&dyn Buffer>,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
         self.label_gemv("lin_f32_streamed", rows, in_f, out_f);
         let use_mrow = rows > 1 && self.vk().f32_mrow;
         let use_v4 = in_f.is_multiple_of(4) && self.vk().f32_v4;
@@ -2080,8 +3203,201 @@ impl<'a> Recorder<'a> {
         push[16..20].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
         self.dispatch_wide(
             k,
-            &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+            &[
+                Self::vkb(weight_track.unwrap_or(x)),
+                Self::vkb(x),
+                Self::vkb(y),
+            ],
             1,
+            &push,
+            groups,
+        );
+    }
+
+    /// Widen a bounded native slice. For resident weights binding 0 tracks the
+    /// source; streamed callers use their existing arena RAW/WAR barriers.
+    pub(crate) fn dequant_weight_f32(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        w_off: usize,
+        source_track: &dyn Buffer,
+        dst: &dyn Buffer,
+        elems: usize,
+    ) {
+        let (name, spv) = crate::gemm::weight_f32_build_spv(dtype)
+            .expect("narrow F32 policy requires a widening build");
+        let kernel = self.be.kernel(name, spv, 2, 16);
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&(elems as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(w_off as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        self.dispatch(
+            kernel,
+            &[Self::vkb(source_track), Self::vkb(dst)],
+            1,
+            &push,
+            (elems as u32).div_ceil(64),
+        );
+    }
+
+    pub(crate) fn can_silu_quant_q8(&self, rows: usize, k: usize) -> bool {
+        self.vk().silu_quant_q8
+            && self.be.prefers_silu_quant_q8()
+            && rows > 0
+            && rows <= 40960
+            && matches!(k, 512 | 640 | 1024)
+    }
+
+    pub(crate) fn silu_mul_quant_q8(
+        &self,
+        gate: &dyn Buffer,
+        up: Option<&dyn Buffer>,
+        qa: &dyn Buffer,
+        da: &dyn Buffer,
+        sa: &dyn Buffer,
+        rows: usize,
+        k: usize,
+        clamp: Option<f32>,
+    ) {
+        let (name, spv) = crate::gemm::silu_quant_q8_kernel(up.is_none());
+        let kernel = self
+            .be
+            .kernel_sg(name, spv, if up.is_some() { 5 } else { 4 }, 16, 32);
+        let pc = [
+            rows as u32,
+            k as u32,
+            u32::from(clamp.is_some()),
+            clamp.unwrap_or(0.0).to_bits(),
+        ];
+        let groups = (rows * (k / 32)) as u32;
+        let gy = groups.div_ceil(Self::MAX_GROUP_COUNT_X).max(1);
+        let gx = groups.div_ceil(gy);
+        let record = |buffers: &[vk::DescriptorBufferInfo]| {
+            self.dispatch3(kernel, buffers, 3, bytemuck::cast_slice(&pc), gx, gy, 1);
+        };
+        match up {
+            Some(up) => record(&[
+                Self::vkb(gate),
+                Self::vkb(up),
+                Self::vkb(qa),
+                Self::vkb(da),
+                Self::vkb(sa),
+            ]),
+            None => record(&[Self::vkb(gate), Self::vkb(qa), Self::vkb(da), Self::vkb(sa)]),
+        }
+    }
+
+    pub(crate) fn linear_q8_pair(
+        &self,
+        w_a: &dyn Buffer,
+        w_b: &dyn Buffer,
+        x: &dyn Buffer,
+        y_a: &dyn Buffer,
+        y_b: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        let aa = w_a.device_addr().expect("fixed paired Q8 weight address");
+        let ab = w_b.device_addr().expect("fixed paired Q8 weight address");
+        let pc = [
+            in_f as u32,
+            out_f as u32,
+            0,
+            0,
+            aa as u32,
+            (aa >> 32) as u32,
+            ab as u32,
+            (ab >> 32) as u32,
+        ];
+        self.label_gemv("linear_native_q8_pair", 1, in_f, out_f * 2);
+        let kernel = self.be.kernel_sg(
+            "linear_native_q8_pair",
+            crate::gemm::linear_native_q8_pair_spv(),
+            3,
+            32,
+            32,
+        );
+        self.dispatch3(
+            kernel,
+            &[Self::vkb(x), Self::vkb(y_a), Self::vkb(y_b)],
+            2,
+            bytemuck::cast_slice(&pc),
+            out_f as u32,
+            2,
+            1,
+        );
+    }
+
+    /// Two independent F32 projections over the same activation in one dispatch. The paired
+    /// shader doubles the logical output-column grid but retains the exact scalar/vec4/MROW
+    /// variant selected by two standalone [`Self::linear_f32`] calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32_pair(
+        &self,
+        w_a: &dyn Buffer,
+        w_b: &dyn Buffer,
+        x: &dyn Buffer,
+        y_a: &dyn Buffer,
+        y_b: &dyn Buffer,
+        rows: usize,
+        in_f: usize,
+        out_f: usize,
+    ) {
+        self.label_gemv("lin_f32_pair", rows, in_f, out_f * 2);
+        let addr_a = w_a
+            .device_addr()
+            .expect("resident-BDA weight: linear_f32_pair weight_a needs a device address");
+        let addr_b = w_b
+            .device_addr()
+            .expect("resident-BDA weight: linear_f32_pair weight_b needs a device address");
+        let use_mrow = rows > 1 && self.vk().f32_mrow;
+        let use_v4 = in_f.is_multiple_of(4) && self.vk().f32_v4;
+        let (name, spv, groups) = if use_v4 && rows == 1 {
+            (
+                "linear_f32r_pair_v4",
+                crate::gemm::linear_f32r_pair_v4_spv(),
+                (out_f * 2) as u32,
+            )
+        } else if use_v4 && rows <= 4 {
+            (
+                "linear_f32r_pair_mrow4_v4",
+                crate::gemm::linear_f32r_pair_mrow4_v4_spv(),
+                (out_f * 2 * rows.div_ceil(4)) as u32,
+            )
+        } else if use_v4 {
+            (
+                "linear_f32r_pair_mrow8_v4",
+                crate::gemm::linear_f32r_pair_mrow8_v4_spv(),
+                (out_f * 2 * rows.div_ceil(8)) as u32,
+            )
+        } else if use_mrow {
+            (
+                "linear_f32r_pair_mrow8",
+                crate::gemm::linear_f32r_pair_mrow8_spv(),
+                (out_f * 2 * rows.div_ceil(8)) as u32,
+            )
+        } else {
+            (
+                "linear_f32r_pair",
+                crate::gemm::linear_f32r_pair_spv(),
+                (rows * out_f * 2) as u32,
+            )
+        };
+        let k = self.be.kernel(name, spv, 4, 28);
+        let mut push = [0u8; 28];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(addr_a as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&((addr_a >> 32) as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&(addr_b as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&((addr_b >> 32) as u32).to_ne_bytes());
+        self.dispatch_wide(
+            k,
+            &[Self::vkb(x), Self::vkb(x), Self::vkb(y_a), Self::vkb(y_b)],
+            2,
             &push,
             groups,
         );
@@ -2407,7 +3723,7 @@ impl<'a> Recorder<'a> {
     /// f32 path; caller guarantees k%32==0, n%128==0 and that the _ag SPIR-V exists for `dtype`
     /// (`native_gemm_warp_ag_kernel_name(dtype).is_some()`). Numerics are bit-identical to the f32
     /// path: the staging loop rounded A to f16 anyway, and the MMA order is unchanged. The Q8_0
-    /// N64 variant also accepts `n%64==0 && n%128!=0`; all other variants still require n%128.
+    /// and BF16 N64 variants also accept `n%64==0 && n%128!=0`; other variants require n%128.
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_native_f16a(
         &self,
@@ -2482,6 +3798,26 @@ impl<'a> Recorder<'a> {
                 128,
                 64,
             )
+        };
+        // Qualified shapes have M%128==0 and reach this unsplit A_GLOBAL path;
+        // the existing split policy and 64-row scratch padding remain unchanged.
+        let (name, bn, bm) = if dense_prefill_bm128_applies(
+            self.vk().q8_prefill_bm128,
+            self.be.prefers_q8_prefill_bm128(),
+            self.vk().gemm_warp && !self.vk().gemm_direct_a && !self.vk().gemm_wide_tile,
+            dtype,
+            m,
+            k,
+            n,
+        ) {
+            (
+                crate::gemm::native_gemm_warp_n128_ag_bm128_kernel_name(dtype)
+                    .expect("qualified BM128 dtype"),
+                128,
+                128,
+            )
+        } else {
+            (name, bn, bm)
         };
         self.label_gemm(name, m, k, n);
         // Weight read by its 64-bit address (`w_addr`): the picked A_GLOBAL tile, arena base
@@ -3351,6 +4687,10 @@ impl<'a> Recorder<'a> {
         // `_streamed` twin (the build tables are 1:1 mirrored — see this fn's doc). Every branch
         // reachable here has a streamed kernel to route to.
         if rows == 1 {
+            if let Some(nr) = native_q8_wave32_choice(dtype, in_f, out_f, self.be.use_q8_wave32()) {
+                self.linear_native_q8_wave32_at(arena_addr, w_base, x, None, y, in_f, out_f, nr);
+                return;
+            }
             if let Some(nr) = native_sg_choice(dtype, in_f, out_f, self.gemv()) {
                 if crate::gemm::native_sg_streamed_build_spv(dtype, false, nr, self.sg16())
                     .is_some()
@@ -3451,6 +4791,54 @@ impl<'a> Recorder<'a> {
             &push,
             (rows * out_f) as u32,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_native_q8_wave32_at(
+        &self,
+        arena_addr: u64,
+        w_base: usize,
+        x: &dyn Buffer,
+        residual: Option<&dyn Buffer>,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        nr: u32,
+    ) {
+        self.label_gemv("gemv_q8_wave32_streamed", 1, in_f, out_f);
+        let (name, spv) = crate::gemm::native_q8_wave32_spv(residual.is_some(), nr)
+            .expect("unsupported Q8 Wave32 output-row tile");
+        let nbind = if residual.is_some() { 4 } else { 3 };
+        let k = self.be.kernel_sg(name, spv, nbind, 24, 32);
+        let mut push = [0u8; 24];
+        push[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        push[4..8].copy_from_slice(&(in_f as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(out_f as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(w_base as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&(arena_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((arena_addr >> 32) as u32).to_ne_bytes());
+        if let Some(residual) = residual {
+            self.dispatch_wide(
+                k,
+                &[
+                    Self::vkb(x),
+                    Self::vkb(x),
+                    Self::vkb(residual),
+                    Self::vkb(y),
+                ],
+                1,
+                &push,
+                (out_f.div_ceil(nr as usize)) as u32,
+            );
+        } else {
+            self.dispatch_wide(
+                k,
+                &[Self::vkb(x), Self::vkb(x), Self::vkb(y)],
+                1,
+                &push,
+                (out_f.div_ceil(nr as usize)) as u32,
+            );
+        }
     }
 
     /// Multi-row native GEMV (`2 <= rows <= 8`): the GEMV's out_f-wide cooperative-over-K grid,
@@ -3993,6 +5381,21 @@ impl<'a> Recorder<'a> {
             Self::vkb(residual),
             Self::vkb(y),
         ];
+        if rows == 1 {
+            if let Some(nr) = native_q8_wave32_choice(dtype, in_f, out_f, self.be.use_q8_wave32()) {
+                self.linear_native_q8_wave32_at(
+                    arena_addr,
+                    0,
+                    x,
+                    Some(residual),
+                    y,
+                    in_f,
+                    out_f,
+                    nr,
+                );
+                return;
+            }
+        }
         // Reassociation-tolerant subgroup route — precedence over RM, mirrors linear_add_native.
         if rows == 1 {
             if let Some(nr) = native_sg_choice(dtype, in_f, out_f, self.gemv()) {
@@ -4143,13 +5546,15 @@ impl<'a> Recorder<'a> {
         dst: &dyn Buffer,
         rows: usize,
         ne: usize,
+        table_rows: u32,
     ) {
         let k = self
             .be
-            .kernel("gather_i32", crate::gemm::gather_i32_spv(), 3, 8);
-        let mut push = [0u8; 8];
+            .kernel("gather_i32", crate::gemm::gather_i32_spv(), 3, 12);
+        let mut push = [0u8; 12];
         push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(ne as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&table_rows.to_ne_bytes());
         self.dispatch(
             k,
             &[Self::vkb(table), Self::vkb(ids), Self::vkb(dst)],
@@ -4568,6 +5973,33 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    pub(crate) fn qwen_hc_up_mix(
+        &self,
+        low: &dyn Buffer,
+        weight: &dyn Buffer,
+        x: &dyn Buffer,
+        dst: &dyn Buffer,
+        in_f: u32,
+        n_embd: u32,
+    ) {
+        let addr = weight.device_addr().expect("fixed HC up weight address");
+        let pc = [in_f, n_embd, addr as u32, (addr >> 32) as u32];
+        let kernel = self.be.kernel_sg(
+            "qwen_hc_up_mix_e14_wave32",
+            crate::gemm::qwen_hc_up_mix_wave32_spv(),
+            3,
+            16,
+            32,
+        );
+        self.dispatch(
+            kernel,
+            &[Self::vkb(low), Self::vkb(x), Self::vkb(dst)],
+            1,
+            bytemuck::cast_slice(&pc),
+            n_embd.div_ceil(4),
+        );
+    }
+
     pub fn qwen_hc_mix(
         &self,
         x: &dyn Buffer,
@@ -4591,6 +6023,155 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             total.div_ceil(64),
+        );
+    }
+
+    /// Qwen3.8 decode HC fast path. The Q8_0 down projection, its scaled SiLU, and the four-row
+    /// F32 inject projection share the input and one dispatch. Both weights remain independently
+    /// addressable, so this adds no packed copy or persistent allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen_hc_down_inject(
+        &self,
+        x: &dyn Buffer,
+        down_weight: &dyn Buffer,
+        inject_weight: &dyn Buffer,
+        low_dst: &dyn Buffer,
+        inject_dst: &dyn Buffer,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        silu_scale: f32,
+    ) {
+        self.qwen_hc_down_inject_quantized(
+            x,
+            down_weight,
+            inject_weight,
+            low_dst,
+            inject_dst,
+            in_f,
+            low_rank,
+            hc,
+            silu_scale,
+            infr_core::DType::F32,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen_hc_down_inject_quantized(
+        &self,
+        x: &dyn Buffer,
+        down_weight: &dyn Buffer,
+        inject_weight: &dyn Buffer,
+        low_dst: &dyn Buffer,
+        inject_dst: &dyn Buffer,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        silu_scale: f32,
+        inject_dtype: infr_core::DType,
+    ) {
+        let pf4 = self.be.cfg().kernels.vulkan.qwen_hc_down_prefetch
+            && self.be.prefers_qwen_hc_down_prefetch4()
+            && in_f == 10_240
+            && low_rank == 320;
+        // The Q8-inject fusion measured best with the base layout; PF4 remains F32-only.
+        let (name, spv) = if inject_dtype == infr_core::DType::Q8_0 {
+            (
+                "qwen_hc_down_inject_q8",
+                crate::gemm::qwen_hc_down_inject_q8_spv(),
+            )
+        } else if pf4 {
+            (
+                "qwen_hc_down_inject_pf4",
+                crate::gemm::qwen_hc_down_inject_pf4_spv(),
+            )
+        } else {
+            (
+                "qwen_hc_down_inject",
+                crate::gemm::qwen_hc_down_inject_spv(),
+            )
+        };
+        self.qwen_hc_down_inject_kernel(
+            name,
+            spv,
+            x,
+            down_weight,
+            inject_weight,
+            low_dst,
+            inject_dst,
+            in_f,
+            low_rank,
+            hc,
+            silu_scale,
+        );
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen_hc_down_inject_prefetch(
+        &self,
+        x: &dyn Buffer,
+        down_weight: &dyn Buffer,
+        inject_weight: &dyn Buffer,
+        low_dst: &dyn Buffer,
+        inject_dst: &dyn Buffer,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        silu_scale: f32,
+    ) {
+        self.qwen_hc_down_inject_kernel(
+            "qwen_hc_down_inject_pf4",
+            crate::gemm::qwen_hc_down_inject_pf4_spv(),
+            x,
+            down_weight,
+            inject_weight,
+            low_dst,
+            inject_dst,
+            in_f,
+            low_rank,
+            hc,
+            silu_scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn qwen_hc_down_inject_kernel(
+        &self,
+        kernel_name: &'static str,
+        spv: &'static [u32],
+        x: &dyn Buffer,
+        down_weight: &dyn Buffer,
+        inject_weight: &dyn Buffer,
+        low_dst: &dyn Buffer,
+        inject_dst: &dyn Buffer,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        silu_scale: f32,
+    ) {
+        let down_addr = down_weight
+            .device_addr()
+            .expect("Qwen HC down weight requires a device address");
+        let inject_addr = inject_weight
+            .device_addr()
+            .expect("Qwen HC inject weight requires a device address");
+        let kernel = self.be.kernel(kernel_name, spv, 3, 32);
+        let mut push = [0u8; 32];
+        push[0..4].copy_from_slice(&in_f.to_ne_bytes());
+        push[4..8].copy_from_slice(&low_rank.to_ne_bytes());
+        push[8..12].copy_from_slice(&hc.to_ne_bytes());
+        push[12..16].copy_from_slice(&silu_scale.to_ne_bytes());
+        push[16..20].copy_from_slice(&(down_addr as u32).to_ne_bytes());
+        push[20..24].copy_from_slice(&((down_addr >> 32) as u32).to_ne_bytes());
+        push[24..28].copy_from_slice(&(inject_addr as u32).to_ne_bytes());
+        push[28..32].copy_from_slice(&((inject_addr >> 32) as u32).to_ne_bytes());
+        self.dispatch_wide(
+            kernel,
+            &[Self::vkb(x), Self::vkb(low_dst), Self::vkb(inject_dst)],
+            2,
+            &push,
+            low_rank + hc,
         );
     }
 
@@ -4628,6 +6209,74 @@ impl<'a> Recorder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn qwen_hc_norm(
+        &self,
+        x: &dyn Buffer,
+        norm: &dyn Buffer,
+        dst: &dyn Buffer,
+        rows: u32,
+        hc: u32,
+        n_embd: u32,
+        eps: f32,
+    ) {
+        let kernel = self
+            .be
+            .kernel_sg("qwen_hc_norm", crate::gemm::qwen_hc_norm_spv(), 3, 12, 32);
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&hc.to_ne_bytes());
+        push[4..8].copy_from_slice(&n_embd.to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.dispatch(
+            kernel,
+            &[Self::vkb(x), Self::vkb(norm), Self::vkb(dst)],
+            1,
+            &push,
+            rows * hc,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen_hc_inject_norm(
+        &self,
+        residual: &dyn Buffer,
+        block: &dyn Buffer,
+        gate: &dyn Buffer,
+        norm: &dyn Buffer,
+        residual_dst: &dyn Buffer,
+        normed_dst: &dyn Buffer,
+        rows: u32,
+        hc: u32,
+        n_embd: u32,
+        eps: f32,
+    ) {
+        let kernel = self.be.kernel_sg(
+            "qwen_hc_inject_norm",
+            crate::gemm::qwen_hc_inject_norm_spv(),
+            6,
+            12,
+            32,
+        );
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&hc.to_ne_bytes());
+        push[4..8].copy_from_slice(&n_embd.to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(residual),
+                Self::vkb(block),
+                Self::vkb(gate),
+                Self::vkb(norm),
+                Self::vkb(residual_dst),
+                Self::vkb(normed_dst),
+            ],
+            2,
+            &push,
+            rows * hc,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn qwen_ple_gate(
         &self,
         key: &dyn Buffer,
@@ -4657,6 +6306,48 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             groups,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen_ple_gate_norm_lds(
+        &self,
+        key: &dyn Buffer,
+        query: &dyn Buffer,
+        value: &dyn Buffer,
+        norm: &dyn Buffer,
+        gated_dst: &dyn Buffer,
+        normed_dst: &dyn Buffer,
+        rows: u32,
+        eps: f32,
+    ) {
+        assert!(matches!(rows, 1 | 2 | 4 | 9 | 512 | 513));
+        assert!(self.be.prefers_ple_gate_norm_lds());
+        let kernel = self.be.kernel_sg(
+            "qwen_ple_gate_norm_lds2560",
+            crate::gemm::qwen_ple_gate_norm_lds2560_spv(),
+            6,
+            16,
+            32,
+        );
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        push[4..8].copy_from_slice(&2560u32.to_ne_bytes());
+        push[8..12].copy_from_slice(&(rows * 4).to_ne_bytes());
+        push[12..16].copy_from_slice(&eps.to_ne_bytes());
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(key),
+                Self::vkb(query),
+                Self::vkb(value),
+                Self::vkb(norm),
+                Self::vkb(gated_dst),
+                Self::vkb(normed_dst),
+            ],
+            2,
+            &push,
+            rows * 4,
         );
     }
 
@@ -4866,6 +6557,38 @@ impl<'a> Recorder<'a> {
             1,
             &push,
             rows as u32, // one workgroup per row (cooperative reduction)
+        );
+    }
+
+    /// Qwen3.8 variant of [`Self::rmsnorm_gate`], using a Sigmoid rather than SiLU gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gate_sigmoid(
+        &self,
+        x: &dyn Buffer,
+        w: &dyn Buffer,
+        z: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        let k = self.be.kernel_sg(
+            "rmsnorm_gate_sigmoid",
+            crate::gemm::rmsnorm_gate_sigmoid_spv(),
+            4,
+            12,
+            32,
+        );
+        let mut push = [0u8; 12];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(dim as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&eps.to_ne_bytes());
+        self.dispatch(
+            k,
+            &[Self::vkb(x), Self::vkb(w), Self::vkb(z), Self::vkb(y)],
+            1,
+            &push,
+            rows as u32,
         );
     }
 
@@ -5362,9 +7085,8 @@ impl<'a> Recorder<'a> {
         // capacity while each grinds a huge kv reduction → split the kv dim across gl_WorkGroupID.y
         // into partials, then sum them.
         let pv_base_wg = (mpad / 64) * (hdu / 64) * nh as u32;
-        // `pv_splits` is `Option<usize>` in the config; the dispatch count is a u32, so an
-        // out-of-range override falls back to the adaptive policy exactly as `.parse::<u32>().ok()`
-        // did at the old env read.
+        // Explicit splits are validated before device creation; automatic splits share the
+        // partial-buffer capacity used by the adapter.
         let n_splits = match self.vk().pv_splits.and_then(|v| u32::try_from(v).ok()) {
             Some(v) => v,
             None => {
@@ -5372,7 +7094,7 @@ impl<'a> Recorder<'a> {
                     1u32
                 } else {
                     (2048 / pv_base_wg.max(1))
-                        .clamp(2, 8)
+                        .clamp(2, VulkanCfg::MAX_ATTENTION_SPLITS as u32)
                         .min(kv_pad / 2048)
                         .max(1)
                 }
@@ -5474,18 +7196,7 @@ impl<'a> Recorder<'a> {
     ) {
         let mpad = (n.div_ceil(64) * 64) as u32;
         let base_wg = (mpad / 64) * nh as u32;
-        let n_splits = match self.vk().flash_splits.and_then(|v| u32::try_from(v).ok()) {
-            Some(v) => v,
-            None => {
-                if base_wg >= 1024 || kv_len < 4096 {
-                    1u32
-                } else {
-                    (2048 / base_wg.max(1))
-                        .clamp(2, 8)
-                        .min((kv_len / 2048).max(1) as u32)
-                }
-            }
-        };
+        let n_splits = flash_split_count(self.vk().flash_splits, base_wg, kv_len, false);
         // hd=128 → register-blocked partial (always via partial+combine). Other hd → the
         // 4-subgroup path: single fused kernel for n_splits==1, else the scalar partial.
         //
@@ -5665,6 +7376,7 @@ impl<'a> Recorder<'a> {
         nkv: usize,
         pos_offset: usize,
         prefer_deep_splits: bool,
+        register_o_tail_safe: bool,
         kv_addr: Option<(u64, u64)>,
     ) {
         const HD: u32 = 256;
@@ -5672,7 +7384,7 @@ impl<'a> Recorder<'a> {
         // Register-O is profitable at deep context but requires its 128-row padded contract. Full
         // 128-row tiles use it; arbitrary tail chunks stay on the established BM16 kernel. The
         // existing flash_warp knob is the same-binary A/B/fallback escape hatch.
-        if self.vk().flash_warp && n.is_multiple_of(128) {
+        if self.vk().flash_warp && n.is_multiple_of(128) && register_o_tail_safe {
             self.attention_prefill_flash_reg(
                 q,
                 kc,
@@ -5697,13 +7409,20 @@ impl<'a> Recorder<'a> {
         let n_splits =
             flash_split_count(self.vk().flash_splits, base_wg, kv_len, prefer_deep_splits);
         let ksplit = (kv_len as u32).div_ceil(n_splits).div_ceil(64) * 64;
-        let kp = self.be.kernel_sg(
-            "attn_flash_warp_hd256_bm16",
-            crate::gemm::attn_flash_warp_hd256_bm16_spv(),
-            6,
-            32,
-            32,
-        );
+        // LLPC (amdvlk) faults on this kernel's FULLY-UNROLLED IR; the `-DNO_UNROLL` twin compiles
+        // and runs there, while conforming drivers keep the unrolled build. Same math either way.
+        let (hd256_name, hd256_spv) = if self.be.is_amd_proprietary_driver() {
+            (
+                "attn_flash_warp_hd256_bm16_nounroll",
+                crate::gemm::attn_flash_warp_hd256_bm16_nounroll_spv(),
+            )
+        } else {
+            (
+                "attn_flash_warp_hd256_bm16",
+                crate::gemm::attn_flash_warp_hd256_bm16_spv(),
+            )
+        };
+        let kp = self.be.kernel_sg(hd256_name, hd256_spv, 6, 32, 32);
         let mut pp = [0u8; 32];
         pp[0..4].copy_from_slice(&mpad.to_ne_bytes());
         pp[4..8].copy_from_slice(&(kv_len as u32).to_ne_bytes());
@@ -5892,6 +7611,17 @@ impl<'a> Recorder<'a> {
                 ),
                 _ => unreachable!("register-O head dim must be 128 or 256"),
             }
+        };
+        let (rname, rspv) = if self.vk().flash_pv_reuse
+            && hd == 256
+            && !bda
+            && n >= 512
+            && !self.be.caps().integrated
+            && (cw4 || br128_f16score)
+        {
+            crate::gemm::flash_pv_reuse_kernel(br128_f16score)
+        } else {
+            (rname, rspv)
         };
         let plen: usize = if bda { 48 } else { 32 };
         let kp = self.be.kernel_sg(rname, rspv, 6, plen as u32, 32);
@@ -6272,6 +8002,66 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Static packed F32 QK norm/RoPE -> typed F16 boundary -> committed segmented planar Q8.
+    /// The LUT remains output-last for the same BDA hazard tracking as store_q8_segmented.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_q8_segmented(
+        &self,
+        x: &dyn Buffer,
+        norm: &dyn Buffer,
+        positions: &dyn Buffer,
+        table: &dyn Buffer,
+        rows: usize,
+        nheads: usize,
+        hd: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+        pos: usize,
+        segment_shift: u32,
+        sections: Option<[u32; 4]>,
+    ) {
+        let (name, spv) = if sections.is_some() {
+            (
+                "qk_norm_rope_q8_segmented_mrope_q8",
+                crate::gemm::qk_norm_rope_q8_segmented_mrope_spv(),
+            )
+        } else {
+            (
+                "qk_norm_rope_q8_segmented_q8",
+                crate::gemm::qk_norm_rope_q8_segmented_spv(),
+            )
+        };
+        let kernel = self.be.kernel_sg(name, spv, 4, 48, 32);
+        let sections = sections.unwrap_or([16; 4]);
+        let push: [u32; 12] = [
+            rows as u32,
+            nheads as u32,
+            hd as u32,
+            rope_dim as u32,
+            theta.to_bits(),
+            eps.to_bits(),
+            pos as u32,
+            segment_shift,
+            sections[0],
+            sections[1],
+            sections[2],
+            sections[3],
+        ];
+        self.dispatch_wide(
+            kernel,
+            &[
+                Self::vkb(x),
+                Self::vkb(norm),
+                Self::vkb(positions),
+                Self::vkb(table),
+            ],
+            1,
+            bytemuck::cast_slice(&push),
+            (rows * nheads) as u32,
+        );
+    }
+
     /// `-DKV_BDA` twin of [`Self::qk_norm_rope_interleaved`]: writes the fused K cache at `y_addr`.
     /// `y` stays bound at slot 2 (inert) for the store→read barrier.
     #[allow(clippy::too_many_arguments)]
@@ -6430,6 +8220,51 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Decode-only QkNorm+RoPE fused directly into a flat planar-Q8 K cache. This removes the
+    /// intermediate f16 K row and the following store_q8 dispatch; the cache remains bound as the
+    /// inert write descriptor so ordinary recorder hazard tracking orders the attention read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_q8_dyn_at(
+        &self,
+        x: &dyn Buffer,
+        nw: &dyn Buffer,
+        params: &dyn Buffer,
+        y: &dyn Buffer,
+        y_addr: u64,
+        rows: usize,
+        nheads: usize,
+        hd: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+        kcap: usize,
+    ) {
+        let k = self.be.kernel(
+            "qk_norm_rope_dyn_q8_bda",
+            crate::gemm::qk_norm_rope_dyn_q8_bda_spv(),
+            4,
+            44,
+        );
+        let mut push = [0u8; 44];
+        push[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(nheads as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&(hd as u32).to_ne_bytes());
+        push[12..16].copy_from_slice(&(rope_dim as u32).to_ne_bytes());
+        push[16..20].copy_from_slice(&theta.to_ne_bytes());
+        push[24..28].copy_from_slice(&1u32.to_ne_bytes());
+        push[28..32].copy_from_slice(&eps.to_ne_bytes());
+        push[32..36].copy_from_slice(&(kcap as u32).to_ne_bytes());
+        push[36..40].copy_from_slice(&(y_addr as u32).to_ne_bytes());
+        push[40..44].copy_from_slice(&((y_addr >> 32) as u32).to_ne_bytes());
+        self.dispatch(
+            k,
+            &[Self::vkb(x), Self::vkb(nw), Self::vkb(params), Self::vkb(y)],
+            1,
+            &push,
+            (rows * nheads) as u32,
+        );
+    }
+
     /// `-DKV_BDA` twin of [`Self::qk_norm_rope_interleaved_dyn`]: writes the fused K cache at
     /// `y_addr` (pos from `params`). `y` stays bound at slot 3 (inert) for the store→read barrier.
     #[allow(clippy::too_many_arguments)]
@@ -6507,7 +8342,8 @@ impl<'a> Recorder<'a> {
         } else {
             ("store_q8", crate::gemm::store_q8_spv())
         };
-        let k = self.be.kernel(name, spv, 2, 24);
+        // One 32-lane subgroup owns one Q8_0 block; subgroupMax must cover all 32 values.
+        let k = self.be.kernel_sg(name, spv, 2, 24, 32);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
@@ -6543,7 +8379,8 @@ impl<'a> Recorder<'a> {
         } else {
             ("store_q8_seg", crate::gemm::store_q8_seg_spv())
         };
-        let k = self.be.kernel(name, spv, 2, 24);
+        // Keep the segmented store on the same one-wave-per-Q8-block contract.
+        let k = self.be.kernel_sg(name, spv, 2, 24, 32);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[4..8].copy_from_slice(&(off as u32).to_ne_bytes());
@@ -6579,7 +8416,8 @@ impl<'a> Recorder<'a> {
         } else {
             ("store_q8_dyn", crate::gemm::store_q8_dyn_spv())
         };
-        let k = self.be.kernel(name, spv, 3, 24);
+        // Replay does not change the quantizer's fixed 32-lane reduction contract.
+        let k = self.be.kernel_sg(name, spv, 3, 24, 32);
         let mut push = [0u8; 24];
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         // [4..8] off: unused (from params). [12..16] src_off: always 0 here (a single decode row
@@ -7245,7 +9083,7 @@ impl<'a> Recorder<'a> {
         v_q8: bool,
         segment_shift: u32,
     ) {
-        self.attention_kv_split_impl(
+        self.attention_kv_split_segmented_canvas(
             q,
             kc,
             vc,
@@ -7264,6 +9102,59 @@ impl<'a> Recorder<'a> {
             scale,
             window,
             None,
+            k_q8,
+            v_q8,
+            segment_shift,
+        );
+    }
+
+    /// Segmented split-K with the same optional Canvas mask as the flat entry.
+    /// Ordinary callers retain the wrapper above; Canvas disables decode-only
+    /// specializations and uses attn_partial's existing lo+1 push-field encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_kv_split_segmented_canvas(
+        &self,
+        q: &dyn Buffer,
+        kc: &dyn Buffer,
+        vc: &dyn Buffer,
+        o: &dyn Buffer,
+        pm: &dyn Buffer,
+        pl: &dyn Buffer,
+        pacc: &dyn Buffer,
+        rows: usize,
+        pos: usize,
+        kv_len: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        chunk: usize,
+        n_chunks: usize,
+        scale: f32,
+        window: usize,
+        canvas_lo: Option<usize>,
+        k_q8: bool,
+        v_q8: bool,
+        segment_shift: u32,
+    ) {
+        self.attention_kv_split_impl(
+            q,
+            kc,
+            vc,
+            o,
+            pm,
+            pl,
+            pacc,
+            rows,
+            pos,
+            kv_len,
+            nh,
+            nkv,
+            hd,
+            chunk,
+            n_chunks,
+            scale,
+            window,
+            canvas_lo,
             k_q8,
             v_q8,
             segment_shift as usize,
@@ -7558,7 +9449,33 @@ impl<'a> Recorder<'a> {
         // garbage rather than a crash. `window > 0` needs no such check: those builds carry the
         // modulo, which is the identity when the cache happens to be full-context.
         let ring_safe = segmented || window > 0 || cap == 0 || pos < cap / (nkv * hd);
-        let fast = if !batched
+        let segmented_fast = segmented
+            && !batched
+            && rows == 1
+            && canvas_lo.is_none()
+            && k_q8
+            && v_q8
+            && hd == 256
+            && nkv == 2
+            && matches!(nh, 16 | 32)
+            && window == 0
+            && chunk <= 1024
+            && (chunk <= 512 || self.vk().q8_decode_chunk1024)
+            && self.vk().q8_decode_segmented
+            && self.be.prefers_segmented_q8_decode()
+            && self.be.max_shared_memory_bytes() >= 32768
+            && self.vk().q8_decode_d8
+            && self.vk().q8_decode_ls256
+            && self.vk().q8_qk_f16
+            && self.vk().q8_pv_f16
+            && !crate::gemm::attn_decode_disabled(self.vk())
+            && !crate::gemm::attn_hd_spec_disabled(self.vk());
+        let fast = if segmented_fast {
+            Some(crate::gemm::attn_decode_segmented_kernel(
+                self.vk().q8_decode_gqa4 && (nh / nkv).is_multiple_of(4),
+                chunk > 512,
+            ))
+        } else if !batched
             && !segmented
             && !crate::gemm::attn_decode_disabled(self.vk())
             && bda
@@ -7589,6 +9506,7 @@ impl<'a> Recorder<'a> {
                         self.vk().q8_decode_d8,
                         self.vk().q8_decode_ls128,
                         self.vk().q8_decode_ls256,
+                        false,
                         self.vk().q8_qk_f16,
                         self.vk().q8_pv_f16,
                         self.vk().q8_decode_chunk1024,
@@ -7613,7 +9531,12 @@ impl<'a> Recorder<'a> {
         };
         let (p1name, p1spv) = fast.unwrap_or((p1name, p1spv));
         let fused_gqa2 = p1name == "attn_decode_hd256_q8_gqa2";
-        let fused_gqa4 = p1name == "attn_decode_hd256_q8_gqa4";
+        let fused_gqa4 = matches!(
+            p1name,
+            "attn_decode_hd256_q8_gqa4"
+                | "attn_decode_hd256_q8_seg_gqa4"
+                | "attn_decode_hd256_q8_seg_gqa4_c1024"
+        );
         // The -DKV_BDA push grows by k_lo/k_hi/v_lo/v_hi (uvec2 splits) → 60 bytes; the bound push is
         // the base 44. n_buf stays 6 (q, kc, vc, pm, pl, pacc): kc/vc are inert-but-bound under BDA.
         let plen: usize = if bda { 60 } else { 44 };
@@ -8257,34 +10180,36 @@ impl<'a> Recorder<'a> {
     }
 
     /// Record the split-K replay prologue ONCE per execute: derives the live chunk count from the
-    /// params SSBO's kv_len and writes `args = [nh·live, 1, 1, live]` — the indirect dispatch args
+    /// params SSBO's kv_len and writes `args = [work_heads·live, 1, 1, live]` — the indirect args
     /// and combine loop bound that every subsequent [`Self::attention_kv_split_dynac`] in the same
     /// execute shares (kv_len is the same for every layer of a token).
     pub fn attn_live_prologue(
         &self,
         params: &dyn Buffer,
         args: &dyn Buffer,
-        nh: usize,
+        work_heads: usize,
         chunk: usize,
+        max_chunk: usize,
         window: usize,
     ) {
         let kl = self
             .be
-            .kernel("attn_live", crate::gemm::attn_live_spv(), 2, 12);
-        let mut p0 = [0u8; 12];
-        p0[0..4].copy_from_slice(&(nh as u32).to_ne_bytes());
+            .kernel("attn_live", crate::gemm::attn_live_spv(), 2, 16);
+        let mut p0 = [0u8; 16];
+        p0[0..4].copy_from_slice(&(work_heads as u32).to_ne_bytes());
         p0[4..8].copy_from_slice(&(chunk as u32).to_ne_bytes());
-        p0[8..12].copy_from_slice(&(window as u32).to_ne_bytes());
+        p0[8..12].copy_from_slice(&(max_chunk as u32).to_ne_bytes());
+        p0[12..16].copy_from_slice(&(window as u32).to_ne_bytes());
         self.dispatch(kl, &[Self::vkb(params), Self::vkb(args)], 1, &p0, 1);
     }
 
     /// SELF-CHUNKING variant for record-once REPLAY over a growing kv_len. A one-thread prologue
     /// (`attn_live`) derives the adaptive chunk (~32 chunks/head, 64..512, floored by the baked
     /// minimum `chunk`) from the LIVE kv_len and writes the partial pass's INDIRECT dispatch args
-    /// (`args`, ≥16 bytes: [gx,gy,gz,live]) — so one recorded plan launches exactly nh·live
-    /// workgroups at every depth (no dead workgroups shallow, no re-record deep). The combine
-    /// loops the prologue's live count. `n_chunks` is only the pm/pl/pacc scratch STRIDE/capacity
-    /// (cap.div_ceil(chunk), ≤1024).
+    /// (`args`, ≥16 bytes: [gx,gy,gz,live]) — so one recorded plan launches exactly
+    /// work_heads·live workgroups at every depth (no dead workgroups shallow, no re-record deep).
+    /// `work_heads` is normally `nh`; fused GQA replay uses one work head per group. The combine
+    /// loops the prologue's live count. `n_chunks` is only the pm/pl/pacc scratch STRIDE/capacity.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_kv_split_dynac(
         &self,
@@ -8305,11 +10230,12 @@ impl<'a> Recorder<'a> {
         scale: f32,
         window: usize,
         q8: bool,
+        fuse_gqa4: bool,
         cap: usize,
     ) {
         self.attention_kv_split_dynac_impl(
             q, kc, vc, o, pm, pl, pacc, params, args, nh, nkv, hd, chunk, n_chunks, scale, window,
-            q8, cap, None,
+            q8, fuse_gqa4, cap, None,
         );
     }
 
@@ -8340,6 +10266,7 @@ impl<'a> Recorder<'a> {
         scale: f32,
         window: usize,
         q8: bool,
+        fuse_gqa4: bool,
         cap: usize,
     ) {
         self.attention_kv_split_dynac_impl(
@@ -8360,6 +10287,7 @@ impl<'a> Recorder<'a> {
             scale,
             window,
             q8,
+            fuse_gqa4,
             cap,
             Some((k_addr, v_addr)),
         );
@@ -8386,6 +10314,8 @@ impl<'a> Recorder<'a> {
         window: usize,
         // Q8_0 KV cache (K==V==q8): coalesced planar Q8 read variant. `false` = f16 cache.
         q8: bool,
+        // The caller's indirect grid uses nh/4 work heads and is compatible with GQA4 fusion.
+        fuse_gqa4: bool,
         // Planar Q8 scales region base = total cache elements (`cap`). Unused when `q8` is false.
         cap: usize,
         // #74 slice 2: Some((k_addr, v_addr)) selects the `-DKV_BDA` twins; None keeps bound SSBOs.
@@ -8424,9 +10354,9 @@ impl<'a> Recorder<'a> {
         // tape, so a specialization wired only into the static path above measures as zero gain.
         // Its SELF_CHUNK arm re-derives the identical adaptive chunk (`max(pc.chunk,
         // min(max(span/32,64),512))`) from the live kv_len, so the `attn_live` prologue's indirect
-        // grid — nh·live workgroups, one per (query head, chunk) — is unchanged and the prologue
-        // needs no edit. `chunk <= 512` keeps the derived chunk inside the kernel's `sc[512]` slab
-        // (the policy's own `min(.., 512)` only binds above the baked floor).
+        // grid — work_heads·live workgroups — uses the same live count. `chunk <= 512` keeps the
+        // derived chunk inside the kernel's score slab (the policy's own `min(.., 512)` only binds
+        // above the baked floor).
         //
         // Slice 3b widens this to `window > 0` (the `-DSWA -DRING` builds: the window mask floor
         // AND the ring row modulo an SWA layer's `window + ubatch`-row cache needs — this path
@@ -8435,17 +10365,35 @@ impl<'a> Recorder<'a> {
         // hd 256/512 (the `-DDHD4=64/128` builds). Anything else still falls back.
         let fast = if !crate::gemm::attn_decode_disabled(self.vk())
             && bda
-            && !q8
             && chunk <= 512
             // INFR_NO_ATTN_HD=1 A/Bs the hd 256/512 specialization; the family's hd256/hd512
             // builds ARE it, so leave those dims on `attn_partial_dynac_nohd_bda` when it is set.
             && (hd == 128 || !crate::gemm::attn_hd_spec_disabled(self.vk()))
         {
+            if q8 {
+                crate::gemm::attn_decode_q8_kernel(
+                    hd,
+                    window > 0,
+                    true,
+                    self.vk().q8_decode_d8,
+                    self.vk().q8_decode_ls128,
+                    self.vk().q8_decode_ls256,
+                    self.be.caps().i8_dot && self.vk().q8_qk_i8 && self.be.prefers_q8_qk_i8(),
+                    self.vk().q8_qk_f16,
+                    self.vk().q8_pv_f16,
+                    self.vk().q8_decode_replay_chunk1024,
+                    false,
+                    fuse_gqa4
+                        && self.vk().q8_decode_gqa4
+                        && self.be.prefers_q8_decode_gqa4_replay()
+                        && nh / nkv >= 4
+                        && (nh / nkv).is_multiple_of(4),
+                )
             // The replay graph cannot change pipelines as live kv_len grows. On Windows/RDNA3 the
             // general hd256 full-context build is already neutral at shallow depth and faster at
-            // 100k/200k, so bake that build for the whole replay. Q8 is excluded above; SWA and
-            // every unmeasured platform retain their existing specialization.
-            if hd == 256 && window == 0 && self.be.prefers_generic_hd256_decode() {
+            // 100k/200k, so bake that build for the whole replay. SWA and every unmeasured platform
+            // retain their existing specialization.
+            } else if hd == 256 && window == 0 && self.be.prefers_generic_hd256_decode() {
                 None
             } else {
                 crate::gemm::attn_decode_kernel(hd, window > 0, true)
@@ -8498,14 +10446,33 @@ impl<'a> Recorder<'a> {
             0,
         );
 
-        // pass 2: combine over the live chunks
-        let k2 = self.be.kernel(
-            "attn_combine_live",
-            crate::gemm::attn_combine_live_spv(),
-            5,
-            16,
-        );
-        let ntile = if hd.is_multiple_of(4) { 4u32 } else { 1u32 };
+        // pass 2: combine over the live chunks. The static path already uses subgroup reduction
+        // and 16 hd tiles for Q8/hd256; replay used to fall back to the serial four-tile combine,
+        // leaving the exact same optimization out of the production record-once path.
+        let combine_sg = hd == 256 && q8 && self.vk().q8_decode_combine_sg;
+        let k2 = if combine_sg {
+            self.be.kernel_sg(
+                "attn_combine_live_hybrid",
+                crate::gemm::attn_combine_live_hybrid_spv(),
+                5,
+                16,
+                32,
+            )
+        } else {
+            self.be.kernel(
+                "attn_combine_live",
+                crate::gemm::attn_combine_live_spv(),
+                5,
+                16,
+            )
+        };
+        let ntile = if combine_sg {
+            16u32
+        } else if hd.is_multiple_of(4) {
+            4u32
+        } else {
+            1u32
+        };
         // attn_combine.comp splits hd as `hdt = hd/ntile`; a non-divisor ntile drops the top
         // hd-ntile*hdt dims (left uninitialized). ntile is 4 only when hd%4==0, else 1, so hd%ntile==0
         // always holds — this pins that invariant at the call site (never fires for shipped hd).
@@ -8641,6 +10608,11 @@ impl<'a> Recorder<'a> {
         dst_offset: usize,
         bytes: usize,
     ) {
+        if self.conditional_active.get() {
+            assert_eq!((src_offset | dst_offset | bytes) & 3, 0);
+            self.copy_strided(src, dst, 1, bytes / 4, src_offset / 4, 0, dst_offset / 4, 0);
+            return;
+        }
         // Transfer chokepoint: previously un-stamped, so copy time silently landed in the
         // preceding label's bucket. Distinct from the `copy_strided` compute kernel.
         self.stamp("copy_buffer");
@@ -8680,6 +10652,18 @@ impl<'a> Recorder<'a> {
         regions: &[vk::BufferCopy],
     ) {
         if regions.is_empty() {
+            return;
+        }
+        if self.conditional_active.get() {
+            for region in regions {
+                self.copy(
+                    src,
+                    region.src_offset as usize,
+                    dst,
+                    region.dst_offset as usize,
+                    region.size as usize,
+                );
+            }
             return;
         }
         self.stamp("copy_buffer");
@@ -8833,6 +10817,43 @@ impl<'a> Recorder<'a> {
         n: usize,
         clamp: Option<f32>,
     ) {
+        self.silu_mul_at(gate, up, y, n, 0, clamp);
+    }
+
+    pub(crate) fn silu_mul_masked(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        y: &dyn Buffer,
+        width: usize,
+        mut mask: u32,
+        clamp: Option<f32>,
+    ) {
+        debug_assert!(width.is_multiple_of(64));
+        while mask != 0 {
+            let first = mask.trailing_zeros();
+            let count = (mask >> first).trailing_ones();
+            self.silu_mul_at(
+                gate,
+                up,
+                y,
+                width * count as usize,
+                width * first as usize,
+                clamp,
+            );
+            mask &= !((((u32::MAX >> (32 - count)) as u64) << first) as u32);
+        }
+    }
+
+    fn silu_mul_at(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        y: &dyn Buffer,
+        n: usize,
+        offset: usize,
+        clamp: Option<f32>,
+    ) {
         let k = self
             .be
             .kernel("silu_mul", crate::gemm::silu_mul_spv(), 3, 36);
@@ -8840,9 +10861,16 @@ impl<'a> Recorder<'a> {
         push[0..4].copy_from_slice(&(n as u32).to_ne_bytes());
         push[28..32].copy_from_slice(&(u32::from(clamp.is_some())).to_ne_bytes());
         push[32..36].copy_from_slice(&clamp.unwrap_or(0.0).to_ne_bytes());
+        let binding = |buffer| {
+            if offset == 0 {
+                Self::vkb(buffer)
+            } else {
+                Self::vkb_off(buffer, offset)
+            }
+        };
         self.dispatch(
             k,
-            &[Self::vkb(gate), Self::vkb(up), Self::vkb(y)],
+            &[binding(gate), binding(up), binding(y)],
             1,
             &push,
             (n as u32).div_ceil(64),
@@ -9167,6 +11195,68 @@ impl<'a> Recorder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_prepare_off(
+        &self,
+        qk: &dyn Buffer,
+        norm: &dyn Buffer,
+        positions: &dyn Buffer,
+        raw_cache: &dyn Buffer,
+        query: &dyn Buffer,
+        rows: u32,
+        n_head: u32,
+        head_dim: u32,
+        rope_dim: u32,
+        theta: f32,
+        eps: f32,
+        pos: u32,
+        cap_rows: u32,
+        segment_shift: Option<u32>,
+        mrope_sections: Option<[u32; 4]>,
+        qk_byte_off: usize,
+        positions_byte_off: usize,
+        query_byte_off: usize,
+    ) {
+        let (name, spv) = match (segment_shift, mrope_sections) {
+            (Some(_), Some(_)) => (
+                "qsa_prepare_mrope_seg",
+                crate::gemm::qsa_prepare_mrope_seg_spv(),
+            ),
+            (None, Some(_)) => ("qsa_prepare_mrope", crate::gemm::qsa_prepare_mrope_spv()),
+            (Some(_), None) => ("qsa_prepare_seg", crate::gemm::qsa_prepare_seg_spv()),
+            (None, None) => ("qsa_prepare", crate::gemm::qsa_prepare_spv()),
+        };
+        let kernel = self.be.kernel(name, spv, 5, 52);
+        let mut push = [0u8; 52];
+        push[0..4].copy_from_slice(&rows.to_ne_bytes());
+        push[4..8].copy_from_slice(&n_head.to_ne_bytes());
+        push[8..12].copy_from_slice(&head_dim.to_ne_bytes());
+        push[12..16].copy_from_slice(&rope_dim.to_ne_bytes());
+        push[16..20].copy_from_slice(&theta.to_ne_bytes());
+        push[20..24].copy_from_slice(&eps.to_ne_bytes());
+        push[24..28].copy_from_slice(&pos.to_ne_bytes());
+        push[28..32].copy_from_slice(&cap_rows.to_ne_bytes());
+        push[32..36].copy_from_slice(&segment_shift.unwrap_or(0).to_ne_bytes());
+        if let Some(sections) = mrope_sections {
+            for (i, section) in sections.into_iter().enumerate() {
+                push[36 + i * 4..40 + i * 4].copy_from_slice(&section.to_ne_bytes());
+            }
+        }
+        self.dispatch_wide(
+            kernel,
+            &[
+                Self::vkb_byte_off(qk, qk_byte_off),
+                Self::vkb(norm),
+                Self::vkb_byte_off(positions, positions_byte_off),
+                Self::vkb(raw_cache),
+                Self::vkb_byte_off(query, query_byte_off),
+            ],
+            1,
+            &push,
+            rows * n_head,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn qsa_indexer(
         &self,
         q: &dyn Buffer,
@@ -9324,7 +11414,23 @@ impl<'a> Recorder<'a> {
         let segmented = segment_shifts.is_some();
         let h4 = rows > 1 && n_head == 4 && head_dim == 128;
         let decode8_h4 = decode8 && n_head == 4 && head_dim == 128;
-        let (score_name, score_spv, block_tile, query_tile) = if decode8_h4 && segmented {
+        let score_tile = self.vk().qsa_score_tile;
+        let (score_name, score_spv, block_tile, query_tile) = if h4 && segmented && score_tile == 64
+        {
+            (
+                "qsa_indexer_score_h4_t64_seg",
+                crate::gemm::qsa_indexer_score_h4_t64_seg_spv(),
+                64,
+                8,
+            )
+        } else if h4 && segmented && score_tile == 32 {
+            (
+                "qsa_indexer_score_h4_t32_seg",
+                crate::gemm::qsa_indexer_score_h4_t32_seg_spv(),
+                32,
+                8,
+            )
+        } else if decode8_h4 && segmented {
             (
                 "qsa_indexer_score_decode8_h4_seg",
                 crate::gemm::qsa_indexer_score_decode8_h4_seg_spv(),
@@ -9409,6 +11515,44 @@ impl<'a> Recorder<'a> {
             1,
         );
 
+        self.qsa_indexer_topk(
+            scores,
+            topk_work,
+            dst,
+            blocks,
+            top_blocks,
+            rows,
+            kv_len,
+            ratio,
+            dst_byte_off,
+            self.be.use_qsa_topk_scan(
+                rows as usize,
+                top_blocks as usize,
+                topk_work.is_some() && self.vk().qsa_topk_parallel,
+            ),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_indexer_topk(
+        &self,
+        scores: &dyn Buffer,
+        topk_work: Option<&dyn Buffer>,
+        dst: &dyn Buffer,
+        blocks: u32,
+        top_blocks: u32,
+        rows: u32,
+        kv_len: u32,
+        ratio: u32,
+        dst_byte_off: usize,
+        scan: bool,
+    ) {
+        let ordered = self.vk().qsa_topk_ordered
+            && self.be.prefers_qsa_topk_ordered()
+            && top_blocks == 512
+            && blocks > top_blocks
+            && blocks <= 65536;
+        let mask = (7680..=65536).contains(&blocks);
         if let Some(work) = topk_work.filter(|_| rows == 1 && self.vk().qsa_topk_parallel) {
             let groups = blocks.div_ceil(1024).clamp(1, QSA_TOPK_PARALLEL_MAX_GROUPS);
             let state_base = groups * 256;
@@ -9418,12 +11562,22 @@ impl<'a> Recorder<'a> {
                 2,
                 20,
             );
-            let select_k = self.be.kernel(
-                "qsa_indexer_topk_select",
-                crate::gemm::qsa_indexer_topk_select_spv(),
-                1,
-                20,
-            );
+            let select_k = if scan {
+                self.be.kernel_sg(
+                    "qsa_indexer_topk_select_scan",
+                    crate::gemm::qsa_indexer_topk_select_scan_spv(),
+                    1,
+                    20,
+                    32,
+                )
+            } else {
+                self.be.kernel(
+                    "qsa_indexer_topk_select",
+                    crate::gemm::qsa_indexer_topk_select_spv(),
+                    1,
+                    20,
+                )
+            };
             let mut radix_push = [0u8; 20];
             radix_push[0..4].copy_from_slice(&blocks.to_ne_bytes());
             radix_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
@@ -9441,12 +11595,29 @@ impl<'a> Recorder<'a> {
                 self.dispatch(select_k, &[Self::vkb(work)], 1, &radix_push, 1);
             }
 
-            let collect_k = self.be.kernel(
-                "qsa_indexer_topk_collect",
-                crate::gemm::qsa_indexer_topk_collect_spv(),
-                3,
-                12,
-            );
+            let collect_k = if ordered {
+                let (name, spv) = crate::gemm::qsa_ordered_topk_kernel(scan, true, mask);
+                if scan {
+                    self.be.kernel_sg(name, spv, 3, 12, 32)
+                } else {
+                    self.be.kernel(name, spv, 3, 12)
+                }
+            } else if scan {
+                self.be.kernel_sg(
+                    "qsa_indexer_topk_collect_scan",
+                    crate::gemm::qsa_indexer_topk_collect_scan_spv(),
+                    3,
+                    12,
+                    32,
+                )
+            } else {
+                self.be.kernel(
+                    "qsa_indexer_topk_collect",
+                    crate::gemm::qsa_indexer_topk_collect_spv(),
+                    3,
+                    12,
+                )
+            };
             let mut collect_push = [0u8; 12];
             collect_push[0..4].copy_from_slice(&blocks.to_ne_bytes());
             collect_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
@@ -9463,12 +11634,29 @@ impl<'a> Recorder<'a> {
                 1,
             );
         } else {
-            let topk_k = self.be.kernel(
-                "qsa_indexer_topk",
-                crate::gemm::qsa_indexer_topk_spv(),
-                2,
-                20,
-            );
+            let topk_k = if ordered {
+                let (name, spv) = crate::gemm::qsa_ordered_topk_kernel(scan, false, mask);
+                if scan {
+                    self.be.kernel_sg(name, spv, 2, 20, 32)
+                } else {
+                    self.be.kernel(name, spv, 2, 20)
+                }
+            } else if scan {
+                self.be.kernel_sg(
+                    "qsa_indexer_topk_scan",
+                    crate::gemm::qsa_indexer_topk_scan_spv(),
+                    2,
+                    20,
+                    32,
+                )
+            } else {
+                self.be.kernel(
+                    "qsa_indexer_topk",
+                    crate::gemm::qsa_indexer_topk_spv(),
+                    2,
+                    20,
+                )
+            };
             let mut topk_push = [0u8; 20];
             topk_push[0..4].copy_from_slice(&blocks.to_ne_bytes());
             topk_push[4..8].copy_from_slice(&top_blocks.to_ne_bytes());
@@ -9559,36 +11747,81 @@ impl<'a> Recorder<'a> {
         dst_byte_off: usize,
     ) {
         let segmented = segment_shift.is_some();
-        let (name, spv) = match (k_q8, v_q8, segmented) {
-            (false, false, true) => (
+        let requested_gqa = self.vk().qsa_prefill_gqa;
+        let grouped = if k_q8 && v_q8 && segmented {
+            let group = n_head / n_kv.max(1);
+            match requested_gqa {
+                12 if group == 12 && head_dim == 256 => 12,
+                2 if group.is_multiple_of(2) => 2,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        let flash_gqa12 = grouped == 12 && self.vk().qsa_prefill_tile >= 32;
+        let coop_qk = flash_gqa12
+            && self.vk().qsa_prefill_coopmat
+            && self.be.caps().f16_coopmat()
+            && n_head >= 16;
+        let coop_pv = coop_qk && self.vk().qsa_prefill_coopmat_pv;
+        let (name, spv) = match (
+            k_q8,
+            v_q8,
+            segmented,
+            grouped,
+            flash_gqa12,
+            coop_qk,
+            coop_pv,
+        ) {
+            (true, true, true, 12, true, true, true) => (
+                "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv_spv(),
+            ),
+            (true, true, true, 12, true, true, false) => (
+                "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_spv(),
+            ),
+            (true, true, true, 12, true, false, _) => (
+                "qsa_attention_batch_q8_seg_gqa12_flash",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa12_flash_spv(),
+            ),
+            (true, true, true, 12, false, _, _) => (
+                "qsa_attention_batch_q8_seg_gqa12",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa12_spv(),
+            ),
+            (true, true, true, 2, _, _, _) => (
+                "qsa_attention_batch_q8_seg_gqa2",
+                crate::gemm::qsa_attention_batch_q8_seg_gqa2_spv(),
+            ),
+            (false, false, true, _, _, _, _) => (
                 "qsa_attention_batch_seg",
                 crate::gemm::qsa_attention_batch_seg_spv(),
             ),
-            (true, false, true) => (
+            (true, false, true, _, _, _, _) => (
                 "qsa_attention_batch_kq8_seg",
                 crate::gemm::qsa_attention_batch_kq8_seg_spv(),
             ),
-            (false, true, true) => (
+            (false, true, true, _, _, _, _) => (
                 "qsa_attention_batch_vq8_seg",
                 crate::gemm::qsa_attention_batch_vq8_seg_spv(),
             ),
-            (true, true, true) => (
+            (true, true, true, _, _, _, _) => (
                 "qsa_attention_batch_q8_seg",
                 crate::gemm::qsa_attention_batch_q8_seg_spv(),
             ),
-            (false, false, false) => (
+            (false, false, false, _, _, _, _) => (
                 "qsa_attention_batch",
                 crate::gemm::qsa_attention_batch_spv(),
             ),
-            (true, false, false) => (
+            (true, false, false, _, _, _, _) => (
                 "qsa_attention_batch_kq8",
                 crate::gemm::qsa_attention_batch_kq8_spv(),
             ),
-            (false, true, false) => (
+            (false, true, false, _, _, _, _) => (
                 "qsa_attention_batch_vq8",
                 crate::gemm::qsa_attention_batch_vq8_spv(),
             ),
-            (true, true, false) => (
+            (true, true, false, _, _, _, _) => (
                 "qsa_attention_batch_q8",
                 crate::gemm::qsa_attention_batch_q8_spv(),
             ),
@@ -9627,7 +11860,7 @@ impl<'a> Recorder<'a> {
             ],
             1,
             &push[..push_bytes as usize],
-            rows.saturating_mul(n_head),
+            rows.saturating_mul(n_head / grouped),
         );
     }
 
@@ -9732,6 +11965,42 @@ impl<'a> Recorder<'a> {
             &push[..push_bytes as usize],
             total_pairs.div_ceil(256),
         );
+    }
+
+    /// One-token recurrence and output gated norm. The graph matcher guarantees an in-place,
+    /// trace-free consumer; state ownership and the interleaved source layout stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deltanet_gated_norm(
+        &self,
+        qkv: &dyn Buffer,
+        beta: &dyn Buffer,
+        alpha: &dyn Buffer,
+        acoef: &dyn Buffer,
+        dtbias: &dyn Buffer,
+        norm: &dyn Buffer,
+        gate: &dyn Buffer,
+        state: &dyn Buffer,
+        out: &dyn Buffer,
+        nv: usize,
+        nk: usize,
+        delta_eps: f32,
+        norm_eps: f32,
+        sigmoid: bool,
+    ) {
+        let (name, spv) = crate::gemm::deltanet_fused_norm_kernel(sigmoid);
+        let kernel = self.be.kernel_sg(name, spv, 9, 20, 32);
+        // The first word was unused nv. A runtime dim mirrors rmsnorm_gate's FP32 arithmetic.
+        // The existing matcher fixes head_v/head_dim=128; nv still determines the grid below.
+        let kd = 128usize;
+        let push = [
+            128u32,
+            nk as u32,
+            delta_eps.to_bits(),
+            norm_eps.to_bits(),
+            (1.0f32 / (kd as f32).sqrt()).to_bits(),
+        ];
+        let buffers = [qkv, beta, alpha, acoef, dtbias, norm, gate, state, out].map(Self::vkb);
+        self.dispatch(kernel, &buffers, 2, bytemuck::cast_slice(&push), nv as u32);
     }
 
     /// Strided DeltaNet: q/k/v read from same source buffer at offsets 0, nk*kd, 2*nk*kd.
@@ -10641,12 +12910,92 @@ impl<'a> Recorder<'a> {
         hash_ids: &dyn Buffer,
         hash: bool,
     ) {
-        let k = if self.vk().moe_topk_sg {
-            self.be
-                .kernel_sg("moe_topk_sg", crate::gemm::moe_topk_sg_spv(), 5, 36, 32)
+        self.moe_topk_with_tap(
+            logits,
+            ids,
+            wts,
+            bias,
+            n_tokens,
+            n_expert,
+            n_used,
+            scale,
+            gating,
+            norm_w,
+            has_bias,
+            n_expert_groups,
+            n_expert_groups_used,
+            hash_ids,
+            hash,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_topk_with_tap(
+        &self,
+        logits: &dyn Buffer,
+        ids: &dyn Buffer,
+        wts: &dyn Buffer,
+        bias: &dyn Buffer,
+        n_tokens: usize,
+        n_expert: usize,
+        n_used: usize,
+        scale: f32,
+        gating: u32,
+        norm_w: bool,
+        has_bias: bool,
+        n_expert_groups: u32,
+        n_expert_groups_used: u32,
+        hash_ids: &dyn Buffer,
+        hash: bool,
+        input_tap: Option<(&dyn Buffer, &dyn Buffer)>,
+    ) {
+        if let Some((input, output)) = input_tap {
+            assert!(n_tokens == 1 && !has_bias && !hash);
+            assert!(input.len_bytes() >= 2560 * 4 && output.len_bytes() >= 2560 * 4);
+        }
+        let fast_selected_norm_wave32 = owned_topk::TopkParams {
+            rows: n_tokens,
+            experts: n_expert,
+            used: n_used,
+            scale,
+            gating,
+            norm_w,
+            has_bias,
+            groups: n_expert_groups,
+            groups_used: n_expert_groups_used,
+            hash,
+        }
+        .wave32(self.vk().moe_topk_sg);
+        #[cfg(test)]
+        owned_topk::test_note(self.be, |counts| counts.routers += 1);
+        let k = if fast_selected_norm_wave32 {
+            let (name, spv) = if input_tap.is_some() {
+                (
+                    "moe_topk_sigmoid_wave32_tap",
+                    crate::gemm::moe_topk_sigmoid_wave32_tap_spv(),
+                )
+            } else {
+                (
+                    "moe_topk_sigmoid_wave32",
+                    crate::gemm::moe_topk_sigmoid_wave32_spv(),
+                )
+            };
+            self.be.kernel_sg(name, spv, 5, 36, 32)
+        } else if self.vk().moe_topk_sg {
+            let (name, spv) = if input_tap.is_some() {
+                ("moe_topk_sg_tap", crate::gemm::moe_topk_sg_tap_spv())
+            } else {
+                ("moe_topk_sg", crate::gemm::moe_topk_sg_spv())
+            };
+            self.be.kernel_sg(name, spv, 5, 36, 32)
         } else {
-            self.be
-                .kernel("moe_topk", crate::gemm::moe_topk_spv(), 5, 36)
+            let (name, spv) = if input_tap.is_some() {
+                ("moe_topk_tap", crate::gemm::moe_topk_tap_spv())
+            } else {
+                ("moe_topk", crate::gemm::moe_topk_spv())
+            };
+            self.be.kernel(name, spv, 5, 36)
         };
         let mut push = [0u8; 36];
         push[0..4].copy_from_slice(&(n_expert as u32).to_ne_bytes());
@@ -10662,12 +13011,12 @@ impl<'a> Recorder<'a> {
             k,
             &[
                 Self::vkb(logits),
-                Self::vkb(bias),
-                Self::vkb(hash_ids),
+                Self::vkb(input_tap.map_or(bias, |(input, _)| input)),
+                Self::vkb(input_tap.map_or(hash_ids, |(_, output)| output)),
                 Self::vkb(ids),
                 Self::vkb(wts),
             ],
-            2,
+            if input_tap.is_some() { 3 } else { 2 },
             &push,
             n_tokens as u32,
         );
@@ -10869,6 +13218,43 @@ impl<'a> Recorder<'a> {
         *self.barriers.borrow_mut() += 1;
     }
 
+    /// A following stage can reuse protocol storage before this submission's host fence
+    /// retires. Include immutable conditional readers: queue order alone is not a WAR edge.
+    pub(crate) fn resident_stage_handoff_barrier(&self) {
+        assert!(!self.conditional_active.get());
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            );
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+        *self.barriers.borrow_mut() += 1;
+    }
+
     /// Make writes through an imported coherent host pointer visible to transfer reads. This is
     /// separate from ordinary buffer hazard tracking because the CPU write has no recorded Vulkan
     /// producer command for `sync` to observe.
@@ -10915,6 +13301,33 @@ impl<'a> Recorder<'a> {
 
     /// Largest `top_k` the GPU stochastic sampler handles; above this the caller samples on the host.
     pub const SAMPLE_KMAX: usize = crate::gemm::SAMPLE_KMAX;
+
+    /// Additive request penalties over persistent per-row generated-token counts.
+    pub fn sampling_penalty(
+        &self,
+        logits: &dyn Buffer,
+        counts: &dyn Buffer,
+        control: &dyn Buffer,
+        n: usize,
+        rows: usize,
+    ) {
+        let mut push = [0u8; 8];
+        push[..4].copy_from_slice(&(n as u32).to_ne_bytes());
+        push[4..].copy_from_slice(&(rows as u32).to_ne_bytes());
+        let kernel = self.be.kernel(
+            "sampling_penalty",
+            crate::gemm::sampling_penalty_spv(),
+            3,
+            8,
+        );
+        self.dispatch(
+            kernel,
+            &[Self::vkb(logits), Self::vkb(counts), Self::vkb(control)],
+            3,
+            &push,
+            (n * rows).div_ceil(256) as u32,
+        );
+    }
 
     /// Vocab-scale GPU stochastic sampling (`Op::Sample`): temperature + top-k + top-p over `n`
     /// logits → one token id per row, with one uniform draw per row read from `u`. Two-stage (see
@@ -11090,8 +13503,1480 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Zero a buffer's first `n` 4-byte elements (cmd_fill_buffer) — clears the bucket counters.
+    /// Predicate subsequent dispatches on the GPU-written run word.
+    pub(crate) fn begin_conditional(&self, control: &dyn Buffer) {
+        self.begin_conditional_at(control, 0);
+    }
+
+    pub(crate) fn use_resident_indirect(&self, state: std::sync::Arc<ResidentIndirect>) {
+        assert!(!self.conditional_active.get());
+        let mut current = self.resident_indirect.borrow_mut();
+        if current.is_none() {
+            self.retain_buffer(std::sync::Arc::clone(&state.metadata));
+            self.retain_buffer(std::sync::Arc::clone(&state.commands));
+            *current = Some(state);
+        }
+    }
+
+    pub(crate) fn begin_conditional_at(&self, control: &dyn Buffer, word: usize) {
+        self.begin_conditional_inner(control, word, true);
+    }
+
+    /// The caller must keep this predicate unchanged until every submitted reader drains.
+    pub(crate) fn begin_immutable_conditional_at(&self, control: &dyn Buffer, word: usize) {
+        self.begin_conditional_inner(control, word, false);
+    }
+
+    fn begin_conditional_inner(&self, control: &dyn Buffer, word: usize, mutable: bool) {
+        assert!((word + 1) * 4 <= control.len_bytes());
+        assert!(!self.conditional_active.get());
+        let buffer = Self::vk_of(control);
+        self.immutable_condition.set((!mutable).then_some((
+            buffer.buffer,
+            buffer.sub_offset,
+            word,
+        )));
+        if let Some(state) = self.resident_indirect.borrow().as_ref() {
+            let region = state
+                .region_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                region < RESIDENT_REGION_CAPACITY,
+                "resident indirect region tape overflow"
+            );
+            let start = state
+                .dispatch_cursor
+                .load(std::sync::atomic::Ordering::Relaxed);
+            state.write_words(region * 4, &[start as u32, 0, word as u32, 0]);
+            // The shader descriptor covers the whole tape. Order earlier indirect readers
+            // before its next write, including readers from a preceding rolling segment.
+            let before = vk::MemoryBarrier::default()
+                .src_access_mask(
+                    vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_WRITE,
+                )
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[before],
+                    &[],
+                    &[],
+                );
+            }
+            let kernel = self.be.kernel(
+                "gpu_resident_dispatch",
+                crate::gemm::gpu_resident_dispatch_spv(),
+                3,
+                8,
+            );
+            self.dispatch(
+                kernel,
+                &[
+                    Self::vkb(control),
+                    Self::vkb(state.metadata.as_ref()),
+                    Self::vkb(state.commands.as_ref()),
+                ],
+                1,
+                bytemuck::cast_slice(&[region as u32, RESIDENT_DIMENSIONS_BASE as u32]),
+                1,
+            );
+            let buffer = Self::vk_of(state.commands.as_ref());
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer.buffer)
+                .offset(buffer.sub_offset as u64)
+                .size(state.commands.len_bytes() as u64);
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[barrier],
+                    &[],
+                );
+            }
+            self.indirect_region.set(Some((region, start)));
+            self.conditional_active.set(true);
+            return;
+        }
+        assert!(!self.conditional_active.replace(true));
+        self.conditional_mutable.set(mutable);
+        let loader = self
+            .be
+            .shared
+            .conditional_rendering
+            .as_ref()
+            .expect("conditional rendering was feature-checked");
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT);
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            (loader.fp().cmd_begin_conditional_rendering_ext)(
+                self.cmd,
+                &vk::ConditionalRenderingBeginInfoEXT::default()
+                    .buffer(Self::vk_handle(control))
+                    .offset((Self::vk_of(control).sub_offset + word * 4) as u64),
+            );
+        }
+    }
+
+    pub(crate) fn end_conditional(&self) {
+        self.immutable_condition.set(None);
+        if !self.conditional_active.replace(false) {
+            return;
+        }
+        if let Some((region, start)) = self.indirect_region.take() {
+            let state = self.resident_indirect.borrow();
+            let state = state.as_ref().unwrap();
+            let end = state
+                .dispatch_cursor
+                .load(std::sync::atomic::Ordering::Relaxed);
+            state.write_words(region * 4 + 1, &[(end - start) as u32]);
+            return;
+        }
+        unsafe {
+            (self
+                .be
+                .shared
+                .conditional_rendering
+                .as_ref()
+                .unwrap()
+                .fp()
+                .cmd_end_conditional_rendering_ext)(self.cmd);
+            if !self.conditional_mutable.get() {
+                return;
+            }
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT)
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    pub(crate) fn gpu_resident_check(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        params: [u32; 6],
+    ) {
+        assert!(!self.conditional_active.get());
+        let kernel = self.be.kernel(
+            "gpu_resident_check",
+            crate::gemm::gpu_resident_check_spv(),
+            4,
+            28,
+        );
+        let params = [
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+            params[5],
+            u32::from(control.len_bytes() == RESIDENT_CONTROL_BYTES),
+        ];
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(ids),
+                Self::vkb(tape),
+                Self::vkb(control),
+                Self::vkb(journal),
+            ],
+            2,
+            bytemuck::cast_slice(&params),
+            1,
+        );
+    }
+
+    /// GPU queue-order continuation: validate the stopped epoch before reusing its seed.
+    pub(crate) fn gpu_owned_recovery_seed(
+        &self,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        candidates: &dyn Buffer,
+        params: [u32; 4],
+    ) {
+        assert!(!self.conditional_active.get());
+        assert!(
+            owned_recovery_seed_shape_valid(
+                control.len_bytes(),
+                journal.len_bytes(),
+                candidates.len_bytes(),
+                params
+            ),
+            "guarded recovery requires canonical control and bounded protocol directories"
+        );
+        // Immutable predicate readers deliberately omitted their usual WAR barrier. They
+        // may still be in flight in an older submission; FIFO alone is not that dependency.
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT | vk::AccessFlags::SHADER_WRITE,
+            )
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+        *self.barriers.borrow_mut() += 1;
+        let _phase = infr_core::timeline::device_enabled().then(|| {
+            // Old GPU-only journal entries are intentionally not sampled after this seed:
+            // the recovery will reuse them. Raw timestamps and host miss notices remain exact.
+            infr_core::timeline::device_phase_scope(
+                "resident_owned_guarded_seed_old_journal_not_sampled",
+            )
+        });
+        let kernel = self.be.kernel(
+            "gpu_owned_recovery_seed",
+            crate::gemm::gpu_owned_recovery_seed_spv(),
+            3,
+            16,
+        );
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb_exact(journal),
+                Self::vkb_exact(candidates),
+                Self::vkb_exact(control),
+            ],
+            1,
+            bytemuck::cast_slice(&params),
+            1,
+        );
+    }
+
+    pub(crate) fn publish_host_reads(&self) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    pub(crate) fn gpu_resident_hit_check(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        params: [u32; 8],
+        notice: vk::Event,
+    ) {
+        self.gpu_resident_hit_check_impl(ids, tape, control, journal, params, notice, None);
+    }
+
+    pub(crate) fn gpu_resident_hit_check_pair(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        params: [u32; 8],
+        notice: vk::Event,
+        pair: &crate::adapter::verify_pair::Layer,
+    ) {
+        self.gpu_resident_hit_check_impl(ids, tape, control, journal, params, notice, Some(pair));
+    }
+
+    fn gpu_resident_hit_check_impl(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        params: [u32; 8],
+        notice: vk::Event,
+        pair: Option<&crate::adapter::verify_pair::Layer>,
+    ) {
+        assert!(!self.conditional_active.get());
+        let (name, spv, bindings) = if pair.is_some() {
+            (
+                "gpu_resident_hit_check_pair",
+                crate::gemm::verify_pair_spv("gpu_resident_hit_check_pair"),
+                5,
+            )
+        } else {
+            (
+                "gpu_resident_hit_check",
+                crate::gemm::gpu_resident_hit_check_spv(),
+                4,
+            )
+        };
+        let kernel = self.be.kernel(name, spv, bindings, 36);
+        let params = [
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+            params[5],
+            params[6],
+            params[7],
+            u32::from(control.len_bytes() == RESIDENT_CONTROL_BYTES),
+        ];
+        if let Some(pair) = pair {
+            self.retain_buffer(Arc::clone(&pair.buffer));
+        }
+        let buffers = [
+            Self::vkb(ids),
+            Self::vkb(tape),
+            Self::vkb(control),
+            Self::vkb(journal),
+            Self::vkb(pair.map_or(journal, |pair| pair.buffer.as_ref())),
+        ];
+        self.dispatch(
+            kernel,
+            &buffers[..bindings],
+            // Ids is read/write and not trailing. Conservatively mark all bindings as writes
+            // so the following masked GEMVs observe its freshly written row masks.
+            bindings,
+            bytemuck::cast_slice(&params),
+            1,
+        );
+        let journal_buf = Self::vk_of(journal);
+        let barrier = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(journal_buf.buffer)
+            .offset((journal_buf.sub_offset + params[5] as usize * RESIDENT_JOURNAL_BYTES) as u64)
+            .size(RESIDENT_JOURNAL_BYTES as u64);
+        // Early recovery drains existing submissions rather than submitting an empty tail.
+        // Publish its final run/stopped/reached/invalid words in the same notice dependency.
+        let control_buf = Self::vk_of(control);
+        let control_barrier = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(control_buf.buffer)
+            .offset(control_buf.sub_offset as u64)
+            .size(16);
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[barrier, control_barrier],
+                &[],
+            );
+        }
+        // Notices are unconditional. Each has its own immutable journal status; skipped
+        // layers publish SKIP rather than reusing an earlier layer's routed IDs.
+        unsafe {
+            self.be.shared.device.cmd_set_event(
+                self.cmd,
+                notice,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+        }
+    }
+
+    pub(crate) fn gpu_resident_copy_check(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+    ) {
+        self.gpu_resident_copy_check_impl(
+            ids, tape, control, journal, copy, params, extra, notice, None, None,
+        );
+    }
+
+    pub(crate) fn gpu_resident_copy_check_topk(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+        topk: owned_topk::OwnedTopkRoute,
+    ) {
+        self.gpu_resident_copy_check_impl(
+            ids,
+            tape,
+            control,
+            journal,
+            copy,
+            params,
+            extra,
+            notice,
+            None,
+            Some(topk),
+        );
+    }
+
+    pub(crate) fn gpu_resident_copy_check_pair(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+        pair: &crate::adapter::verify_pair::Layer,
+    ) {
+        self.gpu_resident_copy_check_impl(
+            ids,
+            tape,
+            control,
+            journal,
+            copy,
+            params,
+            extra,
+            notice,
+            Some(pair),
+            None,
+        );
+    }
+
+    fn gpu_resident_copy_check_impl(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+        pair: Option<&crate::adapter::verify_pair::Layer>,
+        topk: Option<owned_topk::OwnedTopkRoute>,
+    ) {
+        #[cfg(test)]
+        crate::adapter::promotion_isolation_note(self.be, "serial");
+        assert!(!self.conditional_active.get());
+        let owned = copy.is_owned();
+        #[cfg(test)]
+        if owned {
+            owned_topk::test_note(self.be, |counts| {
+                counts.admissions += 1;
+                counts.recovery += usize::from(extra[3] != 0);
+            });
+        }
+        assert!(owned || notice != vk::Event::null());
+        assert!(
+            !owned || pair.is_none(),
+            "GPU-owned cache does not use Verify-pair classifiers"
+        );
+        let prepare_phase = infr_core::timeline::device_enabled()
+            .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_prepare"));
+        let (name, spv, bindings) = if owned {
+            ("gpu_owned_prepare", crate::gemm::gpu_owned_prepare_spv(), 8)
+        } else if pair.is_some() {
+            (
+                "gpu_resident_copy_prepare_pair",
+                crate::gemm::verify_pair_spv("gpu_resident_copy_prepare_pair"),
+                9,
+            )
+        } else {
+            (
+                "gpu_resident_copy_prepare",
+                crate::gemm::gpu_resident_copy_prepare_spv(),
+                8,
+            )
+        };
+        let all = gpu_copy_prepare_push(
+            params,
+            control.len_bytes() == RESIDENT_CONTROL_BYTES,
+            extra,
+            copy.copy_groups,
+        );
+        // The ordinary router leaves IDs dirty, so dispatch's tracked WAW dependency already
+        // orders all earlier compute (including BDA expert readers). First use/recovery also
+        // imports HOST/TRANSFER writes; debug or disjoint-batch modes need the explicit fence.
+        let tracked_compute = !self.no_barrier
+            && !self.suppress.get()
+            && self.independent_dispatch.borrow().is_none();
+        let tracked_ids = tracked_compute
+            && self
+                .dirty_writes
+                .borrow()
+                .contains(&Self::vk_of(ids).buffer);
+        let tracked_router = tracked_compute
+            && topk.is_some_and(|route| self.dirty_writes.borrow().contains(&route.logits.buffer));
+        if owned && ((!tracked_ids && !tracked_router) || params[5] == 0 || extra[3] != 0) {
+            // A hash router need not depend on the previous layer's BDA expert readers.
+            // Host writes enter only at a window boundary or CPU-service recovery, not on
+            // every ordinary GPU-owned layer.
+            let mut source_stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+            let mut source_access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+            if params[5] == 0 || extra[3] != 0 {
+                source_stage |= vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST;
+                source_access |= vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE;
+            }
+            let war = vk::MemoryBarrier::default()
+                .src_access_mask(source_access)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    source_stage,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[war],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        if let Some(pair) = pair {
+            self.retain_buffer(Arc::clone(&pair.buffer));
+        }
+        let buffers = [
+            Self::vkb(ids),
+            Self::vkb(tape),
+            Self::vkb(control),
+            Self::vkb(journal),
+            Self::vkb(copy.sources.as_ref()),
+            Self::vkb_exact(copy.candidates.as_ref()),
+            Self::vkb(copy.overlay.as_ref()),
+            Self::vkb(copy.jobs.as_ref()),
+            Self::vkb(pair.map_or(journal, |pair| pair.buffer.as_ref())),
+        ];
+        let fused_topk = topk.is_some_and(|route| {
+            self.try_dispatch_owned_topk(copy, &buffers[..bindings], &all, route, false)
+        });
+        if !fused_topk {
+            if let Some(route) = topk {
+                self.dispatch_deferred_topk(ids, control, route);
+            }
+        }
+        if !fused_topk
+            && (!owned || !self.try_dispatch_owned_prepare(copy, &buffers[..bindings], &all, false))
+        {
+            let kernel = self
+                .be
+                .kernel(name, spv, bindings, GPU_COPY_PREPARE_PUSH_BYTES);
+            self.dispatch(
+                kernel,
+                &buffers[..bindings],
+                bindings,
+                bytemuck::cast_slice(&all),
+                1,
+            );
+        }
+        drop(prepare_phase);
+        if owned && notice != vk::Event::null() {
+            // The immutable request is complete before any payload work. CPU-only jobs
+            // can upload while this recorder copies mapped siblings and evaluates hits.
+            let buffers = [control, journal, copy.jobs.as_ref()];
+            let ranges = owned_notice_ranges(params[5] as usize, buffers.map(Buffer::len_bytes));
+            let mailboxes = std::array::from_fn::<_, 3, _>(|index| {
+                let (offset, bytes) = ranges[index];
+                let buffer = buffers[index];
+                let buffer = Self::vk_of(buffer);
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer.buffer)
+                    .offset((buffer.sub_offset + offset) as u64)
+                    .size(bytes as u64)
+            });
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &mailboxes,
+                    &[],
+                );
+                self.be.shared.device.cmd_set_event(
+                    self.cmd,
+                    notice,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                );
+            }
+        }
+        if owned && !tracked_compute {
+            // Keep this dependency GPU-local. A HOST_READ publication here would flush every
+            // layer's metadata even on hits, before the payload and final publication below.
+            // With tracking, the payload's journal/jobs reads emit this same dependency.
+            self.owned_copy_barrier(false, false);
+        }
+        let payload_resets_reads = owned
+            && tracked_compute
+            && self.serial_owned_payload_reads_will_reset(journal, copy.jobs.as_ref());
+        let payload_phase = infr_core::timeline::device_enabled()
+            .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_payload"));
+        if owned {
+            // Serial path only: no owner consumer runs before the global barrier below
+            // retires every payload workgroup, including early READY stores from WG0.
+            let kernel = self.be.kernel(
+                if copy.wide_copy {
+                    "gpu_owned_copy_publish1024"
+                } else {
+                    "gpu_owned_copy_publish"
+                },
+                crate::gemm::gpu_owned_copy_publish_spv(copy.wide_copy),
+                4,
+                4,
+            );
+            self.dispatch(
+                kernel,
+                &[
+                    Self::vkb(journal),
+                    Self::vkb(copy.jobs.as_ref()),
+                    Self::vkb_exact(copy.candidates.as_ref()),
+                    Self::vkb(copy.overlay.as_ref()),
+                ],
+                0,
+                bytemuck::bytes_of(&params[5]),
+                copy.copy_groups,
+            );
+        } else {
+            let kernel = self.be.kernel(
+                if copy.wide_copy {
+                    "gpu_resident_copy_payload1024"
+                } else {
+                    "gpu_resident_copy_payload"
+                },
+                crate::gemm::gpu_resident_copy_payload_spv(copy.wide_copy),
+                2,
+                4,
+            );
+            self.dispatch(
+                kernel,
+                &[Self::vkb(journal), Self::vkb(copy.jobs.as_ref())],
+                0,
+                bytemuck::bytes_of(&params[5]),
+                copy.copy_groups,
+            );
+        }
+        drop(payload_phase);
+        if owned {
+            self.owned_timeline_boundary("resident_owned_publish_ffn_dependency_interval");
+        }
+        // GPU-owned metadata stays device-owned. Only its leased request mailbox is read by
+        // the CPU; a real ownership handoff explicitly snapshots the full directory later.
+        // Keep BDA payload visibility global, independently of descriptor hazard tracking.
+        let notify_host = !owned && notice != vk::Event::null();
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(if owned {
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+            } else {
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::HOST_READ
+            });
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | if notify_host {
+                        vk::PipelineStageFlags::HOST
+                    } else {
+                        vk::PipelineStageFlags::empty()
+                    },
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            if notify_host {
+                self.be.shared.device.cmd_set_event(
+                    self.cmd,
+                    notice,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                );
+            }
+        }
+        if owned {
+            self.retire_serial_owned_payload_reads(payload_resets_reads);
+        }
+    }
+
+    fn serial_owned_payload_tracking(&self) -> bool {
+        !self.no_barrier
+            && !self.full_barrier
+            && !self.suppress.get()
+            && self.independent_dispatch.borrow().is_none()
+            && !self.indirect_pending.get()
+            && self.resident_indirect.borrow().is_none()
+    }
+
+    fn serial_owned_payload_reads_will_reset(
+        &self,
+        journal: &dyn Buffer,
+        jobs: &dyn Buffer,
+    ) -> bool {
+        self.serial_owned_payload_tracking() && {
+            let writes = self.dirty_writes.borrow();
+            writes.contains(&Self::vk_of(journal).buffer)
+                && writes.contains(&Self::vk_of(jobs).buffer)
+        }
+    }
+
+    // Only called after the serial owner's global COMPUTE write -> read/write barrier.
+    // A proven RAW reset plus this direct all-read payload excludes older transfer or
+    // indirect readers. Never retire writes or infer this from an arbitrary global barrier.
+    fn retire_serial_owned_payload_reads(&self, payload_reset: bool) -> bool {
+        if !serial_owned_payload_read_retirement_eligible(
+            payload_reset,
+            self.serial_owned_payload_tracking(),
+            self.dirty_writes.borrow().is_empty(),
+            self.dirty_transfer.get(),
+        ) {
+            return false;
+        }
+        self.dirty_reads.borrow_mut().clear();
+        true
+    }
+
+    // Explicitly cover BDA accesses even when normal descriptor hazard barriers are disabled.
+    fn owned_copy_barrier(&self, cpu_completion: bool, to_host: bool) {
+        let mut source_stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let mut source_access = vk::AccessFlags::SHADER_WRITE;
+        if cpu_completion {
+            source_stage |= vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST;
+            source_access |= vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE;
+        }
+        let mut destination_stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let mut destination_access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        if to_host {
+            destination_stage |= vk::PipelineStageFlags::HOST;
+            destination_access |= vk::AccessFlags::HOST_READ;
+        }
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(source_access)
+            .dst_access_mask(destination_access);
+        unsafe {
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                source_stage,
+                destination_stage,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    fn owned_timeline_boundary(&self, name: &'static str) {
+        if !infr_core::timeline::device_enabled() || !self.be.cfg().prof.timeline_raw_kernels {
+            return;
+        }
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            // A diagnostic boundary is not a dispatch and must not change splitter cadence.
+            let _phase = infr_core::timeline::device_phase_scope(name);
+            query.mark(name);
+        }
+    }
+
+    fn try_dispatch_owned_prepare(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        buffers: &[vk::DescriptorBufferInfo],
+        base: &[u32; 19],
+        overlap: bool,
+    ) -> bool {
+        let Some(geometry) = copy.owned_role_geometry([base[9], base[10], base[11]], base[1])
+        else {
+            return false;
+        };
+        // Two ordinary rows of used8/10, plus recovery-only rows3..8 used8/10
+        // and the exact 8x16 corner are qualified. Other shapes retain split preparation.
+        self.dispatch_owned_prepare_geometry(buffers, base, overlap, &geometry, true)
+    }
+
+    fn dispatch_owned_prepare_geometry(
+        &self,
+        buffers: &[vk::DescriptorBufferInfo],
+        base: &[u32; 19],
+        overlap: bool,
+        geometry: &[u32; 12],
+        wider_trial: bool,
+    ) -> bool {
+        let subgroup_scan = self
+            .be
+            .shared
+            .compute_subgroup_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC);
+        if owned_prepare_fused_eligible(subgroup_scan, base, wider_trial) {
+            let kernel = self.be.kernel(
+                if overlap {
+                    "gpu_owned_prepare_fused_overlap"
+                } else {
+                    "gpu_owned_prepare_fused"
+                },
+                crate::gemm::gpu_owned_prepare_fused_spv(overlap),
+                buffers.len(),
+                GPU_OWNED_FAST_PUSH_BYTES,
+            );
+            let phase = (infr_core::timeline::device_enabled()
+                && self.be.cfg().prof.timeline_raw_kernels)
+                .then(|| infr_core::timeline::device_phase_scope("resident_owned_fused_prepare"));
+            self.dispatch(
+                kernel,
+                buffers,
+                buffers.len(),
+                bytemuck::cast_slice(&gpu_owned_fast_push(base, geometry)),
+                1,
+            );
+            drop(phase);
+            self.owned_timeline_boundary("resident_owned_mailbox_completion_interval");
+            return true;
+        }
+        let split_preflight = self
+            .be
+            .shared
+            .compute_subgroup_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC);
+        let fast_name = if split_preflight {
+            if overlap {
+                "gpu_owned_prepare_fast_split_overlap"
+            } else {
+                "gpu_owned_prepare_fast_split"
+            }
+        } else if overlap {
+            "gpu_owned_prepare_fast_overlap"
+        } else {
+            "gpu_owned_prepare_fast"
+        };
+        let fast = self.be.kernel(
+            fast_name,
+            if split_preflight {
+                crate::gemm::gpu_owned_prepare_fast_split_spv(overlap)
+            } else {
+                crate::gemm::gpu_owned_prepare_fast_spv(overlap)
+            },
+            buffers.len(),
+            GPU_OWNED_FAST_PUSH_BYTES,
+        );
+        let fast_phase = (infr_core::timeline::device_enabled()
+            && self.be.cfg().prof.timeline_raw_kernels)
+            .then(|| infr_core::timeline::device_phase_scope("resident_owned_fast_prepare"));
+        self.dispatch(
+            fast,
+            buffers,
+            buffers.len(),
+            bytemuck::cast_slice(&gpu_owned_fast_push(base, geometry)),
+            1,
+        );
+        drop(fast_phase);
+        // Both dispatches declare the mailbox/directory as outputs, so ordinary hazard
+        // tracking emits their full WAW dependency, including the internal status-6 marker.
+        // Untracked modes still need the explicit dependency before the cold validator.
+        if self.no_barrier || self.suppress.get() || self.independent_dispatch.borrow().is_some() {
+            self.owned_copy_barrier(false, false);
+        }
+        let slow_name = if subgroup_scan {
+            if overlap {
+                "gpu_owned_prepare_slow_subgroup_overlap"
+            } else {
+                "gpu_owned_prepare_slow_subgroup"
+            }
+        } else if overlap {
+            "gpu_owned_prepare_slow_overlap"
+        } else {
+            "gpu_owned_prepare_slow"
+        };
+        let make_kernel = if subgroup_scan {
+            VulkanBackend::kernel_native
+        } else {
+            VulkanBackend::kernel
+        };
+        let slow_spv = if subgroup_scan {
+            crate::gemm::gpu_owned_prepare_slow_subgroup_spv(overlap)
+        } else {
+            crate::gemm::gpu_owned_prepare_slow_spv(overlap)
+        };
+        let slow = make_kernel(
+            self.be,
+            slow_name,
+            slow_spv,
+            buffers.len(),
+            GPU_COPY_PREPARE_PUSH_BYTES,
+        );
+        let _slow_phase = (infr_core::timeline::device_enabled()
+            && self.be.cfg().prof.timeline_raw_kernels)
+            .then(|| infr_core::timeline::device_phase_scope("resident_owned_cold_prepare"));
+        self.dispatch(slow, buffers, buffers.len(), bytemuck::cast_slice(base), 1);
+        self.owned_timeline_boundary("resident_owned_mailbox_completion_interval");
+        true
+    }
+
+    fn dispatch_owned_publish(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+        mode: u32,
+    ) {
+        let _phase = (infr_core::timeline::device_enabled()
+            && self.be.cfg().prof.timeline_raw_kernels)
+            .then(|| {
+                infr_core::timeline::device_phase_scope(if mode == 1 {
+                    "resident_owned_cpu_publish"
+                } else {
+                    "resident_owned_gpu_publish"
+                })
+            });
+        let kernel = self.be.kernel(
+            "gpu_owned_publish",
+            crate::gemm::gpu_owned_publish_spv(),
+            4,
+            8,
+        );
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(journal),
+                Self::vkb(copy.jobs.as_ref()),
+                Self::vkb_exact(copy.candidates.as_ref()),
+                Self::vkb(copy.overlay.as_ref()),
+            ],
+            2,
+            bytemuck::cast_slice(&[ordinal, mode]),
+            1,
+        );
+    }
+
+    /// Call after the CPU-only jobs' transfers have completed (including any cross-queue wait).
+    /// This publishes readiness only; recovery owns control predicates and the stopped FFN.
+    pub(crate) fn publish_owned_cpu(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) {
+        assert!(!self.conditional_active.get());
+        assert!(copy.is_owned());
+        assert!((ordinal as usize) < journal.len_bytes() / RESIDENT_JOURNAL_BYTES);
+        self.owned_copy_barrier(true, false);
+        self.dispatch_owned_publish(copy, journal, ordinal, 1);
+        self.owned_copy_barrier(false, false);
+    }
+
+    pub(crate) fn publish_owned_cpu_guarded(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) {
+        assert!(!self.conditional_active.get() && copy.is_owned());
+        assert_eq!(control.len_bytes(), RESIDENT_CONTROL_BYTES);
+        assert!((ordinal as usize) < journal.len_bytes() / RESIDENT_JOURNAL_BYTES);
+        self.begin_immutable_conditional_at(control, RESIDENT_SEED_WORD);
+        self.owned_copy_barrier(true, false);
+        self.dispatch_owned_publish(copy, journal, ordinal, 1);
+        self.owned_copy_barrier(false, false);
+        self.end_conditional();
+    }
+
+    /// Replace recovery's full-hit masks after prepare has refreshed authoritative addresses.
+    /// The first FFN retained hit/shared outputs; recovery writes only the complementary routed
+    /// slots, leaving the shared bit clear. Its normal accumulation then consumes both halves once.
+    pub(crate) fn gpu_owned_recovery_miss_masks(
+        &self,
+        ids: &dyn Buffer,
+        count: usize,
+        used: usize,
+        masks: &[u32],
+    ) {
+        assert!(!self.conditional_active.get());
+        assert!(self.independent_dispatch.borrow().is_none() && !self.suppress.get());
+        assert!((1..=16).contains(&used));
+        assert!(count > 0 && count <= RESIDENT_JOURNAL_ID_WORDS && count.is_multiple_of(used));
+        let rows = count / used;
+        assert!(rows <= infr_core::backend::MAX_DECODE_ROWS && masks.len() == rows);
+        let routed_mask = (1u32 << used) - 1;
+        assert!(masks.iter().all(|mask| mask & !routed_mask == 0));
+        let offset = count * 4;
+        let bytes = rows * 2 * 4;
+        assert!(offset + bytes <= ids.len_bytes() && bytes <= 65536);
+        let buffer = Self::vk_of(ids);
+        let absolute_offset = buffer
+            .sub_offset
+            .checked_add(offset)
+            .expect("recovery mask offset overflow");
+        assert!(absolute_offset % 4 == 0);
+        let mut words = vec![0u32; rows * 2];
+        for (row, hits) in masks.iter().enumerate() {
+            words[row] = routed_mask ^ hits;
+        }
+        // Follow copy's transfer bookkeeping. Keep these mandatory mask dependencies even
+        // for a diagnostic recorder that otherwise disables the ordinary hazard tracker.
+        let untracked_dependency = |before: bool| {
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(if before {
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
+                } else {
+                    vk::AccessFlags::TRANSFER_WRITE
+                })
+                .dst_access_mask(if before {
+                    vk::AccessFlags::TRANSFER_WRITE
+                } else {
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                })
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer.buffer)
+                .offset(absolute_offset as u64)
+                .size(bytes as u64);
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    if before {
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+                    } else {
+                        vk::PipelineStageFlags::TRANSFER
+                    },
+                    if before {
+                        vk::PipelineStageFlags::TRANSFER
+                    } else {
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                    },
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[barrier],
+                    &[],
+                );
+            }
+        };
+        self.stamp("gpu_owned_recovery_miss_masks");
+        self.sync(&[], &[buffer.buffer], true);
+        if self.no_barrier {
+            untracked_dependency(true);
+        }
+        unsafe {
+            self.be.shared.device.cmd_update_buffer(
+                self.cmd,
+                buffer.buffer,
+                absolute_offset as u64,
+                bytemuck::cast_slice(&words),
+            );
+        }
+        self.dirty_transfer.set(true);
+        self.sync(&[buffer.buffer], &[], false);
+        if self.no_barrier {
+            untracked_dependency(false);
+        }
+    }
+
+    pub(crate) fn gpu_copy_overlap_supported(
+        &self,
+        verify: bool,
+        rows: usize,
+        independent_rows: bool,
+        pair_enabled: bool,
+        control: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+    ) -> bool {
+        gpu_copy_overlap_eligible(
+            self.be
+                .cfg()
+                .kernels
+                .vulkan
+                .decode_gpu_resident_copy_overlap,
+            verify,
+            rows,
+            independent_rows,
+            pair_enabled,
+            control.len_bytes() == RESIDENT_CONTROL_BYTES,
+            copy.miss_predicates.is_some(),
+            self.resident_indirect.borrow().is_some(),
+            self.be.cfg().spec.mtp,
+        ) && (!copy.is_owned() || !verify)
+            && !self.no_barrier
+            && !self.full_barrier
+            && !self.stages
+    }
+
+    /// Publish an ordered admission, not payload completion. The host only reads these immutable
+    /// job/journal slices; candidate protection and the later BDA join still own readiness.
+    pub(crate) fn gpu_resident_copy_prepare_overlap(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+    ) {
+        self.gpu_resident_copy_prepare_overlap_impl(
+            ids, tape, control, journal, copy, params, extra, notice, None,
+        );
+    }
+
+    pub(crate) fn gpu_resident_copy_prepare_overlap_topk(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+        topk: owned_topk::OwnedTopkRoute,
+    ) {
+        self.gpu_resident_copy_prepare_overlap_impl(
+            ids,
+            tape,
+            control,
+            journal,
+            copy,
+            params,
+            extra,
+            notice,
+            Some(topk),
+        );
+    }
+
+    fn gpu_resident_copy_prepare_overlap_impl(
+        &self,
+        ids: &dyn Buffer,
+        tape: &dyn Buffer,
+        control: &dyn Buffer,
+        journal: &dyn Buffer,
+        copy: &crate::pager::GpuCopyBuffers,
+        params: [u32; 8],
+        extra: [u32; 9],
+        notice: vk::Event,
+        topk: Option<owned_topk::OwnedTopkRoute>,
+    ) {
+        #[cfg(test)]
+        crate::adapter::promotion_isolation_note(self.be, "overlap");
+        assert!(!self.conditional_active.get());
+        let owned = copy.is_owned();
+        assert!(owned || topk.is_none());
+        // A recovery refreshes frozen addresses/IDs; it must never route again, even if
+        // a caller retained a deferred route across the CPU-service boundary.
+        let topk = topk.filter(|_| extra[3] == 0);
+        #[cfg(test)]
+        if owned {
+            owned_topk::test_note(self.be, |counts| {
+                counts.admissions += 1;
+                counts.recovery += usize::from(extra[3] != 0);
+            });
+        }
+        assert!(owned || notice != vk::Event::null());
+        assert_eq!(control.len_bytes(), RESIDENT_CONTROL_BYTES);
+        let miss_predicates = copy
+            .miss_predicates
+            .as_ref()
+            .expect("overlap predicate allocation");
+        let ordinal = params[5] as usize;
+        assert!((ordinal + 1) * GPU_COPY_PREDICATE_WORDS * 4 <= miss_predicates.len_bytes());
+        let _phase = infr_core::timeline::device_enabled()
+            .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_prepare_overlap"));
+        let tracked_compute = !self.no_barrier
+            && !self.suppress.get()
+            && self.independent_dispatch.borrow().is_none();
+        let tracked_ids = tracked_compute
+            && self
+                .dirty_writes
+                .borrow()
+                .contains(&Self::vk_of(ids).buffer);
+        let tracked_router = tracked_compute
+            && topk.is_some_and(|route| self.dirty_writes.borrow().contains(&route.logits.buffer));
+        if owned && ((!tracked_ids && !tracked_router) || params[5] == 0 || extra[3] != 0) {
+            // Admission may overwrite an old BDA weight slot. Cover prior readers as well as
+            // writes; the first layer/recovery additionally consumes host/transfer updates.
+            let source_stage = vk::PipelineStageFlags::COMPUTE_SHADER
+                | if params[5] == 0 || extra[3] != 0 {
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER
+                } else {
+                    vk::PipelineStageFlags::empty()
+                };
+            let source_access = vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | if params[5] == 0 || extra[3] != 0 {
+                    vk::AccessFlags::HOST_WRITE | vk::AccessFlags::TRANSFER_WRITE
+                } else {
+                    vk::AccessFlags::empty()
+                };
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(source_access)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            unsafe {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    source_stage,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+        }
+        let all = gpu_copy_prepare_push(params, true, extra, copy.copy_groups);
+        let buffers = [
+            Self::vkb(ids),
+            Self::vkb(tape),
+            Self::vkb(control),
+            Self::vkb(journal),
+            Self::vkb(copy.sources.as_ref()),
+            Self::vkb_exact(copy.candidates.as_ref()),
+            Self::vkb(copy.overlay.as_ref()),
+            Self::vkb(copy.jobs.as_ref()),
+            Self::vkb(miss_predicates.as_ref()),
+        ];
+        let fused_topk = topk
+            .is_some_and(|route| self.try_dispatch_owned_topk(copy, &buffers, &all, route, true));
+        if !fused_topk {
+            if let Some(route) = topk {
+                self.dispatch_deferred_topk(ids, control, route);
+            }
+        }
+        if !fused_topk && (!owned || !self.try_dispatch_owned_prepare(copy, &buffers, &all, true)) {
+            let kernel = self.be.kernel(
+                if owned {
+                    "gpu_owned_prepare_overlap"
+                } else {
+                    "gpu_resident_copy_prepare_overlap"
+                },
+                if owned {
+                    crate::gemm::gpu_owned_prepare_overlap_spv()
+                } else {
+                    crate::gemm::gpu_resident_copy_prepare_overlap_spv()
+                },
+                9,
+                GPU_COPY_PREPARE_PUSH_BYTES,
+            );
+            self.dispatch(kernel, &buffers, 9, bytemuck::cast_slice(&all), 1);
+        }
+        let job_bytes = RESIDENT_JOURNAL_ID_WORDS * 3 * 32;
+        let metadata = [
+            (
+                journal,
+                ordinal * RESIDENT_JOURNAL_BYTES,
+                RESIDENT_JOURNAL_BYTES,
+            ),
+            (copy.jobs.as_ref(), ordinal * job_bytes, job_bytes),
+            (control, 0, 16),
+        ];
+        let barriers: Vec<_> = metadata
+            .iter()
+            .map(|&(buffer, offset, bytes)| {
+                assert!(offset + bytes <= buffer.len_bytes());
+                let buffer = Self::vk_of(buffer);
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer.buffer)
+                    .offset((buffer.sub_offset + offset) as u64)
+                    .size(bytes as u64)
+            })
+            .collect();
+        let args = Self::vk_of(miss_predicates.as_ref());
+        let args_barrier = gpu_copy_payload_args_barrier(args.buffer, args.sub_offset, ordinal);
+        unsafe {
+            if notice != vk::Event::null() {
+                self.be.shared.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+            // Publish the GPU-written dispatch triple even when independent dispatch skips sync.
+            self.be.shared.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::DRAW_INDIRECT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[args_barrier],
+                &[],
+            );
+            if notice != vk::Event::null() {
+                self.be.shared.device.cmd_set_event(
+                    self.cmd,
+                    notice,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                );
+            }
+        }
+    }
+
+    /// Call unconditionally after the independent payload/hit-projection scope has joined,
+    /// before recording any miss-only FFN. CPU-only jobs retain COPYING until CPU recovery.
+    pub(crate) fn gpu_resident_copy_finish_overlap(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) {
+        assert!(!self.conditional_active.get());
+        assert!(self.independent_dispatch.borrow().is_none());
+        if copy.is_owned() {
+            self.dispatch_owned_publish(copy, journal, ordinal, 0);
+            self.owned_copy_barrier(false, false);
+        }
+    }
+
+    /// The configured workgroup count bounds occupancy, not a hardware CU reservation. Payload BDA writes
+    /// require the independent scope's unconditional join before any miss-weight consumer.
+    pub(crate) fn gpu_resident_copy_payload_overlap(
+        &self,
+        copy: &crate::pager::GpuCopyBuffers,
+        journal: &dyn Buffer,
+        ordinal: u32,
+    ) {
+        assert!(self.independent_dispatch.borrow().is_some());
+        let _phase = infr_core::timeline::device_enabled()
+            .then(|| infr_core::timeline::device_phase_scope("resident_gpu_copy_payload_overlap"));
+        let kernel = self.be.kernel(
+            if copy.wide_copy {
+                "gpu_resident_copy_payload1024"
+            } else {
+                "gpu_resident_copy_payload"
+            },
+            crate::gemm::gpu_resident_copy_payload_spv(copy.wide_copy),
+            2,
+            4,
+        );
+        let args = Self::vk_of(copy.miss_predicates.as_ref().unwrap().as_ref());
+        self.dispatch_indirect(
+            kernel,
+            &[Self::vkb(journal), Self::vkb(copy.jobs.as_ref())],
+            0,
+            bytemuck::bytes_of(&ordinal),
+            args.buffer,
+            (args.sub_offset + (ordinal as usize * GPU_COPY_PREDICATE_WORDS + 1) * 4) as u64,
+        );
+    }
+
+    pub(crate) fn gpu_resident_silu(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        ids: &dyn Buffer,
+        out: &dyn Buffer,
+        params: [u32; 4],
+    ) {
+        self.gpu_resident_silu_bank(gate, up, ids, out, params, false);
+    }
+
+    pub(crate) fn gpu_resident_silu_bank(
+        &self,
+        gate: &dyn Buffer,
+        up: &dyn Buffer,
+        ids: &dyn Buffer,
+        out: &dyn Buffer,
+        params: [u32; 4],
+        misses: bool,
+    ) {
+        let kernel = self.be.kernel(
+            if misses {
+                "gpu_resident_silu_misses"
+            } else {
+                "gpu_resident_silu"
+            },
+            if misses {
+                crate::gemm::gpu_resident_silu_misses_spv()
+            } else {
+                crate::gemm::gpu_resident_silu_spv()
+            },
+            4,
+            16,
+        );
+        let words = params[0] * params[2] * params[3];
+        self.dispatch(
+            kernel,
+            &[
+                Self::vkb(gate),
+                Self::vkb(up),
+                Self::vkb(ids),
+                Self::vkb(out),
+            ],
+            1,
+            bytemuck::cast_slice(&params),
+            words.div_ceil(128),
+        );
+    }
+
+    /// Zero the first `n` words, using a predicated compute fill inside conditional regions.
     pub fn zero(&self, buf: &dyn Buffer, n: usize) {
+        if self.conditional_active.get() {
+            let kernel = self
+                .be
+                .kernel("zero_words", crate::gemm::zero_words_spv(), 1, 4);
+            self.dispatch(
+                kernel,
+                &[Self::vkb(buf)],
+                1,
+                &(n as u32).to_ne_bytes(),
+                (n as u32).div_ceil(256),
+            );
+            return;
+        }
         // Transfer chokepoint (see `copy`): previously an un-stamped blind spot.
         self.stamp("zero_fill");
         // `cmd_fill_buffer` takes a raw handle + explicit byte offset, not a descriptor — go
@@ -11107,6 +14992,43 @@ impl<'a> Recorder<'a> {
                 .shared
                 .device
                 .cmd_fill_buffer(self.cmd, buf_h, sub as u64, (n * 4) as u64, 0);
+        }
+    }
+
+    /// Zero one byte range with `vkCmdFillBuffer`. This is used for small tile-padding tails after
+    /// a compute writer filled the valid prefix; unlike [`Self::zero`], it is deliberately not
+    /// available inside a conditional region because transfer commands are not conditional.
+    pub fn zero_bytes(&self, buf: &dyn Buffer, byte_offset: usize, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        assert!(
+            !self.conditional_active.get(),
+            "zero_bytes cannot be recorded inside a conditional region"
+        );
+        assert!(
+            byte_offset.is_multiple_of(4) && bytes.is_multiple_of(4),
+            "zero_bytes requires four-byte aligned offset and length"
+        );
+        let vkbuf = Self::vk_of(buf);
+        let end = byte_offset
+            .checked_add(bytes)
+            .expect("zero_bytes range overflow");
+        assert!(
+            end <= vkbuf.size,
+            "zero_bytes range {byte_offset}..{end} exceeds {}-byte buffer",
+            vkbuf.size
+        );
+        self.stamp("zero_fill_range");
+        self.sync(&[], &[vkbuf.buffer], true);
+        unsafe {
+            self.be.shared.device.cmd_fill_buffer(
+                self.cmd,
+                vkbuf.buffer,
+                (vkbuf.sub_offset + byte_offset) as u64,
+                bytes as u64,
+                0,
+            );
         }
     }
 
@@ -11328,6 +15250,31 @@ impl<'a> Recorder<'a> {
             desc.xp
         };
         let nb = desc.resident_nb;
+        let (name, spv) = if kquant_packed_applies(
+            self.vk().kquant_packed_decode,
+            self.be.prefers_kquant_packed_decode(),
+            small_tile,
+            false,
+            wide_bn,
+            dtype,
+            k,
+            n,
+        ) {
+            crate::gemm::kquant_packed_kernel(dtype, false, wide_bn)
+        } else {
+            (name, spv)
+        };
+        let (name, spv) = if iq4_pair_lut_applies(
+            self.vk().iq4_pair_lut,
+            self.be.prefers_iq4_pair_lut(),
+            dtype,
+            k,
+            n,
+        ) {
+            crate::gemm::iq4_pair_lut_kernel(small_tile, false)
+        } else {
+            (name, spv)
+        };
         let kern = self.be.kernel(name, spv, nb, 24);
         let mut push = [0u8; 24];
         let stride_bytes = expert_stride_bytes(dtype, stride);
@@ -11408,6 +15355,31 @@ impl<'a> Recorder<'a> {
             )
         });
         let (name, spv) = if small_tile { desc.xpg32 } else { desc.xpg };
+        let (name, spv) = if kquant_packed_applies(
+            self.vk().kquant_packed_decode,
+            self.be.prefers_kquant_packed_decode(),
+            small_tile,
+            true,
+            false,
+            dtype,
+            k,
+            n,
+        ) {
+            crate::gemm::kquant_packed_kernel(dtype, true, false)
+        } else {
+            (name, spv)
+        };
+        let (name, spv) = if iq4_pair_lut_applies(
+            self.vk().iq4_pair_lut,
+            self.be.prefers_iq4_pair_lut(),
+            dtype,
+            k,
+            n,
+        ) {
+            crate::gemm::iq4_pair_lut_kernel(small_tile, true)
+        } else {
+            (name, spv)
+        };
         let nb = desc.resident_nb + 1;
         let kern = self.be.kernel(name, spv, nb, 28);
         let mut push = [0u8; 28];
@@ -11760,6 +15732,32 @@ impl<'a> Recorder<'a> {
             Self::vkb(lut),
             Self::vkb(y),
         ];
+        if matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
+            && self.be.use_paged_grid_buffer(in_f, out_f, rows)
+        {
+            let nr = self.be.paged_grid_buffer_nr();
+            let grid = if dtype == infr_core::DType::Iq2S {
+                &self.be.iq2s_grid
+            } else {
+                &self.be.iq3s_grid
+            };
+            if let Some(grid) = grid.as_ref() {
+                let build = crate::gemm::native_idm_grid_buffer_paged_spv(dtype, nr);
+                if let Some((name, spv)) = build {
+                    let k = self.be.kernel(name, spv, 5, 44);
+                    let mut grid_bufs = bufs;
+                    grid_bufs[0] = Self::vkb(grid.as_ref());
+                    self.dispatch_wide(
+                        k,
+                        &grid_bufs,
+                        1,
+                        &push,
+                        (rows * n_used * out_f.div_ceil(nr as usize)) as u32,
+                    );
+                    return;
+                }
+            }
+        }
         if rows > 1 {
             let nr = self.gemv().id_grid_nr;
             if let Some((name, spv)) = crate::gemm::native_idm_grid_nr_paged_build_spv(dtype, nr) {
@@ -11812,6 +15810,49 @@ impl<'a> Recorder<'a> {
         active_mask: u32,
         row_mask_bank: u32,
     ) {
+        self.linear_native_id_multi_paged_shared_for_verify(
+            dtype,
+            arena_addr,
+            slot_bytes,
+            lut,
+            ids,
+            routed_used,
+            lut_base,
+            shared,
+            x,
+            x_per_slot,
+            y,
+            in_f,
+            out_f,
+            rows,
+            active_mask,
+            row_mask_bank,
+            false,
+        );
+    }
+
+    /// Explicit graph context: dimensions alone must not enroll independent four-row decode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_native_id_multi_paged_shared_for_verify(
+        &self,
+        dtype: infr_core::DType,
+        arena_addr: u64,
+        slot_bytes: u32,
+        lut: &dyn Buffer,
+        ids: &dyn Buffer,
+        routed_used: usize,
+        lut_base: usize,
+        shared: &dyn Buffer,
+        x: &dyn Buffer,
+        x_per_slot: bool,
+        y: &dyn Buffer,
+        in_f: usize,
+        out_f: usize,
+        rows: usize,
+        active_mask: u32,
+        row_mask_bank: u32,
+        causal_verify: bool,
+    ) {
         assert_native_k("linear_native_id_multi_paged_shared", in_f);
         let shared_addr = shared
             .device_addr()
@@ -11849,10 +15890,57 @@ impl<'a> Recorder<'a> {
                 return;
             }
         }
-        let (name, spv) = crate::gemm::native_idm_paged_shared_build_spv(dtype)
+        if matches!(dtype, infr_core::DType::Iq2S | infr_core::DType::Iq3S)
+            && self.be.use_paged_grid_buffer(in_f, out_f, rows)
+        {
+            let nr = self.be.paged_grid_buffer_nr();
+            let grid = if dtype == infr_core::DType::Iq2S {
+                &self.be.iq2s_grid
+            } else {
+                &self.be.iq3s_grid
+            };
+            if let Some(grid) = grid.as_ref() {
+                let build = crate::gemm::native_idm_grid_buffer_shared_spv(dtype, nr);
+                if let Some((name, spv)) = build {
+                    let k = self.be.kernel(name, spv, 5, 56);
+                    let mut grid_bufs = bufs;
+                    grid_bufs[0] = Self::vkb(grid.as_ref());
+                    self.dispatch_wide(
+                        k,
+                        &grid_bufs,
+                        1,
+                        &push,
+                        (rows * n_used * out_f.div_ceil(nr as usize)) as u32,
+                    );
+                    return;
+                }
+            }
+        }
+        let (mut name, mut spv) = crate::gemm::native_idm_paged_shared_build_spv(dtype)
             .expect("native idm paged shared kernel");
+        let mut nr = 1;
+        // SG and buffer-grid selection above retain priority over this measured specialization.
+        if crate::adapter::verify_pair::shared_iq2_nr8_eligible(
+            self.be.cfg().kernels.vulkan.verify_shared_iq2_nr8,
+            causal_verify,
+            dtype,
+            [rows, in_f, out_f],
+            routed_used,
+            x_per_slot,
+            name,
+        ) {
+            (name, spv) = crate::gemm::native_idm_grid_nr_paged_shared_build_spv(dtype, 8)
+                .expect("qualified staged shared IQ2S NR8 build");
+            nr = 8;
+        }
         let k = self.be.kernel(name, spv, 5, 56);
-        self.dispatch_wide(k, &bufs, 1, &push, (rows * n_used * out_f) as u32);
+        self.dispatch_wide(
+            k,
+            &bufs,
+            1,
+            &push,
+            (rows * n_used * out_f.div_ceil(nr)) as u32,
+        );
     }
 
     /// Fused paged IQ2_XS gate+up GEMV and SwiGLU for Qwen3.8 decode.
@@ -12101,6 +16189,47 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_accumulate_shared_cpu(
+        &self,
+        down: &dyn Buffer,
+        wts: &dyn Buffer,
+        shared_gate: &dyn Buffer,
+        hidden: &dyn Buffer,
+        cpu_result: &dyn Buffer,
+        ne: usize,
+        routed_used: usize,
+        cpu_slot: usize,
+    ) {
+        assert!(cpu_slot < routed_used);
+        let kernel = self.be.kernel(
+            "moe_accumulate_shared_cpu",
+            crate::gemm::moe_accumulate_shared_cpu_spv(),
+            5,
+            16,
+        );
+        let mut push = [0u8; 16];
+        push[0..4].copy_from_slice(&(ne as u32).to_ne_bytes());
+        push[4..8].copy_from_slice(&(routed_used as u32).to_ne_bytes());
+        push[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        push[12..16].copy_from_slice(&(cpu_slot as u32).to_ne_bytes());
+        self.dispatch3(
+            kernel,
+            &[
+                Self::vkb(down),
+                Self::vkb(wts),
+                Self::vkb(shared_gate),
+                Self::vkb(cpu_result),
+                Self::vkb(hidden),
+            ],
+            1,
+            &push,
+            (ne as u32).div_ceil(64),
+            1,
+            1,
+        );
+    }
+
     /// `acc += wts[slot] * x` (indexed axpy) — the scale is read from a GPU buffer (the on-GPU router
     /// weights), so the weighted MoE expert accumulate needs no host scale.
     pub fn add_scaled_id(
@@ -12332,6 +16461,15 @@ impl<'a> Recorder<'a> {
     }
 
     fn close_submit_timing(&self) {
+        self.timeline_lifetime.borrow_mut().take();
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            query.close(
+                self.dispatches.get(),
+                self.dedicated_transfer_wait.get(),
+                0,
+                0,
+            );
+        }
         let pool = self.submit_query_pool.get();
         if pool != vk::QueryPool::null() {
             unsafe {
@@ -12375,19 +16513,36 @@ impl<'a> Recorder<'a> {
         self.submit_timing_token.set(None);
         self.submit_pager_profile.set(false);
         self.be.shared.return_submit_timing_query(submit_pool);
-        self.be.shared.recorder_cmds.lock().unwrap().push(self.cmd);
+        if let Some(private_pool) = self.prepared_pool.borrow_mut().take() {
+            drop(private_pool);
+        } else {
+            self.be.shared.recorder_cmds.lock().unwrap().push(self.cmd);
+        }
         self.be
             .shared
             .recorder_desc_pools
             .lock()
             .unwrap()
             .extend(self.pools.borrow_mut().drain(..));
+        self.prepared_prefix.borrow_mut().take();
     }
 
     /// End recording, submit once, wait, and release transient objects.
     pub fn finish(self) -> Result<()> {
+        self.finish_after_submit(|| Ok(()))
+    }
+
+    /// Start host-side work only after submission; always drain GPU readers even if it fails.
+    pub(crate) fn finish_after_submit(
+        self,
+        after_submit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.prepared_pool.borrow().is_some() {
+            return Err(be("prepared recorder must finish_prepared or discard"));
+        }
+        self.end_conditional();
         let device = &self.be.shared.device;
-        let dispatches = self.dispatches.get();
+        let dispatches = self.dispatches();
         let t_record = self.t0.elapsed();
         let prof = pager_profile::active();
         if prof {
@@ -12414,19 +16569,23 @@ impl<'a> Recorder<'a> {
             self.free_transient();
             return Err(be(format!("end cmd: {e}")));
         }
-        let submit = self.be.shared.queue_submit_commands_recovering(
-            std::slice::from_ref(&self.cmd),
-            vk::Fence::null(),
-            Some(dispatches),
-            "forward queue_submit",
-            self.dedicated_transfer_wait.get(),
-        );
+        let submit_span = infr_core::timeline::span("queue_submit");
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            query.submitted();
+        }
+        let submit = self.submit_commands(vk::Fence::null(), "forward queue_submit");
+        drop(submit_span);
         if let Err(e) = submit {
             self.free_transient();
             return Err(be(format!("queue_submit: {e}")));
         }
+        self.notify_first_submit();
+        let host_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(after_submit))
+            .unwrap_or_else(|_| Err(be("post-submit host work panicked")));
         let wait_t0 = prof.then(std::time::Instant::now);
+        let wait_span = infr_core::timeline::span("queue_idle_wait");
         let wait = self.be.shared.queue_wait_idle_serialized();
+        drop(wait_span);
         if let Some(t0) = wait_t0 {
             pager_profile::record_sync_wait(pager_profile::SyncKind::QueueIdle, t0.elapsed());
         }
@@ -12447,8 +16606,19 @@ impl<'a> Recorder<'a> {
             self.report_timestamps();
         }
         self.resolve_submit_timing(dispatches);
+        if let Some(query) = self.timeline_query.borrow_mut().take() {
+            query.resolve();
+        }
+        if let Some(query) = self
+            .prepared_prefix
+            .borrow_mut()
+            .as_mut()
+            .and_then(|prefix| prefix.timeline_query.take())
+        {
+            query.resolve();
+        }
         self.free_transient();
-        Ok(())
+        host_result
     }
 
     /// Abandon a partially recorded command buffer WITHOUT submitting it, releasing exactly what
@@ -12465,6 +16635,7 @@ impl<'a> Recorder<'a> {
     /// Only the NOT-yet-submitted buffer is abandoned. Anything already on the queue is still
     /// drained by the caller — a submitted command buffer cannot be cancelled, only waited on.
     pub fn discard(self) -> Result<()> {
+        self.end_conditional();
         let device = &self.be.shared.device;
         let end = unsafe { device.end_command_buffer(self.cmd) };
         self.free_transient();
@@ -12483,7 +16654,11 @@ impl<'a> Recorder<'a> {
     /// per-recorder, so cross-submission RAW/WAR ordering (scratch reuse, arena-slot rewrites vs
     /// a prior segment's reads) is otherwise invisible to it.
     pub fn finish_nowait(self) -> Result<PendingSegment> {
-        let dispatches = self.dispatches.get();
+        if self.prepared_pool.borrow().is_some() {
+            return Err(be("prepared recorder must finish_prepared or discard"));
+        }
+        self.end_conditional();
+        let dispatches = self.dispatches();
         if self.stages || self.prof_ops {
             let shared = std::sync::Arc::clone(&self.be.shared);
             self.finish()?;
@@ -12493,10 +16668,17 @@ impl<'a> Recorder<'a> {
                 cmd: vk::CommandBuffer::null(),
                 pools: Vec::new(),
                 buffer_keepalive: Vec::new(),
+                prepared_prefix: None,
                 submit_query_pool: vk::QueryPool::null(),
                 submit_timing_token: None,
                 submit_pager_profile: false,
                 dispatches,
+                dedicated_transfer_wait: 0,
+                timeline_query: None,
+                waiter: None,
+                notice_producer: None,
+                notice_fence_lease: None,
+                host_ready_wait: None,
             });
         }
         if pager_profile::active() {
@@ -12528,18 +16710,18 @@ impl<'a> Recorder<'a> {
                 }
             },
         };
-        let submit = self.be.shared.queue_submit_commands_recovering(
-            std::slice::from_ref(&self.cmd),
-            fence,
-            Some(dispatches),
-            "pipelined queue_submit",
-            self.dedicated_transfer_wait.get(),
-        );
+        let submit_span = infr_core::timeline::span("queue_submit");
+        if let Some(query) = self.timeline_query.borrow_mut().as_mut() {
+            query.submitted();
+        }
+        let submit = self.submit_commands(fence, "pipelined queue_submit");
+        drop(submit_span);
         if let Err(e) = submit {
             self.be.shared.recorder_fences.lock().unwrap().push(fence);
             self.free_transient();
             return Err(be(format!("queue_submit: {e}")));
         }
+        self.notify_first_submit();
         let shared = std::sync::Arc::clone(&self.be.shared);
         let pools = self.pools.borrow().clone();
         let buffer_keepalive = std::mem::take(&mut *self.buffer_keepalive.borrow_mut());
@@ -12553,10 +16735,17 @@ impl<'a> Recorder<'a> {
             cmd: self.cmd,
             pools,
             buffer_keepalive,
+            prepared_prefix: self.prepared_prefix.borrow_mut().take(),
             submit_query_pool,
             submit_timing_token,
             submit_pager_profile,
             dispatches,
+            dedicated_transfer_wait: self.dedicated_transfer_wait.get(),
+            timeline_query: self.timeline_query.borrow_mut().take(),
+            waiter: None,
+            notice_producer: None,
+            notice_fence_lease: None,
+            host_ready_wait: self.host_ready_wait.borrow_mut().take(),
         })
     }
 
@@ -12605,6 +16794,13 @@ impl<'a> Recorder<'a> {
     /// and its own segment is a SEPARATE submit at replay time, so no single submit can trip the
     /// per-submit GPU hang watchdog. A discrete GPU records the whole decode into one segment.
     pub(crate) fn end_segment(self) -> Result<RecordedSegment> {
+        if self.host_ready_wait.borrow().is_some() {
+            return Err(be("host-gated recovery cannot export an unleased segment"));
+        }
+        if self.prepared_pool.borrow().is_some() || self.prepared_prefix.borrow().is_some() {
+            return Err(be("prepared prefix cannot become a replayable segment"));
+        }
+        self.end_conditional();
         if self.stages {
             eprintln!("[prof] barriers emitted = {}", self.barriers.borrow());
         }
@@ -12628,6 +16824,12 @@ impl<'a> Recorder<'a> {
     /// fast path taken by every discrete GPU; a device that watchdog-splits its decode builds a
     /// multi-segment [`RecordedCmd`] from [`Self::end_segment`] instead.
     pub fn finish_record(self) -> Result<RecordedCmd> {
+        if self.host_ready_wait.borrow().is_some() {
+            return Err(be(
+                "host-gated recovery cannot become a persistent recording",
+            ));
+        }
+        self.end_conditional();
         let shared = std::sync::Arc::clone(&self.be.shared);
         let seg = self.end_segment()?;
         Ok(RecordedCmd::from_shared_segments(shared, vec![seg]))
@@ -12856,10 +17058,86 @@ impl Drop for RecordedCmd {
     }
 }
 
-/// A submitted-but-unwaited segment from [`Recorder::finish_nowait`]: holds the fence its submit
-/// signals plus the transient objects (command buffer, descriptor pools) that must outlive GPU
-/// execution. [`Self::wait`] blocks on the fence and releases everything; `Drop` does the same
-/// (best-effort) so an error path can never free a command buffer the GPU still owns.
+/// Optional host wait producer. Fence mode leaves the Vulkan queue mutex available to submits;
+/// the queue-idle comparator uses the ordinary serialized gate and can delay further submits.
+pub(crate) struct FenceWaiter {
+    sender: Option<std::sync::mpsc::Sender<FenceWaitJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct FenceWaitJob {
+    fence: vk::Fence,
+    done: std::sync::mpsc::Sender<std::result::Result<(), vk::Result>>,
+}
+
+impl FenceWaiter {
+    pub(crate) fn new(
+        shared: std::sync::Arc<crate::VulkanShared>,
+        queue_idle: bool,
+    ) -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel::<FenceWaitJob>();
+        let thread = std::thread::Builder::new()
+            .name("resident-fence-wait".into())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    let result = if queue_idle {
+                        shared.queue_wait_idle_serialized()
+                    } else {
+                        Ok(())
+                    }
+                    .and_then(|()| unsafe {
+                        shared.device.wait_for_fences(&[job.fence], true, u64::MAX)
+                    });
+                    let _ = job.done.send(result);
+                }
+            })
+            .map_err(|error| be(format!("resident fence waiter: {error}")))?;
+        Ok(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for FenceWaiter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Keeps a notice fence out of the pool until both GPU completion and the last worker query.
+/// The segment retains a share until its GPU wait has returned.
+pub(crate) struct NoticeFenceLease {
+    shared: Arc<crate::VulkanShared>,
+    fence: vk::Fence,
+}
+
+impl NoticeFenceLease {
+    pub(crate) fn wait(&self) -> Result<()> {
+        unsafe {
+            self.shared
+                .device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+        }
+        .map_err(|error| {
+            be(format!(
+                "wait old recovery fence before invalidation: {error}"
+            ))
+        })
+    }
+}
+
+impl Drop for NoticeFenceLease {
+    fn drop(&mut self) {
+        self.shared.recorder_fences.lock().unwrap().push(self.fence);
+    }
+}
+
+/// A submitted segment owns its fence and transient objects until GPU completion. Legacy notice
+/// producers are drained before recycling; leased notice fences may outlive the segment.
 pub struct PendingSegment {
     shared: std::sync::Arc<crate::VulkanShared>,
     /// `None` = already drained (the profiling degrade path in `finish_nowait`, or after `wait`).
@@ -12868,6 +17146,7 @@ pub struct PendingSegment {
     pools: Vec<vk::DescriptorPool>,
     /// Temporary transfer buffers referenced by `cmd`; released only after `fence` signals.
     buffer_keepalive: Vec<std::sync::Arc<dyn Buffer>>,
+    prepared_prefix: Option<PreparedCommand>,
     /// Automatic submit calibration query state. Both are empty after calibration, on explicit
     /// caps, and on the already-drained profiling compatibility path.
     submit_query_pool: vk::QueryPool,
@@ -12875,9 +17154,52 @@ pub struct PendingSegment {
     submit_pager_profile: bool,
     /// Dispatches this segment carried; consumed by the submit profiler and finite GPU tuner.
     dispatches: usize,
+    /// A successful compute fence proves this submission's transfer timeline dependency.
+    dedicated_transfer_wait: u64,
+    timeline_query: Option<crate::timeline::Query>,
+    /// The fence is never reset/recycled until this worker's wait has returned.
+    waiter: Option<std::sync::mpsc::Receiver<std::result::Result<(), vk::Result>>>,
+    notice_producer: Option<std::sync::mpsc::Receiver<()>>,
+    notice_fence_lease: Option<Arc<NoticeFenceLease>>,
+    host_ready_wait: Option<crate::host_ready::HostReadyWait>,
 }
 
 impl PendingSegment {
+    pub(crate) fn notice_fence(&self) -> Option<vk::Fence> {
+        self.fence
+    }
+
+    pub(crate) fn lease_notice_fence(&mut self) -> Option<Arc<NoticeFenceLease>> {
+        let fence = self.fence?;
+        let lease = self.notice_fence_lease.get_or_insert_with(|| {
+            Arc::new(NoticeFenceLease {
+                shared: Arc::clone(&self.shared),
+                fence,
+            })
+        });
+        Some(Arc::clone(lease))
+    }
+
+    pub(crate) fn retain_notice_producer(&mut self, done: std::sync::mpsc::Receiver<()>) {
+        assert!(self.notice_producer.replace(done).is_none());
+    }
+
+    pub(crate) fn start_waiter(&mut self, worker: &FenceWaiter) -> Result<()> {
+        let Some(fence) = self.fence else {
+            return Ok(());
+        };
+        debug_assert!(self.waiter.is_none());
+        let (done, receiver) = std::sync::mpsc::channel();
+        worker
+            .sender
+            .as_ref()
+            .expect("live fence waiter")
+            .send(FenceWaitJob { fence, done })
+            .map_err(|error| be(format!("submit resident fence wait: {error}")))?;
+        self.waiter = Some(receiver);
+        Ok(())
+    }
+
     /// Dispatches recorded into this segment's command buffer.
     pub fn dispatches(&self) -> usize {
         self.dispatches
@@ -12901,12 +17223,46 @@ impl PendingSegment {
     }
 
     fn drain(&mut self) -> Result<()> {
+        if let Some(done) = self.notice_producer.take() {
+            // No producer can query this fence after it is recycled, including Drop/error paths.
+            let _ack_wait = infr_core::timeline::span_with_submit(
+                "resident_notice_ack_wait",
+                self.timeline_query.as_ref().map_or(0, |query| query.id),
+            );
+            let _ = done.recv();
+        }
         let Some(fence) = self.fence.take() else {
             return Ok(()); // already drained
         };
         let device = &self.shared.device;
         let wait_t0 = pager_profile::start();
-        let waited = unsafe { device.wait_for_fences(&[fence], true, u64::MAX) };
+        let wait_span = infr_core::timeline::span_with_submit(
+            "fence_wait",
+            self.timeline_query.as_ref().map_or(0, |query| query.id),
+        );
+        let waited = match self.waiter.take() {
+            Some(receiver) => receiver
+                .recv()
+                .unwrap_or_else(|_| unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }),
+            None => unsafe { device.wait_for_fences(&[fence], true, u64::MAX) },
+        };
+        drop(wait_span);
+        if waited.is_ok() {
+            if self.dedicated_transfer_wait != 0 {
+                self.shared
+                    .retire_dedicated_transfer_through(self.dedicated_transfer_wait);
+            }
+            if let Some(query) = self.timeline_query.take() {
+                query.resolve();
+            }
+            if let Some(query) = self
+                .prepared_prefix
+                .as_mut()
+                .and_then(|prefix| prefix.timeline_query.take())
+            {
+                query.resolve();
+            }
+        }
         if let Some(elapsed) = pager_profile::elapsed(wait_t0) {
             pager_profile::record_sync_wait(pager_profile::SyncKind::Fence, elapsed);
         }
@@ -12925,14 +17281,22 @@ impl PendingSegment {
                 self.shared.return_submit_timing_query(submit_pool);
             }
         }
-        self.shared.recorder_fences.lock().unwrap().push(fence);
-        self.shared.recorder_cmds.lock().unwrap().push(self.cmd);
+        let _recycle = infr_core::timeline::span("resident_segment_recycle");
+        if self.notice_fence_lease.is_none() {
+            self.shared.recorder_fences.lock().unwrap().push(fence);
+        }
+        if self.cmd != vk::CommandBuffer::null() {
+            self.shared.recorder_cmds.lock().unwrap().push(self.cmd);
+        }
         self.shared
             .recorder_desc_pools
             .lock()
             .unwrap()
             .extend(self.pools.drain(..));
         self.buffer_keepalive.clear();
+        self.host_ready_wait.take();
+        self.prepared_prefix.take();
+        self.notice_fence_lease.take();
         waited.map_err(|e| be(format!("wait segment fence: {e}")))
     }
 }
@@ -12940,6 +17304,299 @@ impl PendingSegment {
 impl Drop for PendingSegment {
     fn drop(&mut self) {
         let _ = self.drain();
+    }
+}
+
+#[cfg(test)]
+mod prepared_command_tests {
+    use super::*;
+    use infr_core::backend::BufferUsage;
+    use std::sync::{mpsc, Arc};
+
+    fn backend(push_desc: bool) -> VulkanBackend {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.kernels.vulkan.push_desc = push_desc;
+        VulkanBackend::new_with(Arc::new(cfg)).unwrap()
+    }
+
+    fn value(backend: &VulkanBackend, buf: &dyn Buffer) -> f32 {
+        let mut out = [0.0f32];
+        backend
+            .download(buf, bytemuck::cast_slice_mut(&mut out))
+            .unwrap();
+        out[0]
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; parent serializes GPU tests"]
+    fn direct_prepared_submission_retains_private_pool_until_fence_and_orders_suffix() {
+        for push_desc in [true, false] {
+            let backend = backend(push_desc);
+            let src = backend.alloc(4, BufferUsage::Staging).unwrap();
+            let dst = backend.alloc(4, BufferUsage::Readback).unwrap();
+            let out = backend.alloc(4, BufferUsage::Readback).unwrap();
+            backend
+                .upload(src.as_ref(), bytemuck::bytes_of(&19.0f32))
+                .unwrap();
+            for explicit_wait in [true, false, true, false] {
+                let rec = Recorder::new_prepared(&backend).unwrap();
+                rec.seed_barrier();
+                rec.copy(src.as_ref(), 0, dst.as_ref(), 0, 4);
+                rec.scale(dst.as_ref(), 2.0, 1);
+                let pending = rec.finish_prepared().unwrap().submit(&backend).unwrap();
+                assert_eq!(
+                    backend
+                        .shared
+                        .recorder_prepared_pools
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .len(),
+                    0
+                );
+                let suffix = backend.recorder().unwrap();
+                suffix.seed_barrier();
+                suffix.copy(dst.as_ref(), 0, out.as_ref(), 0, 4);
+                suffix.finish().unwrap();
+                if explicit_wait {
+                    pending.wait().unwrap();
+                } else {
+                    drop(pending);
+                }
+                assert_eq!(value(&backend, out.as_ref()), 38.0);
+                assert_eq!(
+                    backend
+                        .shared
+                        .recorder_prepared_pools
+                        .pools
+                        .lock()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(backend
+                    .shared
+                    .recorder_cmds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|&cmd| cmd != vk::CommandBuffer::null()));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an idle Vulkan GPU; standalone submit microbenchmark"]
+    fn direct_prepared_submission_microbenchmark() {
+        let backend = backend(true);
+        let src = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let dst = backend.alloc(4, BufferUsage::Readback).unwrap();
+        backend
+            .upload(src.as_ref(), bytemuck::bytes_of(&23.0f32))
+            .unwrap();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..288 {
+            for mode in [round % 2, 1 - round % 2] {
+                let rec = Recorder::new_prepared(&backend).unwrap();
+                rec.copy(src.as_ref(), 0, dst.as_ref(), 0, 4);
+                let command = rec.finish_prepared().unwrap();
+                let start = std::time::Instant::now();
+                let pending = if mode == 0 {
+                    let wrapper = backend.recorder().unwrap();
+                    wrapper.prepend_prepared(command).unwrap();
+                    wrapper.finish_nowait().unwrap()
+                } else {
+                    command.submit(&backend).unwrap()
+                };
+                pending.wait().unwrap();
+                if round >= 32 {
+                    samples[mode].push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+        }
+        for (mode, values) in samples.iter_mut().enumerate() {
+            values.sort_by(f64::total_cmp);
+            eprintln!(
+                "prepared-submit mode={mode} mean_us={:.3} p50_us={:.3}",
+                values.iter().sum::<f64>() / values.len() as f64,
+                values[values.len() / 2]
+            );
+        }
+        assert_eq!(value(&backend, dst.as_ref()), 23.0);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; parent serializes GPU tests"]
+    fn prepare_does_not_execute_and_discard_recycles_private_pools() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedCommand>();
+        let backend = backend(true);
+        let src = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let dst = backend.alloc(4, BufferUsage::Readback).unwrap();
+        backend
+            .upload(src.as_ref(), bytemuck::bytes_of(&17.0f32))
+            .unwrap();
+        backend
+            .upload(dst.as_ref(), bytemuck::bytes_of(&3.0f32))
+            .unwrap();
+        let rec = Recorder::new_prepared(&backend).unwrap();
+        rec.copy(src.as_ref(), 0, dst.as_ref(), 0, 4);
+        let pool = rec
+            .prepared_pool
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .entry
+            .as_ref()
+            .unwrap()
+            .pool;
+        assert_ne!(pool, *backend.shared.cmd_pool.lock().unwrap());
+        assert_eq!(value(&backend, dst.as_ref()), 3.0);
+        let cmd = rec.finish_prepared().unwrap();
+        assert_eq!(cmd.dispatches(), 1);
+        assert_eq!(value(&backend, dst.as_ref()), 3.0);
+        drop(cmd);
+        let rec = Recorder::new_prepared(&backend).unwrap();
+        assert_eq!(
+            rec.prepared_pool
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entry
+                .as_ref()
+                .unwrap()
+                .pool,
+            pool
+        );
+        // Unfinished-recording Drop must be just as safe as dropping a finished packet.
+        rec.copy(src.as_ref(), 0, dst.as_ref(), 0, 4);
+        drop(rec);
+        assert_eq!(value(&backend, dst.as_ref()), 3.0);
+
+        let recorders: Vec<_> = (0..PreparedPoolCache::RETAIN + 2)
+            .map(|_| Recorder::new_prepared(&backend).unwrap())
+            .collect();
+        let pools: HashSet<_> = recorders
+            .iter()
+            .map(|rec| {
+                rec.prepared_pool
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .entry
+                    .as_ref()
+                    .unwrap()
+                    .pool
+            })
+            .collect();
+        assert_eq!(pools.len(), recorders.len());
+        drop(recorders);
+        assert_eq!(
+            backend
+                .shared
+                .recorder_prepared_pools
+                .pools
+                .lock()
+                .unwrap()
+                .len(),
+            PreparedPoolCache::RETAIN
+        );
+    }
+
+    fn prepend_visibility(push_desc: bool) {
+        let backend = backend(push_desc);
+        if !push_desc {
+            assert!(backend.shared.push_descriptor.is_none());
+        }
+        let src = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let scratch = backend.alloc(512, BufferUsage::Activations).unwrap();
+        let out = backend.alloc(4, BufferUsage::Readback).unwrap();
+        // A worker's subrange alias must preserve the original SSBO offset and extent.
+        // The owning allocation stays pinned for this entire recording/submission test.
+        let mut alias = unsafe { Recorder::vk_of(scratch.as_ref()).recording_alias() };
+        alias.backing = Backing::RecordingAlias {
+            mapped: None,
+            backing_len: Some(512),
+        };
+        alias.sub_offset = 256;
+        alias.size = 4;
+        alias.own_addr = alias.own_addr.map(|addr| addr + 256);
+        let info = Recorder::vkb(&alias);
+        assert_eq!(info.offset, 256);
+        assert_eq!(info.range, 256);
+        backend
+            .upload(src.as_ref(), bytemuck::bytes_of(&7.0f32))
+            .unwrap();
+        for nowait in [false, true] {
+            let rec = Recorder::new_prepared(&backend).unwrap();
+            rec.copy(src.as_ref(), 0, &alias, 0, 4);
+            rec.scale(&alias, 2.0, 1);
+            let cmd = rec.finish_prepared().unwrap();
+            if !push_desc {
+                assert!(!cmd.pools.is_empty());
+            }
+            let rec = backend.recorder().unwrap();
+            rec.prepend_prepared(cmd).unwrap();
+            assert_eq!(*rec.barriers.borrow(), 1);
+            rec.copy(scratch.as_ref(), 256, out.as_ref(), 0, 4);
+            assert_eq!(rec.dispatches(), 3);
+            let (sender, receiver) = mpsc::sync_channel(1);
+            rec.on_first_submit(sender.clone());
+            rec.on_first_submit(sender);
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+            if nowait {
+                let pending = rec.finish_nowait().unwrap();
+                assert_eq!(receiver.try_recv(), Ok(()));
+                assert!(pending.prepared_prefix.is_some());
+                // Pending ownership excludes its pool from the cache, even if already signaled.
+                assert!(backend
+                    .shared
+                    .recorder_prepared_pools
+                    .pools
+                    .lock()
+                    .unwrap()
+                    .is_empty());
+                pending.wait().unwrap();
+            } else {
+                rec.finish().unwrap();
+                assert_eq!(receiver.try_recv(), Ok(()));
+            }
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert_eq!(value(&backend, out.as_ref()), 14.0);
+            assert_eq!(
+                backend
+                    .shared
+                    .recorder_prepared_pools
+                    .pools
+                    .lock()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        // A dropped main recorder must drop both unsubmitted commands without notification.
+        let prefix = Recorder::new_prepared(&backend)
+            .unwrap()
+            .finish_prepared()
+            .unwrap();
+        let rec = backend.recorder().unwrap();
+        rec.prepend_prepared(prefix).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        rec.on_first_submit(sender);
+        drop(rec);
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; parent serializes GPU tests"]
+    fn prepend_copy_visibility_and_first_submit_notification() {
+        prepend_visibility(true);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; parent serializes GPU tests"]
+    fn prepend_copy_visibility_with_classic_descriptor_fallback() {
+        prepend_visibility(false);
     }
 }
 
@@ -13099,9 +17756,2212 @@ mod chunk_math_tests {
 }
 
 #[cfg(test)]
+#[path = "recorder_gpu_owner_performance.rs"]
+mod gpu_owner_performance;
+
+#[cfg(test)]
+mod gpu_owned_tests {
+    use super::*;
+
+    include!("recorder_gpu_owned_overlap_tests.rs");
+    include!("recorder_gpu_owned_fifo_tests.rs");
+    include!("recorder_gpu_owned_copy_publish_tests.rs");
+    include!("recorder_gpu_owned_copy_count_tests.rs");
+    include!("recorder_gpu_owned_recovery_seed_tests.rs");
+    include!("recorder_owned_role_pipeline_tests.rs");
+
+    const NONE: u32 = u32::MAX;
+    const POOL_BASE: usize = 3;
+    const SLOT_BASE: usize = 7;
+    const ADDRESS_BASE: usize = 13;
+    const HEAP_BASE: usize = ADDRESS_BASE + 6;
+
+    fn stamp(words: &[u32]) -> u64 {
+        u64::from(words[0]) | (u64::from(words[1]) << 32)
+    }
+
+    fn heap_key(words: &[u32]) -> (u64, u32) {
+        (stamp(words), words[2])
+    }
+
+    fn lru_slots(nodes: &[u32], pool: usize) -> Vec<usize> {
+        let mut slots: Vec<_> = (pool * 3..pool * 3 + 3)
+            .filter(|&slot| matches!(nodes[(SLOT_BASE + slot) * 4 + 3], 1 | 2))
+            .collect();
+        slots.sort_unstable_by_key(|&slot| (stamp(&nodes[(SLOT_BASE + slot) * 4..]), slot));
+        slots
+    }
+
+    fn assert_heaps(nodes: &[u32]) {
+        assert_eq!(nodes.len(), (HEAP_BASE + 6) * 4);
+        assert_eq!(&nodes[..3], &[2, 2, 6]);
+        assert_eq!(
+            &nodes[5..8],
+            &[POOL_BASE as u32, SLOT_BASE as u32, ADDRESS_BASE as u32]
+        );
+        let clock = stamp(&nodes[10..12]);
+        for pool in 0..2 {
+            let header = &nodes[(POOL_BASE + pool * 2) * 4..];
+            let base = header[0] as usize;
+            let count = header[1] as usize;
+            assert_eq!(base, HEAP_BASE + pool * 3);
+            assert_eq!(header[3], 3);
+            let residents = lru_slots(nodes, pool);
+            assert_eq!(count, residents.len());
+            let mut seen = std::collections::HashSet::new();
+            let mut timestamps = std::collections::HashSet::new();
+            for index in 0..count {
+                let entry = &nodes[(base + index) * 4..];
+                let slot = entry[2] as usize;
+                assert!(
+                    residents.contains(&slot),
+                    "heap entry outside resident pool"
+                );
+                assert!(seen.insert(slot), "duplicate heap slot");
+                let actual = stamp(&nodes[(SLOT_BASE + slot) * 4..]);
+                assert!(
+                    stamp(entry) <= actual,
+                    "cached heap timestamp exceeds live slot"
+                );
+                assert!(actual > 0 && actual <= clock);
+                assert!(
+                    timestamps.insert(actual),
+                    "duplicate live timestamp in pool"
+                );
+                assert_eq!(entry[3], 0);
+                if index != 0 {
+                    let parent = &nodes[(base + (index - 1) / 2) * 4..];
+                    assert!(
+                        heap_key(parent) <= heap_key(entry),
+                        "cached timestamps are not a min-heap"
+                    );
+                }
+            }
+        }
+    }
+
+    struct Fixture {
+        buffers: Vec<Box<dyn Buffer>>,
+        source: Box<dyn Buffer>,
+        destination: Box<dyn Buffer>,
+        nodes: Vec<[u32; 4]>,
+        source_words: Vec<u32>,
+    }
+
+    fn backend() -> VulkanBackend {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.device.dev = Some(
+            std::env::var("MOE4ALL_TEST_DEVICE")
+                .expect("central GPU runner must explicitly select an idle device"),
+        );
+        VulkanBackend::new_with(Arc::new(cfg)).unwrap()
+    }
+
+    fn upload_words(be: &VulkanBackend, buffer: &dyn Buffer, words: &[u32]) {
+        be.upload(buffer, bytemuck::cast_slice(words)).unwrap();
+    }
+
+    fn read_words(be: &VulkanBackend, buffer: &dyn Buffer) -> Vec<u32> {
+        let mut words = vec![0; buffer.len_bytes() / 4];
+        be.download(buffer, bytemuck::cast_slice_mut(&mut words))
+            .unwrap();
+        words
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; notice fence lease recycling lifetime"]
+    fn notice_fence_lease_waits_for_segment_and_last_worker_share() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NoticeFenceLease>();
+        let be = backend();
+        for gpu_finishes_first in [true, false] {
+            let mut segment = be.recorder().unwrap().finish_nowait().unwrap();
+            let fence = segment
+                .notice_fence()
+                .expect("nonprofiling pending segment");
+            let lease = segment.lease_notice_fence().unwrap();
+            let cached = segment.lease_notice_fence().unwrap();
+            assert!(Arc::ptr_eq(&lease, &cached));
+            assert_eq!(Arc::strong_count(&lease), 3);
+            drop(cached);
+            let weak = Arc::downgrade(&lease);
+            if gpu_finishes_first {
+                segment.drain().unwrap();
+                assert_eq!(Arc::strong_count(&lease), 1);
+                assert!(!be.shared.recorder_fences.lock().unwrap().contains(&fence));
+                let next = be.recorder().unwrap().finish_nowait().unwrap();
+                assert_ne!(next.notice_fence(), Some(fence));
+                next.wait().unwrap();
+                drop(lease);
+            } else {
+                drop(lease);
+                assert_eq!(weak.strong_count(), 1);
+                assert!(!be.shared.recorder_fences.lock().unwrap().contains(&fence));
+                // Exercise the Drop/error-unwind backstop as well as explicit drain.
+                drop(segment);
+                assert!(weak.upgrade().is_none());
+                assert_eq!(
+                    be.shared
+                        .recorder_fences
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|&&f| f == fence)
+                        .count(),
+                    1
+                );
+                continue;
+            }
+            assert!(weak.upgrade().is_none());
+            assert!(segment.lease_notice_fence().is_none());
+            drop(segment);
+            assert_eq!(
+                be.shared
+                    .recorder_fences
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&f| f == fence)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    impl Fixture {
+        fn new(be: &VulkanBackend, count: usize, cpu_job: bool) -> Self {
+            let (source, source_address) = be.alloc_mapped_arena_bda(8 * 16).unwrap();
+            let (destination, destination_address) = be.alloc_mapped_arena_bda(6 * 16).unwrap();
+            let source_words: Vec<u32> = (0..32).map(|i| 0x1234_0000 + i).collect();
+            upload_words(be, source.as_ref(), &source_words);
+            upload_words(be, destination.as_ref(), &[0xa5a5_a5a5; 24]);
+            let mut nodes = vec![[0; 4]; HEAP_BASE + 6];
+            nodes[0] = [2, 2, 6, 41];
+            nodes[1] = [7, POOL_BASE as u32, SLOT_BASE as u32, ADDRESS_BASE as u32];
+            nodes[2] = [0, 0, 2, 0];
+            let mut overlay = vec![[0, 0, 0, NONE]; 8];
+            for pool in 0..2 {
+                let s = (pool * 3) as u32;
+                let heap = HEAP_BASE + pool * 3;
+                nodes[POOL_BASE + 2 * pool] = [heap as u32, 2, s + 2, 3];
+                nodes[SLOT_BASE + s as usize] = [1, 0, (pool * 4 + 3) as u32, 1];
+                nodes[SLOT_BASE + s as usize + 1] = [2, 0, (pool * 4 + 1) as u32, 1];
+                nodes[SLOT_BASE + s as usize + 2] = [0, NONE, NONE, 0];
+                nodes[heap] = [1, 0, s, 0];
+                nodes[heap + 1] = [2, 0, s + 1, 0];
+                for local in 0..3 {
+                    let slot = pool * 3 + local;
+                    let address = destination_address + (slot * 16) as u64;
+                    nodes[ADDRESS_BASE + slot] = [
+                        address as u32,
+                        (address >> 32) as u32,
+                        pool as u32,
+                        local as u32,
+                    ];
+                    if local < 2 {
+                        let block = pool * 4 + if local == 0 { 3 } else { 1 };
+                        overlay[block] = [address as u32, (address >> 32) as u32, 1, slot as u32];
+                    }
+                }
+            }
+            let mut sources = vec![[0; 4]; 8];
+            for (block, entry) in sources.iter_mut().enumerate() {
+                let address = if cpu_job && block == 6 {
+                    0
+                } else {
+                    source_address + (block * 16) as u64
+                };
+                *entry = [
+                    address as u32,
+                    (address >> 32) as u32,
+                    16,
+                    (block / 4) as u32,
+                ];
+            }
+            let sizes = [
+                (count + 2) * 4,
+                12 * 8,
+                RESIDENT_CONTROL_BYTES,
+                RESIDENT_JOURNAL_BYTES,
+                sources.len() * 16,
+                nodes.len() * 16,
+                overlay.len() * 16,
+                RESIDENT_JOURNAL_ID_WORDS * 3 * 32,
+            ];
+            let buffers: Vec<_> = sizes
+                .into_iter()
+                .map(|bytes| {
+                    let buffer = be.alloc_mapped_arena_bda(bytes).unwrap().0;
+                    upload_words(be, buffer.as_ref(), &vec![0; bytes / 4]);
+                    buffer
+                })
+                .collect();
+            let mut ids = vec![0; count + 2];
+            for (i, id) in ids[..count].iter_mut().enumerate() {
+                *id = i as u32;
+            }
+            upload_words(be, buffers[0].as_ref(), &ids);
+            upload_words(be, buffers[1].as_ref(), &[0xdead_beef; 24]);
+            let mut control = vec![0; RESIDENT_CONTROL_BYTES / 4];
+            control[0] = 1;
+            control[1] = NONE;
+            upload_words(be, buffers[2].as_ref(), &control);
+            be.upload(buffers[4].as_ref(), bytemuck::cast_slice(&sources))
+                .unwrap();
+            be.upload(buffers[5].as_ref(), bytemuck::cast_slice(&nodes))
+                .unwrap();
+            be.upload(buffers[6].as_ref(), bytemuck::cast_slice(&overlay))
+                .unwrap();
+            Self {
+                buffers,
+                source,
+                destination,
+                nodes,
+                source_words,
+            }
+        }
+
+        fn publish(&self, rec: &Recorder<'_>, mode: u32) {
+            let kernel = rec.be.kernel(
+                "gpu_owned_publish",
+                crate::gemm::gpu_owned_publish_spv(),
+                4,
+                8,
+            );
+            let bindings = [3, 7, 5, 6].map(|i| Recorder::vkb(self.buffers[i].as_ref()));
+            rec.dispatch(kernel, &bindings, 4, bytemuck::cast_slice(&[0u32, mode]), 1);
+        }
+
+        fn run(&self, be: &VulkanBackend, count: u32) {
+            self.run_with_roles(be, count, [0, 0, 4]);
+        }
+
+        fn reset_inputs(&self, be: &VulkanBackend, ids: &[u32]) {
+            let mut words = vec![0; self.buffers[0].len_bytes() / 4];
+            words[..ids.len()].copy_from_slice(ids);
+            upload_words(be, self.buffers[0].as_ref(), &words);
+            let mut control = vec![0; RESIDENT_CONTROL_BYTES / 4];
+            control[0] = 1;
+            control[1] = NONE;
+            upload_words(be, self.buffers[2].as_ref(), &control);
+        }
+
+        fn run_with_roles(&self, be: &VulkanBackend, count: u32, roles: [u32; 3]) {
+            let rec = be.recorder().unwrap();
+            let push = gpu_copy_prepare_push(
+                [count, 4, 0, 4, 8, 0, count, 0],
+                true,
+                [roles[0], roles[1], roles[2], 0, 0, 0, 0, 0, 0],
+                2,
+            );
+            let bindings: Vec<_> = self
+                .buffers
+                .iter()
+                .map(|buffer| Recorder::vkb(buffer.as_ref()))
+                .collect();
+            rec.owned_copy_barrier(true, false);
+            if self.nodes[0][0] == 4 && roles.iter().all(|&base| matches!(base, 0 | 4)) {
+                let mut geometry = [0; 12];
+                for (role, base) in roles.into_iter().enumerate() {
+                    let pool = base / 4;
+                    geometry[role * 4..role * 4 + 4].copy_from_slice(&[pool, 16, pool * 3, 3]);
+                }
+                let fused = be.kernel(
+                    "gpu_owned_prepare_fused",
+                    crate::gemm::gpu_owned_prepare_fused_spv(false),
+                    8,
+                    GPU_OWNED_FAST_PUSH_BYTES,
+                );
+                rec.dispatch(
+                    fused,
+                    &bindings,
+                    8,
+                    bytemuck::cast_slice(&gpu_owned_fast_push(&push, &geometry)),
+                    1,
+                );
+            } else {
+                let kernel = be.kernel(
+                    if self.nodes[0][0] == 4 {
+                        "gpu_owned_prepare"
+                    } else {
+                        "gpu_owned_prepare_reference"
+                    },
+                    if self.nodes[0][0] == 4 {
+                        crate::gemm::gpu_owned_prepare_spv()
+                    } else {
+                        crate::gemm::gpu_owned_prepare_reference_spv()
+                    },
+                    8,
+                    GPU_COPY_PREPARE_PUSH_BYTES,
+                );
+                rec.dispatch(kernel, &bindings, 8, bytemuck::cast_slice(&push), 1);
+            }
+            rec.owned_copy_barrier(false, false);
+            let kernel = be.kernel(
+                "gpu_owned_payload",
+                crate::gemm::gpu_resident_copy_payload_spv(false),
+                2,
+                4,
+            );
+            rec.dispatch(
+                kernel,
+                &[bindings[3], bindings[7]],
+                2,
+                bytemuck::bytes_of(&0u32),
+                2,
+            );
+            rec.owned_copy_barrier(false, false);
+            self.publish(&rec, 0);
+            rec.owned_copy_barrier(false, true);
+            rec.finish().unwrap();
+        }
+    }
+
+    struct CpuReference {
+        blocks: [Option<usize>; 6],
+        stamps: [u64; 6],
+        clock: u64,
+        stats: [[u32; 4]; 2],
+    }
+
+    impl CpuReference {
+        fn new() -> Self {
+            Self {
+                blocks: [Some(3), Some(1), None, Some(7), Some(5), None],
+                stamps: [1, 2, 0, 1, 2, 0],
+                clock: 2,
+                stats: [[0; 4]; 2],
+            }
+        }
+
+        fn request(&mut self, ids: &[u32], roles: [u32; 3]) -> usize {
+            let requests: Vec<_> = roles
+                .into_iter()
+                .flat_map(|base| ids.iter().map(move |&id| (base + id) as usize))
+                .collect();
+            let protected: std::collections::HashSet<_> = requests.iter().copied().collect();
+            for pool in 0..2 {
+                assert!(protected.iter().filter(|&&block| block / 4 == pool).count() <= 3);
+            }
+            let clock = self.clock;
+            let timestamp = |block| {
+                clock + requests.iter().rposition(|&value| value == block).unwrap() as u64 + 1
+            };
+            let stamps: Vec<_> = requests.iter().map(|&block| timestamp(block)).collect();
+            // Publish every requested resident's final alias timestamp before selecting victims.
+            for slot in 0..6 {
+                if let Some(block) = self.blocks[slot].filter(|block| protected.contains(block)) {
+                    self.stamps[slot] = timestamp(block);
+                }
+            }
+            let mut misses = 0;
+            for (q, &block) in requests.iter().enumerate() {
+                let pool = block / 4;
+                if self.blocks.contains(&Some(block)) {
+                    self.stats[pool][0] += 1;
+                    continue;
+                }
+                self.stats[pool][1] += 1;
+                misses += 1;
+                let range = pool * 3..pool * 3 + 3;
+                let slot = range
+                    .clone()
+                    .find(|&slot| self.blocks[slot].is_none())
+                    .unwrap_or_else(|| {
+                        let slot = range
+                            .filter(|&slot| !protected.contains(&self.blocks[slot].unwrap()))
+                            .min_by_key(|&slot| (self.stamps[slot], slot))
+                            .unwrap();
+                        self.stats[pool][2] += 1;
+                        slot
+                    });
+                self.blocks[slot] = Some(block);
+                self.stamps[slot] = stamps[q];
+            }
+            self.clock += requests.len() as u64;
+            misses
+        }
+
+        fn assert_fixture(&self, be: &VulkanBackend, fixture: &Fixture) {
+            let nodes = read_words(be, fixture.buffers[5].as_ref());
+            if nodes[0] == 4 {
+                assert_fifo(&nodes);
+            } else {
+                assert_heaps(&nodes);
+            }
+            assert_eq!(stamp(&nodes[10..12]), self.clock);
+            assert_eq!(
+                nodes[8],
+                self.stats.iter().map(|stats| stats[0]).sum::<u32>()
+            );
+            assert_eq!(
+                nodes[9],
+                self.stats.iter().map(|stats| stats[1]).sum::<u32>()
+            );
+            let overlay = read_words(be, fixture.buffers[6].as_ref());
+            let data = read_words(be, fixture.destination.as_ref());
+            for pool in 0..2 {
+                let mut expected: Vec<_> = (pool * 3..pool * 3 + 3)
+                    .filter(|&slot| self.blocks[slot].is_some())
+                    .collect();
+                expected.sort_unstable_by_key(|&slot| (self.stamps[slot], slot));
+                assert_eq!(lru_slots(&nodes, pool), expected);
+                let stats = (POOL_BASE + pool * 2 + 1) * 4;
+                assert_eq!(&nodes[stats..stats + 4], &self.stats[pool]);
+            }
+            for slot in 0..6 {
+                let actual = &nodes[(SLOT_BASE + slot) * 4..];
+                if let Some(block) = self.blocks[slot] {
+                    assert_eq!(&actual[2..4], &[block as u32, 1]);
+                    assert_eq!(stamp(actual), self.stamps[slot]);
+                    let entry = &overlay[block * 4..block * 4 + 4];
+                    assert_eq!(&entry[2..4], &[1, slot as u32]);
+                    assert_eq!(
+                        &entry[..2],
+                        &nodes[(ADDRESS_BASE + slot) * 4..(ADDRESS_BASE + slot) * 4 + 2]
+                    );
+                    assert_eq!(
+                        &data[slot * 4..slot * 4 + 4],
+                        &fixture.source_words[block * 4..block * 4 + 4]
+                    );
+                } else {
+                    assert_eq!(actual[3], 0);
+                }
+            }
+            for block in 0..8 {
+                if !self.blocks.contains(&Some(block)) {
+                    assert_eq!(&overlay[block * 4..block * 4 + 4], &[0, 0, 0, NONE]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; 64-slot exact parallel scan after stale-root repairs"]
+    fn gpu_owned_v2_parallel_scan_after_repair_budget() {
+        const SLOTS: usize = 64;
+        const BLOCKS: usize = SLOTS + 1;
+        const POOLS: usize = 3;
+        const SLOTS_BASE: usize = POOLS + 2;
+        const ADDRESSES: usize = SLOTS_BASE + SLOTS;
+        const HEAP: usize = ADDRESSES + SLOTS;
+        let be = backend();
+        let (source, source_address) = be.alloc_mapped_arena_bda(BLOCKS * 16).unwrap();
+        let (destination, destination_address) = be.alloc_mapped_arena_bda(SLOTS * 16).unwrap();
+        let source_words: Vec<u32> = (0..BLOCKS * 4).map(|i| 0x7642_0000 + i as u32).collect();
+        upload_words(&be, source.as_ref(), &source_words);
+        upload_words(&be, destination.as_ref(), &source_words[..SLOTS * 4]);
+        let mut nodes = vec![[0u32; 4]; HEAP + SLOTS];
+        nodes[0] = [2, 1, SLOTS as u32, 41];
+        nodes[1] = [7, POOLS as u32, SLOTS_BASE as u32, ADDRESSES as u32];
+        nodes[2] = [0, 0, 200, 0];
+        nodes[POOLS] = [HEAP as u32, SLOTS as u32, NONE, SLOTS as u32];
+        let mut sources = vec![[0u32; 4]; BLOCKS];
+        let mut overlay = vec![[0, 0, 0, NONE]; BLOCKS];
+        for block in 0..BLOCKS {
+            let address = source_address + (block * 16) as u64;
+            sources[block] = [address as u32, (address >> 32) as u32, 16, 0];
+            if block < SLOTS {
+                let address = destination_address + (block * 16) as u64;
+                nodes[SLOTS_BASE + block] = [100 + block as u32, 0, block as u32, 1];
+                nodes[ADDRESSES + block] =
+                    [address as u32, (address >> 32) as u32, 0, block as u32];
+                nodes[HEAP + block] = [1 + block as u32, 0, block as u32, 0];
+                overlay[block] = [address as u32, (address >> 32) as u32, 1, block as u32];
+            }
+        }
+        // Every cached key precedes every live key. All 16 root repairs are exhausted
+        // before finding a fresh minimum, forcing exact parallel scan fallback.
+        let sizes = [
+            4 * 4,
+            3 * BLOCKS * 8,
+            RESIDENT_CONTROL_BYTES,
+            RESIDENT_JOURNAL_BYTES,
+            sources.len() * 16,
+            nodes.len() * 16,
+            overlay.len() * 16,
+            RESIDENT_JOURNAL_ID_WORDS * 3 * 32,
+        ];
+        let buffers: Vec<_> = sizes
+            .into_iter()
+            .map(|bytes| {
+                let buffer = be.alloc_mapped_arena_bda(bytes).unwrap().0;
+                upload_words(&be, buffer.as_ref(), &vec![0; bytes / 4]);
+                buffer
+            })
+            .collect();
+        upload_words(&be, buffers[0].as_ref(), &[64, 1, 0, 0]);
+        upload_words(&be, buffers[1].as_ref(), &vec![0xdead_beef; 3 * BLOCKS * 2]);
+        let mut control = vec![0; RESIDENT_CONTROL_BYTES / 4];
+        control[0] = 1;
+        control[1] = NONE;
+        upload_words(&be, buffers[2].as_ref(), &control);
+        be.upload(buffers[4].as_ref(), bytemuck::cast_slice(&sources))
+            .unwrap();
+        be.upload(buffers[5].as_ref(), bytemuck::cast_slice(&nodes))
+            .unwrap();
+        be.upload(buffers[6].as_ref(), bytemuck::cast_slice(&overlay))
+            .unwrap();
+        let bindings: Vec<_> = buffers
+            .iter()
+            .map(|buffer| Recorder::vkb(buffer.as_ref()))
+            .collect();
+        let push = gpu_copy_prepare_push(
+            [
+                2,
+                BLOCKS as u32,
+                0,
+                BLOCKS as u32,
+                (2 * BLOCKS) as u32,
+                0,
+                2,
+                0,
+            ],
+            true,
+            [0; 9],
+            2,
+        );
+        let rec = be.recorder().unwrap();
+        let prepare = be.kernel(
+            "gpu_owned_prepare_reference",
+            crate::gemm::gpu_owned_prepare_reference_spv(),
+            8,
+            GPU_COPY_PREPARE_PUSH_BYTES,
+        );
+        rec.owned_copy_barrier(true, false);
+        rec.dispatch(prepare, &bindings, 8, bytemuck::cast_slice(&push), 1);
+        rec.owned_copy_barrier(false, false);
+        let payload = be.kernel(
+            "gpu_owned_payload",
+            crate::gemm::gpu_resident_copy_payload_spv(false),
+            2,
+            4,
+        );
+        rec.dispatch(
+            payload,
+            &[bindings[3], bindings[7]],
+            2,
+            bytemuck::bytes_of(&0u32),
+            2,
+        );
+        rec.owned_copy_barrier(false, false);
+        let publish = be.kernel(
+            "gpu_owned_publish",
+            crate::gemm::gpu_owned_publish_spv(),
+            4,
+            8,
+        );
+        rec.dispatch(
+            publish,
+            &[bindings[3], bindings[7], bindings[5], bindings[6]],
+            4,
+            bytemuck::cast_slice(&[0u32, 0]),
+            1,
+        );
+        rec.owned_copy_barrier(false, true);
+        rec.finish().unwrap();
+
+        let journal = read_words(&be, buffers[3].as_ref());
+        assert_eq!(journal[RESIDENT_JOURNAL_STATUS_WORD], 4);
+        assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 1);
+        let jobs = read_words(&be, buffers[7].as_ref());
+        assert_eq!(&jobs[..2], &sources[64][..2]);
+        assert_eq!(&jobs[2..4], &nodes[ADDRESSES][..2]);
+        assert_eq!(&jobs[4..7], &[16, 64, 0]);
+        let actual = read_words(&be, buffers[5].as_ref());
+        assert_eq!(
+            &actual[..8],
+            bytemuck::cast_slice::<[u32; 4], u32>(&nodes[..2])
+        );
+        assert_eq!(&actual[8..12], &[5, 1, 206, 0]);
+        assert_eq!(&actual[POOLS * 4..POOLS * 4 + 4], &nodes[POOLS]);
+        assert_eq!(&actual[(POOLS + 1) * 4..(POOLS + 2) * 4], &[5, 1, 1, 0]);
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..SLOTS {
+            let entry = &actual[(HEAP + index) * 4..(HEAP + index + 1) * 4];
+            let slot = entry[2] as usize;
+            assert!(
+                slot < SLOTS && seen.insert(slot),
+                "invalid or duplicate heap slot after parallel scan"
+            );
+            let live = &actual[(SLOTS_BASE + slot) * 4..(SLOTS_BASE + slot + 1) * 4];
+            assert!(
+                stamp(entry) <= stamp(live),
+                "cached heap timestamp exceeds live slot after parallel scan"
+            );
+            assert_eq!(entry[3], 0);
+            if index != 0 {
+                let parent = &actual[(HEAP + (index - 1) / 2) * 4..];
+                assert!(
+                    heap_key(parent) <= heap_key(entry),
+                    "heap violates handoff key ordering after parallel scan"
+                );
+            }
+        }
+        let mut order: Vec<_> = (0..SLOTS).collect();
+        order.sort_unstable_by_key(|&slot| (stamp(&actual[(SLOTS_BASE + slot) * 4..]), slot));
+        assert_eq!(order, (2..SLOTS).chain([0, 1]).collect::<Vec<_>>());
+        let published = read_words(&be, buffers[6].as_ref());
+        assert_eq!(&published[..4], &[0, 0, 0, NONE]);
+        let data = read_words(&be, destination.as_ref());
+        for slot in 0..SLOTS {
+            let block = if slot == 0 { 64 } else { slot };
+            let timestamp = match slot {
+                0 => 205,
+                1 => 206,
+                _ => 100 + slot as u32,
+            };
+            assert_eq!(
+                &actual[(SLOTS_BASE + slot) * 4..(SLOTS_BASE + slot + 1) * 4],
+                &[timestamp, 0, block as u32, 1]
+            );
+            let address = &nodes[ADDRESSES + slot];
+            assert_eq!(
+                &actual[(ADDRESSES + slot) * 4..(ADDRESSES + slot + 1) * 4],
+                address
+            );
+            assert_eq!(
+                &published[block * 4..block * 4 + 4],
+                &[address[0], address[1], 1, slot as u32]
+            );
+            assert_eq!(
+                &data[slot * 4..slot * 4 + 4],
+                &source_words[block * 4..block * 4 + 4]
+            );
+        }
+        let tape = read_words(&be, buffers[1].as_ref());
+        for role in 0..3 {
+            for (id, slot) in [(64, 0), (1, 1)] {
+                let word = (role * BLOCKS + id) * 2;
+                assert_eq!(&tape[word..word + 2], &nodes[ADDRESSES + slot][..2]);
+            }
+        }
+        let control = read_words(&be, buffers[2].as_ref());
+        assert_eq!(control[0], 1);
+        assert_eq!(control[3], 0);
+        assert_eq!(source.len_bytes(), BLOCKS * 16);
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; bounded v2 stale-heap and exact-LRU regression"]
+    fn gpu_owned_v2_lazy_heap_matches_cpu_lru_for_mixed_requests() {
+        let be = backend();
+        let fixture = Fixture::new(&be, 2, false);
+        let mut reference = CpuReference::new();
+        let mut data = vec![0xa5a5_a5a5; 24];
+        for (slot, block) in reference.blocks.iter().enumerate() {
+            if let Some(block) = *block {
+                data[slot * 4..slot * 4 + 4]
+                    .copy_from_slice(&fixture.source_words[block * 4..block * 4 + 4]);
+            }
+        }
+        upload_words(&be, fixture.destination.as_ref(), &data);
+        // Exercise timestamp carry without adding another device/test matrix.
+        reference.clock = u64::from(u32::MAX) - 2;
+        let mut seed = fixture.nodes.clone();
+        seed[2] = [0, 0, reference.clock as u32, (reference.clock >> 32) as u32];
+        be.upload(fixture.buffers[5].as_ref(), bytemuck::cast_slice(&seed))
+            .unwrap();
+        let mut check = |ids: &[u32], roles: [u32; 3]| {
+            fixture.reset_inputs(&be, ids);
+            let misses = reference.request(ids, roles);
+            fixture.run_with_roles(&be, ids.len() as u32, roles);
+            let journal = read_words(&be, fixture.buffers[3].as_ref());
+            assert_eq!(
+                journal[RESIDENT_JOURNAL_STATUS_WORD],
+                if misses == 0 { 1 } else { 4 }
+            );
+            assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], misses as u32);
+            reference.assert_fixture(&be, &fixture);
+        };
+        // Hit both cached roots without eagerly fixing them, fill free slots, then force
+        // eviction. Exact LRU must repair the stale roots and evict block 1/5, not 3/7.
+        check(&[3], [0, 0, 4]);
+        let stale = read_words(&be, fixture.buffers[5].as_ref());
+        for pool in 0..2 {
+            let root = &stale[(HEAP_BASE + pool * 3) * 4..];
+            assert!(stamp(root) < stamp(&stale[(SLOT_BASE + root[2] as usize) * 4..]));
+        }
+        check(&[0], [0, 0, 4]);
+        check(&[2], [0, 0, 4]);
+        // Real role banks are complete size-class-aligned ranges, not ranges straddling pools.
+        let patterns = [[0, 0, 4], [4, 0, 4], [0, 4, 0], [4, 4, 0]];
+        let mut rng = 0x61c8_8647u32;
+        let mut completed = 0;
+        let mut attempts = 0;
+        while completed < 64 {
+            attempts += 1;
+            assert!(
+                attempts <= 256,
+                "bounded request generator did not fill its sample"
+            );
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let count = 1 + (rng as usize & 1);
+            let ids = [(rng >> 8) & 3, (rng >> 16) & 3];
+            let roles = patterns[(rng >> 24) as usize & 3];
+            let requested: std::collections::HashSet<_> = roles
+                .into_iter()
+                .flat_map(|base| ids[..count].iter().map(move |&id| base + id))
+                .collect();
+            if requested.iter().any(|&block| block >= 8)
+                || (0..2)
+                    .any(|pool| requested.iter().filter(|&&block| block / 4 == pool).count() > 3)
+            {
+                continue;
+            }
+            check(&ids[..count], roles);
+            completed += 1;
+        }
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; requires MOE4ALL_TEST_DEVICE and Vulkan BDA"]
+    fn gpu_owned_cache_aliases_pool_stats_payload_and_cpu_publish() {
+        let be = backend();
+        for cpu_job in [false, true] {
+            let fixture = Fixture::new(&be, 3, cpu_job);
+            fixture.run(&be, 3);
+            let journal = read_words(&be, fixture.buffers[3].as_ref());
+            assert_eq!(
+                journal[RESIDENT_JOURNAL_STATUS_WORD],
+                if cpu_job { 5 } else { 4 }
+            );
+            assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 4);
+            assert_eq!(journal[RESIDENT_JOURNAL_MASK_WORD], 2);
+            let masks = read_words(&be, fixture.buffers[0].as_ref());
+            assert_eq!(&masks[3..5], &[if cpu_job { 2 } else { 7 }, 0]);
+            let control = read_words(&be, fixture.buffers[2].as_ref());
+            assert_eq!(control[0], u32::from(!cpu_job));
+            assert_eq!(control[3], 0);
+            assert_eq!(control[4], 1);
+            assert_eq!(&control[5..7], &[u32::from(!cpu_job), 1]);
+            if cpu_job {
+                assert_eq!(control[1], 0);
+            }
+            let nodes = read_words(&be, fixture.buffers[5].as_ref());
+            assert_eq!(&nodes[8..12], &[5, 4, 11, 0]);
+            assert_heaps(&nodes);
+            assert_eq!(
+                &nodes[(POOL_BASE + 1) * 4..(POOL_BASE + 2) * 4],
+                &[4, 2, 1, 0]
+            );
+            assert_eq!(
+                &nodes[(POOL_BASE + 3) * 4..(POOL_BASE + 4) * 4],
+                &[1, 2, 1, 0]
+            );
+            assert_eq!(
+                &nodes[POOL_BASE * 4..POOL_BASE * 4 + 4],
+                &[HEAP_BASE as u32, 3, NONE, 3]
+            );
+            assert_eq!(
+                &nodes[(POOL_BASE + 2) * 4..(POOL_BASE + 2) * 4 + 4],
+                &[(HEAP_BASE + 3) as u32, 3, NONE, 3]
+            );
+            assert_eq!(lru_slots(&nodes, 0), [2, 1, 0]);
+            assert_eq!(lru_slots(&nodes, 1), [5, 4, 3]);
+            for (slot, timestamp) in [(2, 6), (1, 7), (0, 8), (5, 9), (4, 10), (3, 11)] {
+                assert_eq!(stamp(&nodes[(SLOT_BASE + slot) * 4..]), timestamp);
+            }
+            let mut data = read_words(&be, fixture.destination.as_ref());
+            for (block, slot) in [(0, 2), (2, 0), (4, 5), (6, 3)] {
+                let state = nodes[(SLOT_BASE + slot) * 4 + 3];
+                if cpu_job && block == 6 {
+                    assert_eq!(state, 2);
+                    assert_eq!(&data[slot * 4..slot * 4 + 4], &[0xa5a5_a5a5; 4]);
+                } else {
+                    assert_eq!(state, 1);
+                    assert_eq!(
+                        &data[slot * 4..slot * 4 + 4],
+                        &fixture.source_words[block * 4..block * 4 + 4]
+                    );
+                }
+            }
+            if cpu_job {
+                // Simulate precisely the unmapped job's completed host transfer.
+                let pointer = as_vk_buf(fixture.destination.as_ref())
+                    .unwrap()
+                    .mapped_ptr()
+                    .unwrap();
+                crate::copy_to_mapped(
+                    bytemuck::cast_slice(&fixture.source_words[24..28]),
+                    unsafe { pointer.add(3 * 16) },
+                );
+                let rec = be.recorder().unwrap();
+                rec.owned_copy_barrier(true, false);
+                fixture.publish(&rec, 1);
+                rec.owned_copy_barrier(false, true);
+                rec.finish().unwrap();
+                data = read_words(&be, fixture.destination.as_ref());
+                assert_eq!(&data[12..16], &fixture.source_words[24..28]);
+                let overlay = read_words(&be, fixture.buffers[6].as_ref());
+                assert_eq!(overlay[6 * 4 + 2], 1);
+                assert_eq!(
+                    read_words(&be, fixture.buffers[3].as_ref())[RESIDENT_JOURNAL_STATUS_WORD],
+                    5
+                );
+            }
+            // A stale frozen host Tape must never resurrect an evicted address on replay.
+            upload_words(&be, fixture.buffers[1].as_ref(), &[0xdead_beef; 24]);
+            let mut reset = vec![0; RESIDENT_CONTROL_BYTES / 4];
+            reset[0] = 1;
+            reset[1] = NONE;
+            upload_words(&be, fixture.buffers[2].as_ref(), &reset);
+            fixture.run(&be, 3);
+            let journal = read_words(&be, fixture.buffers[3].as_ref());
+            assert_eq!(journal[RESIDENT_JOURNAL_STATUS_WORD], 1);
+            assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
+            let tape = read_words(&be, fixture.buffers[1].as_ref());
+            let overlay = read_words(&be, fixture.buffers[6].as_ref());
+            for role in 0..3 {
+                for id in 0..3 {
+                    let block = if role == 2 { 4 + id } else { id };
+                    let word = (role * 4 + id) * 2;
+                    assert_eq!(&tape[word..word + 2], &overlay[block * 4..block * 4 + 2]);
+                }
+            }
+            let nodes = read_words(&be, fixture.buffers[5].as_ref());
+            assert_heaps(&nodes);
+            assert_eq!(&nodes[8..12], &[14, 4, 20, 0]);
+            assert_eq!(lru_slots(&nodes, 0), [2, 1, 0]);
+            assert_eq!(lru_slots(&nodes, 1), [5, 4, 3]);
+            assert_eq!(
+                &nodes[(POOL_BASE + 1) * 4..(POOL_BASE + 2) * 4],
+                &[10, 2, 1, 0]
+            );
+            assert_eq!(
+                &nodes[(POOL_BASE + 3) * 4..(POOL_BASE + 4) * 4],
+                &[4, 2, 1, 0]
+            );
+            // Keep the mapped source allocation alive through every payload submission.
+            assert_eq!(fixture.source.len_bytes(), 8 * 16);
+        }
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; isolated all-hit metadata latency, not model throughput"]
+    fn gpu_owned_prepare_latency_probe() {
+        let be = backend();
+        let fixture = Fixture::new(&be, 10, false);
+        let mut ids = vec![0u32; 12];
+        for (index, id) in ids[..10].iter_mut().enumerate() {
+            *id = if index % 2 == 0 { 1 } else { 3 };
+        }
+        upload_words(&be, fixture.buffers[0].as_ref(), &ids);
+        let push = gpu_copy_prepare_push(
+            [10, 4, 0, 4, 8, 0, 10, 0],
+            true,
+            [0, 0, 4, 0, 0, 0, 0, 0, 0],
+            2,
+        );
+        let bindings = fixture
+            .buffers
+            .iter()
+            .map(|b| Recorder::vkb(b.as_ref()))
+            .collect::<Vec<_>>();
+        // The old linked-list v1 baseline cannot consume this metadata. Optional comparisons
+        // must explicitly supply a v2 shader; this probe compares timings, not byte layouts.
+        let baseline = std::env::var_os("MOE4ALL_OWNER_PREPARE_V2_SPV").map(|path| {
+            ash::util::read_spv(&mut std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap()
+        });
+        let mut shaders = vec![("current", crate::gemm::gpu_owned_prepare_reference_spv())];
+        if let Some(bytes) = baseline.as_ref() {
+            shaders.push(("optional_v2", bytes.as_slice()));
+        }
+        if std::env::var("MOE4ALL_OWNER_PREPARE_REVERSE").as_deref() == Ok("1") {
+            shaders.reverse();
+        }
+        let device = &be.shared.device;
+        let query = unsafe {
+            device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .unwrap();
+        let period = unsafe {
+            be.shared
+                .instance
+                .get_physical_device_properties(be.shared.physical_device)
+        }
+        .limits
+        .timestamp_period;
+        for (name, spv) in shaders {
+            be.upload(
+                fixture.buffers[5].as_ref(),
+                bytemuck::cast_slice(&fixture.nodes),
+            )
+            .unwrap();
+            let kernel_name = if name == "current" {
+                "gpu_owned_prepare"
+            } else {
+                "gpu_owned_prepare_probe_v2"
+            };
+            let kernel = if name != "current"
+                && std::env::var("MOE4ALL_OWNER_PREPARE_FORCE_SG32").as_deref() == Ok("1")
+            {
+                be.kernel_sg(kernel_name, spv, 8, GPU_COPY_PREPARE_PUSH_BYTES, 32)
+            } else {
+                be.kernel(kernel_name, spv, 8, GPU_COPY_PREPARE_PUSH_BYTES)
+            };
+            let mut samples = Vec::new();
+            for round in 0..8 {
+                let rec = be.recorder().unwrap();
+                unsafe {
+                    device.cmd_reset_query_pool(rec.cmd, query, 0, 2);
+                    device.cmd_write_timestamp(
+                        rec.cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        query,
+                        0,
+                    );
+                }
+                for _ in 0..64 {
+                    rec.dispatch(kernel, &bindings, 8, bytemuck::cast_slice(&push), 1);
+                    rec.owned_copy_barrier(false, false);
+                }
+                unsafe {
+                    device.cmd_write_timestamp(
+                        rec.cmd,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        query,
+                        1,
+                    );
+                }
+                rec.finish().unwrap();
+                let mut ticks = [0u64; 2];
+                unsafe {
+                    device.get_query_pool_results(
+                        query,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                }
+                .unwrap();
+                let status = read_words(&be, fixture.buffers[3].as_ref());
+                assert_eq!(status[RESIDENT_JOURNAL_STATUS_WORD], 1);
+                if round > 1 {
+                    samples.push((ticks[1] - ticks[0]) as f64 * period as f64 / 64.0 / 1000.0);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "GPU_OWNER_PREPARE variant={name} routed=10 roles=3 mean_us={:.3} p50_us={:.3}",
+                samples.iter().sum::<f64>() / samples.len() as f64,
+                samples[samples.len() / 2]
+            );
+            let nodes = read_words(&be, fixture.buffers[5].as_ref());
+            assert_heaps(&nodes);
+            assert_eq!(&nodes[8..12], &[15_360, 0, 15_362, 0]);
+            assert_eq!(
+                &nodes[(POOL_BASE + 1) * 4..(POOL_BASE + 2) * 4],
+                &[10_240, 0, 0, 0]
+            );
+            assert_eq!(
+                &nodes[(POOL_BASE + 3) * 4..(POOL_BASE + 4) * 4],
+                &[5_120, 0, 0, 0]
+            );
+        }
+        unsafe {
+            device.destroy_query_pool(query, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; requires MOE4ALL_TEST_DEVICE and Vulkan BDA"]
+    fn gpu_owned_cache_protects_owners_requested_by_later_roles() {
+        let be = backend();
+        let mut fixture = Fixture::new(&be, 2, false);
+        // Pool 0 is full. Its oldest owner (2) is requested only by Up; owner 3 is eligible.
+        fixture.nodes[2] = [0, 0, 3, 0];
+        fixture.nodes[POOL_BASE] = [HEAP_BASE as u32, 3, NONE, 3];
+        fixture.nodes[SLOT_BASE] = [1, 0, 2, 1];
+        fixture.nodes[SLOT_BASE + 1] = [2, 0, 1, 1];
+        fixture.nodes[SLOT_BASE + 2] = [3, 0, 3, 1];
+        for slot in 0..3 {
+            fixture.nodes[HEAP_BASE + slot] = [slot as u32 + 1, 0, slot as u32, 0];
+        }
+        be.upload(
+            fixture.buffers[5].as_ref(),
+            bytemuck::cast_slice(&fixture.nodes),
+        )
+        .unwrap();
+        let mut overlay = read_words(&be, fixture.buffers[6].as_ref());
+        for (block, slot) in [(2, 0), (3, 2)] {
+            let address = fixture.nodes[ADDRESS_BASE + slot];
+            overlay[block * 4..block * 4 + 4].copy_from_slice(&[
+                address[0],
+                address[1],
+                1,
+                slot as u32,
+            ]);
+        }
+        upload_words(&be, fixture.buffers[6].as_ref(), &overlay);
+        fixture.run_with_roles(&be, 2, [0, 1, 4]);
+        let journal = read_words(&be, fixture.buffers[3].as_ref());
+        assert_eq!(journal[RESIDENT_JOURNAL_STATUS_WORD], 4);
+        assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 2);
+        let jobs = read_words(&be, fixture.buffers[7].as_ref());
+        assert_eq!(&jobs[5..7], &[0, 2]);
+        let overlay = read_words(&be, fixture.buffers[6].as_ref());
+        assert_eq!(&overlay[2 * 4 + 2..2 * 4 + 4], &[1, 0]);
+        assert_eq!(&overlay[3 * 4..4 * 4], &[0, 0, 0, NONE]);
+        let nodes = read_words(&be, fixture.buffers[5].as_ref());
+        assert_heaps(&nodes);
+        assert_eq!(&nodes[8..12], &[4, 2, 9, 0]);
+        assert_eq!(
+            &nodes[POOL_BASE * 4..POOL_BASE * 4 + 4],
+            &[HEAP_BASE as u32, 3, NONE, 3]
+        );
+        assert_eq!(lru_slots(&nodes, 0), [2, 1, 0]);
+        assert_eq!(lru_slots(&nodes, 1), [3, 5, 4]);
+        assert_eq!(
+            &nodes[(POOL_BASE + 1) * 4..(POOL_BASE + 2) * 4],
+            &[3, 1, 1, 0]
+        );
+        assert_eq!(
+            &nodes[(POOL_BASE + 3) * 4..(POOL_BASE + 4) * 4],
+            &[1, 1, 0, 0]
+        );
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; requires MOE4ALL_TEST_DEVICE and Vulkan BDA"]
+    fn gpu_owned_all_hit_bad_requested_mapping_is_atomic() {
+        fn prepare(be: &VulkanBackend, fixture: &Fixture, count: usize, used: usize) {
+            let rec = be.recorder().unwrap();
+            let push = gpu_copy_prepare_push(
+                [count as u32, 4, 0, 4, 8, 0, used as u32, 0],
+                true,
+                [0, 0, 4, 0, 0, 0, 0, 0, 0],
+                2,
+            );
+            let bindings: Vec<_> = fixture
+                .buffers
+                .iter()
+                .map(|buffer| Recorder::vkb(buffer.as_ref()))
+                .collect();
+            let kernel = be.kernel(
+                "gpu_owned_prepare_reference",
+                crate::gemm::gpu_owned_prepare_reference_spv(),
+                8,
+                GPU_COPY_PREPARE_PUSH_BYTES,
+            );
+            rec.owned_copy_barrier(true, false);
+            rec.dispatch(kernel, &bindings, 8, bytemuck::cast_slice(&push), 1);
+            rec.owned_copy_barrier(false, true);
+            rec.finish().unwrap();
+        }
+
+        let be = backend();
+        for (count, used) in [(2usize, 2usize), (128, 16)] {
+            for corruption in [
+                "invalid_id",
+                "slot_out_of_range",
+                "slot_wrong_pool",
+                "owner_mismatch",
+                "state_mismatch",
+                "overlay_copying",
+                "canonical_pool",
+                "canonical_local",
+                "canonical_zero",
+                "canonical_unaligned",
+                "canonical_address_mismatch",
+                "overlay_address_mismatch",
+            ] {
+                let mut fixture = Fixture::new(&be, 2, false);
+                let rows = count / used;
+                fixture.buffers[0] = be.alloc_mapped_arena_bda((count + rows * 2) * 4).unwrap().0;
+                let mut routed: Vec<u32> =
+                    (0..count).map(|i| if i % 2 == 0 { 1 } else { 3 }).collect();
+                fixture.reset_inputs(&be, &routed);
+                prepare(&be, &fixture, count, used);
+                let warm_journal = read_words(&be, fixture.buffers[3].as_ref());
+                assert_eq!(warm_journal[RESIDENT_JOURNAL_STATUS_WORD], 1);
+                assert_eq!(warm_journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
+                assert_eq!(
+                    &warm_journal
+                        [RESIDENT_JOURNAL_JOB_COUNT_WORD + 1..RESIDENT_JOURNAL_JOB_COUNT_WORD + 3],
+                    &[41, 7]
+                );
+
+                let mut nodes = read_words(&be, fixture.buffers[5].as_ref());
+                let mut overlay = read_words(&be, fixture.buffers[6].as_ref());
+                // Block 7 is requested by the last role and the final ID, including i=127.
+                let entry = 7 * 4;
+                let slot = (SLOT_BASE + 3) * 4;
+                let address = (ADDRESS_BASE + 3) * 4;
+                assert_eq!(&overlay[entry + 2..entry + 4], &[1, 3]);
+                assert_eq!(&nodes[slot + 2..slot + 4], &[7, 1]);
+                match corruption {
+                    "invalid_id" => routed[count - 1] = 4,
+                    "slot_out_of_range" => overlay[entry + 3] = NONE,
+                    "slot_wrong_pool" => overlay[entry + 3] = 1,
+                    "owner_mismatch" => nodes[slot + 2] = 6,
+                    "state_mismatch" => nodes[slot + 3] = 2,
+                    "overlay_copying" => overlay[entry + 2] = 2,
+                    "canonical_pool" => nodes[address + 2] = 0,
+                    "canonical_local" => nodes[address + 3] = 2,
+                    "canonical_zero" => {
+                        nodes[address..address + 2].fill(0);
+                        overlay[entry..entry + 2].fill(0);
+                    }
+                    "canonical_unaligned" => {
+                        nodes[address] |= 1;
+                        overlay[entry] = nodes[address];
+                    }
+                    "canonical_address_mismatch" => nodes[address] ^= 16,
+                    "overlay_address_mismatch" => overlay[entry] ^= 16,
+                    _ => unreachable!(),
+                }
+                fixture.reset_inputs(&be, &routed);
+                upload_words(&be, fixture.buffers[5].as_ref(), &nodes);
+                upload_words(&be, fixture.buffers[6].as_ref(), &overlay);
+                let tracked = [0usize, 1, 4, 5, 6, 7];
+                let before: Vec<_> = tracked
+                    .iter()
+                    .map(|&i| read_words(&be, fixture.buffers[i].as_ref()))
+                    .collect();
+                let source = read_words(&be, fixture.source.as_ref());
+                let destination = read_words(&be, fixture.destination.as_ref());
+                prepare(&be, &fixture, count, used);
+                let journal = read_words(&be, fixture.buffers[3].as_ref());
+                assert_eq!(
+                    journal[RESIDENT_JOURNAL_STATUS_WORD], 3,
+                    "{count} IDs/{corruption}"
+                );
+                assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
+                assert_eq!(
+                    &journal
+                        [RESIDENT_JOURNAL_JOB_COUNT_WORD + 1..RESIDENT_JOURNAL_JOB_COUNT_WORD + 3],
+                    &[0, 0]
+                );
+                for (&i, words) in tracked.iter().zip(before) {
+                    assert_eq!(
+                        read_words(&be, fixture.buffers[i].as_ref()),
+                        words,
+                        "{count} IDs/{corruption}: buffer {i} changed"
+                    );
+                }
+                assert_eq!(read_words(&be, fixture.source.as_ref()), source);
+                assert_eq!(read_words(&be, fixture.destination.as_ref()), destination);
+                let control = read_words(&be, fixture.buffers[2].as_ref());
+                assert_eq!(&control[..5], &[0, 0, 1, 1, 0]);
+                assert_eq!(&control[5..7], &[0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "central GPU runner only; requires MOE4ALL_TEST_DEVICE and Vulkan BDA"]
+    fn gpu_owned_cache_invalid_preflight_is_atomic() {
+        let be = backend();
+        for corruption in ["capacity", "free_cycle", "source_pool"] {
+            let count = if corruption == "capacity" { 4 } else { 3 };
+            let mut fixture = Fixture::new(&be, count, false);
+            if corruption == "free_cycle" {
+                fixture.nodes[SLOT_BASE + 2][1] = 2;
+                be.upload(
+                    fixture.buffers[5].as_ref(),
+                    bytemuck::cast_slice(&fixture.nodes),
+                )
+                .unwrap();
+            }
+            if corruption == "source_pool" {
+                let mut sources = read_words(&be, fixture.buffers[4].as_ref());
+                sources[3] = 2;
+                upload_words(&be, fixture.buffers[4].as_ref(), &sources);
+            }
+            let before: Vec<_> = [0, 1, 4, 5, 6, 7]
+                .map(|i| read_words(&be, fixture.buffers[i].as_ref()))
+                .into_iter()
+                .collect();
+            fixture.run(&be, count as u32);
+            let journal = read_words(&be, fixture.buffers[3].as_ref());
+            assert_eq!(journal[RESIDENT_JOURNAL_STATUS_WORD], 3);
+            assert_eq!(journal[RESIDENT_JOURNAL_JOB_COUNT_WORD], 0);
+            for (i, words) in [0, 1, 4, 5, 6, 7].into_iter().zip(before) {
+                assert_eq!(read_words(&be, fixture.buffers[i].as_ref()), words);
+            }
+            let control = read_words(&be, fixture.buffers[2].as_ref());
+            assert_eq!(&control[..5], &[0, 0, 1, 1, 0]);
+            assert_eq!(
+                read_words(&be, fixture.destination.as_ref()),
+                vec![0xa5a5_a5a5; 24]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use infr_core::{backend::BufferUsage, Backend};
+
+    #[test]
+    fn attention_splits_keep_flash_automatic_policy() {
+        for base_wg in [0, 1, 16, 1023, 1024, 4096] {
+            for kv_len in [0, 1, 2047, 4095, 4096, 65_535, 65_536, 150_000] {
+                for prefer_deep_splits in [false, true] {
+                    let expected = if prefer_deep_splits && kv_len >= 65_536 {
+                        8
+                    } else if base_wg >= 1024 || kv_len < 4096 {
+                        1
+                    } else {
+                        (2048 / base_wg.max(1))
+                            .clamp(2, 8)
+                            .min((kv_len / 2048).max(1) as u32)
+                    };
+                    assert_eq!(
+                        flash_split_count(None, base_wg, kv_len, prefer_deep_splits),
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_splits_keep_every_legal_flash_override() {
+        for splits in 1..=VulkanCfg::MAX_ATTENTION_SPLITS {
+            for (base_wg, kv_len) in [(0, 0), (16, 4096), (1024, 150_000)] {
+                for prefer_deep_splits in [false, true] {
+                    assert_eq!(
+                        flash_split_count(Some(splits), base_wg, kv_len, prefer_deep_splits),
+                        splits as u32,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn zero_bytes_clears_only_the_requested_tail() {
+        let backend = VulkanBackend::new().unwrap();
+        let buffer = backend.alloc(64, BufferUsage::Activations).unwrap();
+        backend.upload(buffer.as_ref(), &[0xff; 64]).unwrap();
+        let recorder = backend.recorder().unwrap();
+        recorder.zero_bytes(buffer.as_ref(), 16, 32);
+        recorder.finish().unwrap();
+
+        let mut bytes = [0u8; 64];
+        backend.download(buffer.as_ref(), &mut bytes).unwrap();
+        assert!(bytes[..16].iter().all(|&byte| byte == 0xff));
+        assert!(bytes[16..48].iter().all(|&byte| byte == 0));
+        assert!(bytes[48..].iter().all(|&byte| byte == 0xff));
+    }
+
+    #[test]
+    fn q8_wave32_uses_two_rows_only_for_very_wide_outputs() {
+        assert_eq!(
+            native_q8_wave32_choice(infr_core::DType::Q8_0, 2560, 248_320, true),
+            Some(2)
+        );
+        assert_eq!(
+            native_q8_wave32_choice(infr_core::DType::Q8_0, 2560, 10_240, true),
+            Some(4)
+        );
+        assert_eq!(
+            native_q8_wave32_choice(infr_core::DType::Q8_0, 6144, 2560, true),
+            Some(2)
+        );
+        assert_eq!(
+            native_q8_wave32_choice(infr_core::DType::Q8_0, 2560, 248_320, false),
+            None
+        );
+        assert_eq!(
+            native_q8_wave32_choice(infr_core::DType::F16, 2560, 248_320, true),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn fused_host_miss_accumulation_matches_scatter_for_every_slot_and_tail() {
+        let backend = VulkanBackend::new().unwrap();
+        for ne in [63, 64, 2560] {
+            for used in [8, 10] {
+                let down: Vec<_> = (0..(used + 1) * ne)
+                    .map(|i| (i % 113) as f32 * 0.01 - 0.56)
+                    .collect();
+                let weights: Vec<_> = (0..used).map(|i| (i + 1) as f32 / 55.0).collect();
+                let cpu_values: Vec<_> = (0..ne).map(|i| (i % 29) as f32 * 0.03 - 0.4).collect();
+                let gpu_down = backend
+                    .alloc(down.len() * 4, BufferUsage::Activations)
+                    .unwrap();
+                let gpu_weights = backend.alloc(used * 4, BufferUsage::Staging).unwrap();
+                let gate = backend.alloc(4, BufferUsage::Staging).unwrap();
+                let host = backend.alloc(ne * 4, BufferUsage::Staging).unwrap();
+                let original = backend.alloc(ne * 4, BufferUsage::Readback).unwrap();
+                let fused = backend.alloc(ne * 4, BufferUsage::Readback).unwrap();
+                backend
+                    .upload(gpu_weights.as_ref(), bytemuck::cast_slice(&weights))
+                    .unwrap();
+                backend
+                    .upload(host.as_ref(), bytemuck::cast_slice(&cpu_values))
+                    .unwrap();
+                for slot in 0..used {
+                    backend
+                        .upload(gpu_down.as_ref(), bytemuck::cast_slice(&down))
+                        .unwrap();
+                    for shared_gate in [-10.0f32, 0.0, 10.0] {
+                        backend
+                            .upload(gate.as_ref(), bytemuck::bytes_of(&shared_gate))
+                            .unwrap();
+                        let rec = backend.recorder().unwrap();
+                        rec.moe_accumulate_shared_cpu(
+                            gpu_down.as_ref(),
+                            gpu_weights.as_ref(),
+                            gate.as_ref(),
+                            fused.as_ref(),
+                            host.as_ref(),
+                            ne,
+                            used,
+                            slot,
+                        );
+                        rec.finish().unwrap();
+                        let mut actual = vec![0.0f32; ne];
+                        backend
+                            .download(fused.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                            .unwrap();
+                        let rec = backend.recorder().unwrap();
+                        rec.copy(host.as_ref(), 0, gpu_down.as_ref(), slot * ne * 4, ne * 4);
+                        rec.moe_accumulate_shared(
+                            gpu_down.as_ref(),
+                            gpu_weights.as_ref(),
+                            gate.as_ref(),
+                            original.as_ref(),
+                            ne,
+                            used,
+                            1,
+                        );
+                        rec.finish().unwrap();
+                        let mut expected = vec![0.0f32; ne];
+                        backend
+                            .download(original.as_ref(), bytemuck::cast_slice_mut(&mut expected))
+                            .unwrap();
+                        assert_eq!(
+                            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "ne={ne} used={used} slot={slot} gate={shared_gate}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU; isolated host timeline readiness experiment"]
+    fn host_timeline_readiness_preserves_prefix_and_releases_on_host_error() {
+        struct Release<'a> {
+            device: &'a ash::Device,
+            semaphore: vk::Semaphore,
+            value: u64,
+            armed: bool,
+        }
+        impl Release<'_> {
+            fn signal(&mut self) -> std::time::Duration {
+                let start = std::time::Instant::now();
+                if unsafe {
+                    self.device.signal_semaphore(
+                        &vk::SemaphoreSignalInfo::default()
+                            .semaphore(self.semaphore)
+                            .value(self.value),
+                    )
+                }
+                .is_err()
+                {
+                    // A submitted wait cannot be cancelled. This isolated probe must not
+                    // hang its destructor; runtime adoption needs a separate fatal-error policy.
+                    std::process::abort();
+                }
+                self.armed = false;
+                start.elapsed()
+            }
+        }
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.signal();
+                }
+            }
+        }
+        let backend = VulkanBackend::new().unwrap();
+        assert!(backend.shared.dedicated_transfer.is_some());
+        let device = &backend.shared.device;
+        let make_timeline = || {
+            let mut kind =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            unsafe {
+                device.create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                    None,
+                )
+            }
+            .unwrap()
+        };
+        let witness = make_timeline();
+        let ready = make_timeline();
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+        let src = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let hit = backend.alloc(4, BufferUsage::Readback).unwrap();
+        let cpu = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let out = backend.alloc(4, BufferUsage::Readback).unwrap();
+        backend
+            .upload(src.as_ref(), bytemuck::bytes_of(&14.0f32))
+            .unwrap();
+        let prefix = backend.recorder_persistent().unwrap();
+        prefix.copy(src.as_ref(), 0, hit.as_ref(), 0, 4);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                prefix.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                &[],
+                &[],
+            );
+        }
+        let prefix = prefix.finish_record().unwrap();
+        let merge = backend.recorder_persistent().unwrap();
+        merge.seed_barrier();
+        merge.add(hit.as_ref(), cpu.as_ref(), out.as_ref(), 1);
+        let merge = merge.finish_record().unwrap();
+        let hit_ptr = as_vk_buf(hit.as_ref()).unwrap().mapped_ptr().unwrap() as *const f32;
+        let cpu_ptr = as_vk_buf(cpu.as_ref()).unwrap().mapped_ptr().unwrap();
+        let mut signals = Vec::new();
+        let mut submits = Vec::new();
+        for value in 1..=96u64 {
+            unsafe { device.reset_fences(&[fence]) }.unwrap();
+            let prefix_cmd = [prefix.segments[0].cmd];
+            let merge_cmd = [merge.segments[0].cmd];
+            let witness_sems = [witness];
+            let ready_sems = [ready];
+            let values = [value];
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut prefix_timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let mut merge_timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+            let batch = [
+                vk::SubmitInfo::default()
+                    .command_buffers(&prefix_cmd)
+                    .signal_semaphores(&witness_sems)
+                    .push_next(&mut prefix_timeline),
+                vk::SubmitInfo::default()
+                    .command_buffers(&merge_cmd)
+                    .wait_semaphores(&ready_sems)
+                    .wait_dst_stage_mask(&stages)
+                    .push_next(&mut merge_timeline),
+            ];
+            let start = std::time::Instant::now();
+            backend
+                .shared
+                .queue_submit_recovering(&batch, fence, None, "host readiness probe")
+                .unwrap();
+            submits.push(start.elapsed().as_secs_f64() * 1e6);
+            let mut release = Release {
+                device,
+                semaphore: ready,
+                value,
+                armed: true,
+            };
+            unsafe {
+                device.wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&witness_sems)
+                        .values(&values),
+                    5_000_000_000,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                unsafe { *hit_ptr },
+                14.0,
+                "prefix must execute before CPU readiness"
+            );
+            assert!(unsafe { device.get_semaphore_counter_value(ready) }.unwrap() < value);
+            // The explicit HOST_WRITE barrier is essential: these writes occur after submit.
+            crate::copy_to_mapped(bytemuck::bytes_of(&0.0f32), cpu_ptr);
+            let mode = value % 3;
+            let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                if mode == 1 {
+                    return Err(be("injected CPU failure"));
+                }
+                if mode == 2 {
+                    panic!("injected CPU panic");
+                }
+                crate::copy_to_mapped(bytemuck::bytes_of(&7.0f32), cpu_ptr);
+                Ok(())
+            }));
+            signals.push(release.signal().as_secs_f64() * 1e6);
+            drop(release);
+            unsafe { device.wait_for_fences(&[fence], true, 5_000_000_000) }.unwrap();
+            let mut actual = [0.0f32];
+            backend
+                .download(out.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                .unwrap();
+            assert_eq!(actual[0], if mode == 0 { 21.0 } else { 14.0 });
+            assert_eq!(matches!(host, Ok(Ok(()))), mode == 0);
+        }
+        submits.sort_by(f64::total_cmp);
+        signals.sort_by(f64::total_cmp);
+        println!("HOST_TIMELINE samples=96 submit_p50_us={:.2} submit_p90_us={:.2} signal_p50_us={:.2} signal_p90_us={:.2}",
+            submits[48], submits[86], signals[48], signals[86]);
+        drop(merge);
+        drop(prefix);
+        unsafe {
+            device.destroy_fence(fence, None);
+            device.destroy_semaphore(ready, None);
+            device.destroy_semaphore(witness, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn gpu_resident_hit_journal_supports_all_decode_rows() {
+        let backend = VulkanBackend::new().unwrap();
+        let event = unsafe {
+            backend
+                .shared
+                .device
+                .create_event(&vk::EventCreateInfo::default(), None)
+        }
+        .unwrap();
+        let experts = 256;
+        let tape = backend
+            .alloc(experts * 3 * 8, BufferUsage::Staging)
+            .unwrap();
+        let control = backend
+            .alloc(RESIDENT_CONTROL_BYTES, BufferUsage::Readback)
+            .unwrap();
+        let journal = backend
+            .alloc(RESIDENT_JOURNAL_BYTES, BufferUsage::Readback)
+            .unwrap();
+        for rows in [1, 2, 4, infr_core::backend::MAX_DECODE_ROWS] {
+            let used = 16;
+            let count = rows * used;
+            let ids = backend
+                .alloc((count + rows * 2) * 4, BufferUsage::Readback)
+                .unwrap();
+            for missing in [false, true] {
+                let routed: Vec<u32> = (0..count as u32).collect();
+                backend
+                    .upload(ids.as_ref(), bytemuck::cast_slice(&routed))
+                    .unwrap();
+                let mut addresses = vec![1u64; experts * 3];
+                if missing {
+                    addresses[count - 1] = 0;
+                }
+                backend
+                    .upload(tape.as_ref(), bytemuck::cast_slice(&addresses))
+                    .unwrap();
+                let rec = backend.recorder().unwrap();
+                rec.gpu_resident_check(
+                    control.as_ref(),
+                    tape.as_ref(),
+                    control.as_ref(),
+                    journal.as_ref(),
+                    [0; 6],
+                );
+                rec.gpu_resident_hit_check(
+                    ids.as_ref(),
+                    tape.as_ref(),
+                    control.as_ref(),
+                    journal.as_ref(),
+                    [
+                        count as u32,
+                        experts as u32,
+                        0,
+                        experts as u32,
+                        (experts * 2) as u32,
+                        0,
+                        used as u32,
+                        0,
+                    ],
+                    event,
+                );
+                rec.finish().unwrap();
+                let mut words = vec![0u32; RESIDENT_JOURNAL_WORDS];
+                backend
+                    .download(journal.as_ref(), bytemuck::cast_slice_mut(&mut words))
+                    .unwrap();
+                assert_eq!(&words[..count], routed.as_slice());
+                for row in 0..rows {
+                    let expected = if missing && row == rows - 1 {
+                        0x7fff
+                    } else {
+                        0xffff
+                    };
+                    assert_eq!(
+                        words[RESIDENT_JOURNAL_MASK_WORD + row],
+                        expected,
+                        "rows={rows} row={row}"
+                    );
+                }
+                assert_eq!(
+                    words[RESIDENT_JOURNAL_STATUS_WORD],
+                    if missing { 2 } else { 1 }
+                );
+                unsafe { backend.shared.device.reset_event(event) }.unwrap();
+            }
+        }
+        unsafe {
+            backend.shared.device.destroy_event(event, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn gpu_resident_conditions_preserve_paused_state() {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.kernels.vulkan.decode_gpu_resident = true;
+        let backend = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+        assert!(
+            backend.shared.conditional_rendering.is_some(),
+            "conditional rendering required"
+        );
+        let control = backend.alloc(16, BufferUsage::Readback).unwrap();
+        let journal = backend
+            .alloc(4 * RESIDENT_JOURNAL_BYTES, BufferUsage::Readback)
+            .unwrap();
+        let tape = backend.alloc(3 * 16 * 8, BufferUsage::Staging).unwrap();
+        let source = backend.alloc(4, BufferUsage::Staging).unwrap();
+        backend
+            .upload(source.as_ref(), bytemuck::bytes_of(&17u32))
+            .unwrap();
+        let increment = backend.alloc(4, BufferUsage::Staging).unwrap();
+        backend
+            .upload(increment.as_ref(), bytemuck::bytes_of(&1f32))
+            .unwrap();
+        for rows in [1, 2, 4, infr_core::backend::MAX_DECODE_ROWS] {
+            for missing_at in [None, Some(0), Some(1), Some(3)] {
+                for missing_role in 0..3 {
+                    let outputs: Vec<_> = (0..4)
+                        .map(|_| backend.alloc(4, BufferUsage::Readback).unwrap())
+                        .collect();
+                    let fronts: Vec<_> = (0..4)
+                        .map(|_| backend.alloc(4, BufferUsage::Readback).unwrap())
+                        .collect();
+                    let cleared: Vec<_> = (0..4)
+                        .map(|_| backend.alloc(4, BufferUsage::Readback).unwrap())
+                        .collect();
+                    let routed: Vec<_> = (0..4)
+                        .map(|_| backend.alloc(rows * 3 * 4, BufferUsage::Staging).unwrap())
+                        .collect();
+                    let mut addresses = vec![1u64; 48];
+                    if let Some(stage) = missing_at {
+                        addresses[missing_role * 16 + stage] = 0;
+                    }
+                    backend
+                        .upload(tape.as_ref(), bytemuck::cast_slice(&addresses))
+                        .unwrap();
+                    for stage in 0..4 {
+                        for buffer in [&outputs[stage], &cleared[stage]] {
+                            backend
+                                .upload(buffer.as_ref(), bytemuck::bytes_of(&99u32))
+                                .unwrap();
+                        }
+                        backend
+                            .upload(fronts[stage].as_ref(), bytemuck::bytes_of(&99f32))
+                            .unwrap();
+                        let ids = vec![stage as u32; rows * 3];
+                        backend
+                            .upload(routed[stage].as_ref(), bytemuck::cast_slice(&ids))
+                            .unwrap();
+                    }
+                    let rec = backend.recorder().unwrap();
+                    rec.gpu_resident_check(
+                        control.as_ref(),
+                        tape.as_ref(),
+                        control.as_ref(),
+                        journal.as_ref(),
+                        [0; 6],
+                    );
+                    rec.begin_conditional(control.as_ref());
+                    for stage in 0..4 {
+                        // Frontend runs up to and including the missed router, but no later state write.
+                        rec.add(
+                            fronts[stage].as_ref(),
+                            increment.as_ref(),
+                            fronts[stage].as_ref(),
+                            1,
+                        );
+                        rec.end_conditional();
+                        rec.gpu_resident_check(
+                            routed[stage].as_ref(),
+                            tape.as_ref(),
+                            control.as_ref(),
+                            journal.as_ref(),
+                            [(rows * 3) as u32, 16, 0, 16, 32, stage as u32],
+                        );
+                        rec.begin_conditional(control.as_ref());
+                        rec.copy(source.as_ref(), 0, outputs[stage].as_ref(), 0, 4);
+                        rec.zero(cleared[stage].as_ref(), 1);
+                    }
+                    rec.finish().unwrap();
+                    let mut status = [0u32; 4];
+                    backend
+                        .download(control.as_ref(), bytemuck::cast_slice_mut(&mut status))
+                        .unwrap();
+                    assert_eq!(
+                        status,
+                        missing_at.map_or([1, u32::MAX, 4, 0], |stage| [
+                            0,
+                            stage as u32,
+                            stage as u32 + 1,
+                            0
+                        ])
+                    );
+                    for stage in 0..4 {
+                        let hit = missing_at.is_none_or(|miss| stage < miss);
+                        let front = missing_at.is_none_or(|miss| stage <= miss);
+                        for (buffer, expected) in [
+                            (&outputs[stage], if hit { 17 } else { 99 }),
+                            (
+                                &fronts[stage],
+                                if front {
+                                    100f32.to_bits()
+                                } else {
+                                    99f32.to_bits()
+                                },
+                            ),
+                            (&cleared[stage], if hit { 0 } else { 99 }),
+                        ] {
+                            let mut actual = [0u32];
+                            backend
+                                .download(buffer.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                                .unwrap();
+                            assert_eq!(
+                                actual[0], expected,
+                                "rows={rows} miss={missing_at:?} role={missing_role} stage={stage}"
+                            );
+                        }
+                    }
+                    if let Some(missed) = missing_at {
+                        addresses.fill(1);
+                        backend
+                            .upload(tape.as_ref(), bytemuck::cast_slice(&addresses))
+                            .unwrap();
+                        let resumed = backend.recorder().unwrap();
+                        resumed.seed_barrier();
+                        resumed.gpu_resident_check(
+                            control.as_ref(),
+                            tape.as_ref(),
+                            control.as_ref(),
+                            journal.as_ref(),
+                            [0; 6],
+                        );
+                        resumed.begin_conditional(control.as_ref());
+                        for stage in missed..4 {
+                            // Resume at the missed FFN, not at its already-executed frontend.
+                            if stage > missed {
+                                resumed.add(
+                                    fronts[stage].as_ref(),
+                                    increment.as_ref(),
+                                    fronts[stage].as_ref(),
+                                    1,
+                                );
+                            }
+                            resumed.copy(source.as_ref(), 0, outputs[stage].as_ref(), 0, 4);
+                            resumed.zero(cleared[stage].as_ref(), 1);
+                        }
+                        resumed.finish().unwrap();
+                        for front in fronts.iter().take(4) {
+                            let mut actual = [0f32];
+                            backend
+                                .download(front.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                                .unwrap();
+                            assert_eq!(actual[0], 100., "frontend must execute exactly once");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an idle Vulkan GPU; reports mechanism timings, not model throughput"]
+    fn gpu_resident_handoff_microbenchmark() {
+        let mut cfg = infr_core::config::Config::default();
+        cfg.kernels.vulkan.decode_gpu_resident = true;
+        let backend = VulkanBackend::new_with(std::sync::Arc::new(cfg)).unwrap();
+        assert!(backend.shared.conditional_rendering.is_some());
+        let device = &backend.shared.device;
+        let query = unsafe {
+            device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .unwrap();
+        let control = backend.alloc(16, BufferUsage::Readback).unwrap();
+        let journal = backend
+            .alloc(RESIDENT_JOURNAL_BYTES, BufferUsage::Readback)
+            .unwrap();
+        let tape = backend.alloc(512 * 3 * 8, BufferUsage::Staging).unwrap();
+        // One routed triplet: IQ2_S gate/up plus IQ4_NL down, ne=2560, nff=640.
+        let expert_bytes = 2 * (2560 * 640 / 256 * 82) + 2560 * 640 / 32 * 18;
+        let host_bytes = vec![0x3fu8; expert_bytes];
+        let host: std::sync::Arc<dyn Buffer> = std::sync::Arc::from(
+            backend
+                .alloc(expert_bytes, BufferUsage::HostWeights)
+                .unwrap(),
+        );
+        backend.upload(host.as_ref(), &host_bytes).unwrap();
+        let (expert, _) = backend.alloc_mapped_arena_bda(expert_bytes).unwrap();
+        let expert: std::sync::Arc<dyn Buffer> = std::sync::Arc::from(expert);
+        let dma_host: std::sync::Arc<dyn Buffer> = std::sync::Arc::from(
+            backend
+                .alloc(expert_bytes, BufferUsage::HostWeights)
+                .unwrap(),
+        );
+        backend.upload(dma_host.as_ref(), &host_bytes).unwrap();
+        for source in [&host, &dma_host] {
+            let crate::Backing::Pooled(allocation) = &as_vk_buf(source.as_ref()).unwrap().backing
+            else {
+                panic!("microbenchmark source must be allocator-owned host RAM")
+            };
+            let flags = allocation.memory_properties();
+            assert!(
+                !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                "expert source must be RAM, not ReBAR VRAM: {flags:?}"
+            );
+            println!("HANDOFF_SOURCE memory={flags:?} bytes={expert_bytes}");
+        }
+        let dummy = backend.alloc(4, BufferUsage::Staging).unwrap();
+        let timestamp = |rec: &Recorder<'_>, index, stage| unsafe {
+            device.cmd_write_timestamp(rec.cmd, stage, query, index);
+        };
+        let ordering = |rec: &Recorder<'_>| unsafe {
+            device.cmd_pipeline_barrier(
+                rec.cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+                &[],
+                &[],
+            );
+        };
+        for rows in [1, 2] {
+            let input = backend
+                .alloc(rows * 2560 * 4, BufferUsage::Activations)
+                .unwrap();
+            backend
+                .upload(
+                    input.as_ref(),
+                    bytemuck::cast_slice(&vec![1f32; rows * 2560]),
+                )
+                .unwrap();
+            let weight = backend.alloc(512 * 2560 * 4, BufferUsage::Weights).unwrap();
+            let mut weights = vec![0f32; 512 * 2560];
+            for e in 0..512 {
+                weights[e * 2560] = (512 - e) as f32;
+            }
+            backend
+                .upload(weight.as_ref(), bytemuck::cast_slice(&weights))
+                .unwrap();
+            let logits = backend
+                .alloc(rows * 512 * 4, BufferUsage::Activations)
+                .unwrap();
+            let ids = backend.alloc(rows * 10 * 4, BufferUsage::Readback).unwrap();
+            let wts = backend
+                .alloc(rows * 10 * 4, BufferUsage::Activations)
+                .unwrap();
+            let output = backend
+                .alloc(rows * 512 * 4, BufferUsage::Activations)
+                .unwrap();
+            let router = |rec: &Recorder<'_>| {
+                rec.linear_f32(
+                    weight.as_ref(),
+                    input.as_ref(),
+                    logits.as_ref(),
+                    rows,
+                    2560,
+                    512,
+                );
+                rec.moe_topk(
+                    logits.as_ref(),
+                    ids.as_ref(),
+                    wts.as_ref(),
+                    dummy.as_ref(),
+                    rows,
+                    512,
+                    10,
+                    1.,
+                    0,
+                    true,
+                    false,
+                    0,
+                    0,
+                    dummy.as_ref(),
+                    false,
+                );
+            };
+            let mut cases = vec![
+                "cpu_hit",
+                "gpu_hit",
+                "gpu_miss_push",
+                "gpu_miss_dma",
+                "gpu_miss_dedicated",
+            ];
+            if std::env::var_os("MOE4ALL_HANDOFF_REVERSE").is_some() {
+                cases.reverse();
+            }
+            for case in cases {
+                if case == "gpu_miss_dedicated" && backend.shared.dedicated_transfer.is_none() {
+                    continue;
+                }
+                let mut gaps = Vec::new();
+                let mut totals = Vec::new();
+                let mut host_prepare = Vec::new();
+                for sample in 0..112 {
+                    let missing = case.starts_with("gpu_miss");
+                    if missing {
+                        let ptr = as_vk_buf(expert.as_ref()).unwrap().mapped_ptr().unwrap();
+                        crate::copy_to_mapped(&[0u8; 4], unsafe { ptr.add(expert_bytes - 4) });
+                    }
+                    let mut addresses = vec![1u64; 1536];
+                    if missing {
+                        addresses[0] = 0;
+                    }
+                    backend
+                        .upload(tape.as_ref(), bytemuck::cast_slice(&addresses))
+                        .unwrap();
+                    let start = std::time::Instant::now();
+                    let rec = backend.recorder().unwrap();
+                    unsafe {
+                        device.cmd_reset_query_pool(rec.cmd, query, 0, 2);
+                    }
+                    rec.gpu_resident_check(
+                        control.as_ref(),
+                        tape.as_ref(),
+                        control.as_ref(),
+                        journal.as_ref(),
+                        [0; 6],
+                    );
+                    router(&rec);
+                    timestamp(&rec, 0, vk::PipelineStageFlags::BOTTOM_OF_PIPE);
+                    let rec = if case == "cpu_hit" {
+                        rec.publish_host_reads();
+                        rec.finish().unwrap();
+                        let mut routed = vec![0u32; rows * 10];
+                        backend
+                            .download(ids.as_ref(), bytemuck::cast_slice_mut(&mut routed))
+                            .unwrap();
+                        assert!(
+                            routed
+                                .iter()
+                                .all(|&id| (0..3)
+                                    .all(|role| addresses[role * 512 + id as usize] != 0))
+                        );
+                        let resumed = backend.recorder().unwrap();
+                        resumed.seed_barrier();
+                        resumed
+                    } else {
+                        rec.gpu_resident_check(
+                            ids.as_ref(),
+                            tape.as_ref(),
+                            control.as_ref(),
+                            journal.as_ref(),
+                            [(rows * 10) as u32, 512, 0, 512, 1024, 0],
+                        );
+                        if missing {
+                            rec.publish_host_reads();
+                            rec.finish().unwrap();
+                            let mut status = [0u32; 4];
+                            backend
+                                .download(control.as_ref(), bytemuck::cast_slice_mut(&mut status))
+                                .unwrap();
+                            assert_eq!(status, [0, 0, 1, 0]);
+                            let prepare = std::time::Instant::now();
+                            let resumed = backend.recorder().unwrap();
+                            resumed.seed_barrier();
+                            if case == "gpu_miss_push" {
+                                crate::copy_to_mapped(
+                                    &host_bytes,
+                                    as_vk_buf(expert.as_ref()).unwrap().mapped_ptr().unwrap(),
+                                );
+                                resumed.arena_stream_barrier();
+                            } else if case == "gpu_miss_dedicated" {
+                                assert!(resumed
+                                    .submit_dedicated_transfer(&[
+                                        crate::transfer::TransferCopyBatch {
+                                            src: std::sync::Arc::clone(&dma_host),
+                                            dst: std::sync::Arc::clone(&expert),
+                                            regions: vec![
+                                                vk::BufferCopy::default().size(expert_bytes as u64)
+                                            ],
+                                        }
+                                    ])
+                                    .unwrap());
+                            } else {
+                                resumed.copy(host.as_ref(), 0, expert.as_ref(), 0, expert_bytes);
+                            }
+                            addresses[0] = 1;
+                            backend
+                                .upload(tape.as_ref(), bytemuck::cast_slice(&addresses))
+                                .unwrap();
+                            if sample >= 16 {
+                                host_prepare.push(prepare.elapsed().as_secs_f64() * 1e6);
+                            }
+                            resumed.gpu_resident_check(
+                                control.as_ref(),
+                                tape.as_ref(),
+                                control.as_ref(),
+                                journal.as_ref(),
+                                [0; 6],
+                            );
+                            resumed.gpu_resident_check(
+                                ids.as_ref(),
+                                tape.as_ref(),
+                                control.as_ref(),
+                                journal.as_ref(),
+                                [(rows * 10) as u32, 512, 0, 512, 1024, 0],
+                            );
+                            resumed
+                        } else {
+                            rec
+                        }
+                    };
+                    if case != "cpu_hit" {
+                        rec.begin_conditional(control.as_ref());
+                    }
+                    ordering(&rec);
+                    timestamp(&rec, 1, vk::PipelineStageFlags::TOP_OF_PIPE);
+                    // Identical representative downstream compute, outside the handoff interval.
+                    rec.linear_f32(
+                        weight.as_ref(),
+                        input.as_ref(),
+                        output.as_ref(),
+                        rows,
+                        2560,
+                        512,
+                    );
+                    rec.finish().unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                    let mut stamps = [0u64; 2];
+                    unsafe {
+                        device.get_query_pool_results(
+                            query,
+                            0,
+                            &mut stamps,
+                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                        )
+                    }
+                    .unwrap();
+                    if sample >= 16 {
+                        gaps.push(
+                            stamps[1].wrapping_sub(stamps[0]) as f64
+                                * backend.shared.submit_timestamp_period_ns as f64
+                                / 1000.,
+                        );
+                        totals.push(elapsed);
+                    }
+                    if missing {
+                        let mut head = [0u8; 4];
+                        backend
+                            .download_range(expert.as_ref(), expert_bytes - 4, &mut head)
+                            .unwrap();
+                        assert_eq!(head, [0x3f; 4]);
+                    }
+                }
+                println!("HANDOFF_SAMPLES {{\"rows\":{rows},\"case\":\"{case}\",\"gap_us\":{gaps:?},\"wall_us\":{totals:?},\"host_prepare_us\":{host_prepare:?}}}");
+                for values in [&mut gaps, &mut totals, &mut host_prepare] {
+                    values.sort_by(f64::total_cmp);
+                }
+                println!("HANDOFF rows={rows} case={case} samples=96 gap_p50_us={:.3} gap_p90_us={:.3} wall_p50_us={:.3} host_prepare_p50_us={:.3} expert_bytes={expert_bytes}",
+                    gaps[48], gaps[86], totals[48], host_prepare.get(48).copied().unwrap_or(0.));
+            }
+        }
+        unsafe {
+            device.destroy_query_pool(query, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn masked_silu_preserves_inactive_slots_and_matches_dense() {
+        let be_ = VulkanBackend::new().unwrap();
+        for width in [64, 640] {
+            let n = 32 * width;
+            let gate: Vec<_> = (0..n).map(|i| (i % 113) as f32 * 0.1 - 5.6).collect();
+            let up: Vec<_> = (0..n).map(|i| (i % 43) as f32 * 0.05 - 1.0).collect();
+            let g = be_.alloc(n * 4, BufferUsage::Staging).unwrap();
+            let u = be_.alloc(n * 4, BufferUsage::Staging).unwrap();
+            let y = be_.alloc(n * 4, BufferUsage::Readback).unwrap();
+            let dense = be_.alloc(n * 4, BufferUsage::Readback).unwrap();
+            be_.upload(g.as_ref(), bytemuck::cast_slice(&gate)).unwrap();
+            be_.upload(u.as_ref(), bytemuck::cast_slice(&up)).unwrap();
+            for clamp in [None, Some(0.5)] {
+                let rec = be_.recorder().unwrap();
+                rec.silu_mul(g.as_ref(), u.as_ref(), dense.as_ref(), n, clamp);
+                rec.finish().unwrap();
+                let mut expected = vec![0.0f32; n];
+                be_.download(dense.as_ref(), bytemuck::cast_slice_mut(&mut expected))
+                    .unwrap();
+                let masks = [0, 1, 1 << 31, u32::MAX, 0xaaaaaaaa, 0x7ff & !(1 << 5)];
+                for mask in masks {
+                    let mut actual = vec![-999.0f32; n];
+                    be_.upload(y.as_ref(), bytemuck::cast_slice(&actual))
+                        .unwrap();
+                    let rec = be_.recorder().unwrap();
+                    rec.silu_mul_masked(g.as_ref(), u.as_ref(), y.as_ref(), width, mask, clamp);
+                    rec.finish().unwrap();
+                    be_.download(y.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                        .unwrap();
+                    for i in 0..n {
+                        assert_eq!(
+                            actual[i].to_bits(),
+                            if mask & (1 << (i / width)) == 0 {
+                                (-999.0f32).to_bits()
+                            } else {
+                                expected[i].to_bits()
+                            },
+                            "width={width} mask={mask:x} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn deferred_cpu_miss_host_callback_error_still_drains_gpu_copy() {
+        let be_ = VulkanBackend::new().unwrap();
+        for panic in [false, true] {
+            let src = be_.alloc(4096, BufferUsage::Staging).unwrap();
+            let dst = be_.alloc(4096, BufferUsage::Activations).unwrap();
+            let expected = vec![0x39; 4096];
+            be_.upload(src.as_ref(), &expected).unwrap();
+            let rec = be_.recorder().unwrap();
+            rec.copy(src.as_ref(), 0, dst.as_ref(), 0, 4096);
+            assert!(rec
+                .finish_after_submit(|| {
+                    if panic {
+                        panic!("test post-submit panic");
+                    }
+                    Err(be("test post-submit failure"))
+                })
+                .is_err());
+            let mut actual = vec![0; 4096];
+            be_.download(dst.as_ref(), &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn splitk_reduce_uses_logical_output_and_padded_partial_stride() {
@@ -13577,7 +20437,7 @@ mod tests {
         .unwrap();
         let args = be.alloc(16, BufferUsage::Activations).unwrap();
         let rec = be.recorder().unwrap();
-        rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, win);
+        rec.attn_live_prologue(params.as_ref(), args.as_ref(), nh, chunk, 512, win);
         rec.attention_kv_split_dynac(
             bq.as_ref(),
             bk.as_ref(),
@@ -13596,6 +20456,7 @@ mod tests {
             scale,
             win,
             false, // f16 KV cache
+            false, // fused GQA4 grid
             0,     // cap (unused for f16)
         );
         rec.finish().unwrap();
@@ -13690,7 +20551,7 @@ mod tests {
         const HEADS: usize = 4;
         const TOP: usize = 512;
 
-        let be = VulkanBackend::new().unwrap();
+        let be = be_with(|vk| vk.qsa_prefill_gqa = 12);
         let _pool = be.init_unified_vram(224 * MIB).unwrap();
         let kv_len = SEGMENT_ROWS + 6;
         let blocks = kv_len / RATIO;
@@ -13972,7 +20833,7 @@ mod tests {
         const N_HEAD: usize = 24;
         const N_KV: usize = 2;
         const ROW_ELEMS: usize = N_KV * ATTN_HD;
-        const CROSS_ROWS: usize = 8;
+        const CROSS_ROWS: usize = 17;
         const SELECTED: usize = 2;
         let kv_segment_elements = SEGMENT_ROWS * ROW_ELEMS;
         let kv_segment_bytes = (kv_segment_elements / 32 * 34).next_multiple_of(4);
@@ -14099,7 +20960,9 @@ mod tests {
             0,
             Some(kv_shift),
         );
-        let qsa_kv_len = (SEGMENT_ROWS + RATIO) as u32;
+        // Include a nine-token causal tail so the GQA12 path crosses both the physical 32K
+        // boundary and its sixteen-key LDS tile boundary in the same dispatch.
+        let qsa_kv_len = (SEGMENT_ROWS + RATIO + 9) as u32;
         rec.qsa_attention_batch(
             attn_q.as_ref(),
             k_flat.as_ref(),
@@ -14167,10 +21030,255 @@ mod tests {
         }
         let flat_attention = download_f32(&be, attn_flat.as_ref(), N_HEAD * ATTN_HD);
         let segmented_attention = download_f32(&be, attn_segmented.as_ref(), N_HEAD * ATTN_HD);
-        assert_eq!(
-            segmented_attention, flat_attention,
-            "segmented Q8 QSA attention differs across 32K"
+        let attention_err = segmented_attention
+            .iter()
+            .zip(&flat_attention)
+            .map(|(segmented, flat)| (segmented - flat).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            attention_err <= 3e-4,
+            "segmented LDS-GQA12 QSA attention differs across 32K: {attention_err:e}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn q8_dynamic_store_matches_static_offset_for_f32_and_f16() {
+        let Ok(be) = VulkanBackend::new() else {
+            return;
+        };
+        const ROW_ELEMS: usize = 512;
+        const ROWS: usize = 8;
+        const POS: usize = 5;
+        let cap = ROWS * ROW_ELEMS;
+        let cache_bytes = (cap / 32 * 34).next_multiple_of(4);
+        let values: Vec<f32> = (0..ROW_ELEMS)
+            .map(|i| ((i * 37 + 11) % 251) as f32 / 73.0 - 1.7)
+            .collect();
+        let params = be.alloc(8, BufferUsage::Staging).unwrap();
+        be.upload(
+            params.as_ref(),
+            bytemuck::cast_slice(&[POS as u32, (POS + 1) as u32]),
+        )
+        .unwrap();
+
+        for src_f16 in [false, true] {
+            let src = if src_f16 {
+                upf16(&be, &values)
+            } else {
+                upf32(&be, &values)
+            };
+            let static_cache = be.alloc(cache_bytes, BufferUsage::KvCache).unwrap();
+            let dynamic_cache = be.alloc(cache_bytes, BufferUsage::KvCache).unwrap();
+            let zeroes = vec![0u8; cache_bytes];
+            be.upload(static_cache.as_ref(), &zeroes).unwrap();
+            be.upload(dynamic_cache.as_ref(), &zeroes).unwrap();
+
+            let rec = be.recorder().unwrap();
+            rec.store_q8(
+                src.as_ref(),
+                static_cache.as_ref(),
+                ROW_ELEMS,
+                POS * ROW_ELEMS,
+                cap,
+                src_f16,
+                0,
+            );
+            rec.store_q8_dyn(
+                src.as_ref(),
+                params.as_ref(),
+                dynamic_cache.as_ref(),
+                ROW_ELEMS,
+                cap,
+                src_f16,
+            );
+            rec.finish().unwrap();
+
+            let mut static_bytes = vec![0u8; cache_bytes];
+            let mut dynamic_bytes = vec![0u8; cache_bytes];
+            be.download(static_cache.as_ref(), &mut static_bytes)
+                .unwrap();
+            be.download(dynamic_cache.as_ref(), &mut dynamic_bytes)
+                .unwrap();
+            assert_eq!(
+                dynamic_bytes, static_bytes,
+                "dynamic Q8 store diverged from static offset (src_f16={src_f16})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan GPU"]
+    fn qsa_scan_default_uses_the_actual_parallel_workspace() {
+        let be = VulkanBackend::new().expect("QSA automatic scan probe needs Vulkan");
+        assert!(be.cfg().kernels.vulkan.qsa_topk_scan.is_none());
+        assert!(!be.use_qsa_topk_scan(1, 512, false));
+        let zero = |bytes: usize| {
+            let buffer = be.alloc(bytes, BufferUsage::Activations).unwrap();
+            be.upload(buffer.as_ref(), &vec![0u8; bytes]).unwrap();
+            buffer
+        };
+        let q = zero(8 * 2);
+        let norm = be.alloc(8 * 4, BufferUsage::Weights).unwrap();
+        be.upload(norm.as_ref(), bytemuck::cast_slice(&[1.0f32; 8]))
+            .unwrap();
+        let work = zero(QSA_TOPK_PARALLEL_WORK_BYTES);
+        for blocks in [4095usize, 4096] {
+            let raw = zero(blocks * 8 * 8 * 2);
+            let compressed = zero(blocks * 8 * 4);
+            let scores = zero(blocks * 4);
+            let output = be.alloc(512 * 4, BufferUsage::Readback).unwrap();
+            let rec = be.recorder().unwrap();
+            rec.qsa_indexer(
+                q.as_ref(),
+                raw.as_ref(),
+                compressed.as_ref(),
+                norm.as_ref(),
+                scores.as_ref(),
+                (blocks == 4096).then_some(work.as_ref()),
+                output.as_ref(),
+                1,
+                (blocks * 8) as u32,
+                blocks as u32,
+                1,
+                8,
+                512,
+                8,
+                8,
+                10_000.0,
+                1e-6,
+                1.0,
+                None,
+                None,
+            );
+            rec.finish().unwrap();
+            let mut got = vec![0u32; 512];
+            be.download(output.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                .unwrap();
+            assert_eq!(got, (0..512u32).collect::<Vec<_>>());
+        }
+        let names = be.built_kernel_names();
+        let single = if be.cfg().kernels.vulkan.qsa_topk_ordered && be.prefers_qsa_topk_ordered() {
+            "qsa_indexer_topk_ordered"
+        } else {
+            "qsa_indexer_topk"
+        };
+        assert!(names.contains(&single));
+        let select = if be.use_qsa_topk_scan(1, 512, true) {
+            "qsa_indexer_topk_select_scan"
+        } else {
+            "qsa_indexer_topk_select"
+        };
+        assert!(
+            names.contains(&select),
+            "missing automatic selection {select}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan GPU"]
+    fn qsa_topk_prefix_scan_matches_original_and_host_order() {
+        let Ok(be) = VulkanBackend::new() else {
+            panic!("QSA scan probe needs a Vulkan GPU");
+        };
+        let mut cases = 0;
+        for blocks in [512usize, 513, 4095, 4096, 18750, 65536] {
+            for rows in [1usize, 3] {
+                for top in [1usize, 511, 512] {
+                    for kind in 0..3usize {
+                        let kv_len = blocks * 8 + kind;
+                        let scores: Vec<f32> = (0..blocks * rows)
+                            .map(|i| match kind {
+                                0 => 0.25,
+                                1 => {
+                                    (((i as u32).wrapping_mul(1664525).wrapping_add(1013904223)
+                                        >> 8)
+                                        % 8192) as f32
+                                        / 512.0
+                                        - 8.0
+                                }
+                                _ => match i % 8 {
+                                    0 => -0.0,
+                                    1 => 0.0,
+                                    2 => f32::NEG_INFINITY,
+                                    3 => f32::INFINITY,
+                                    4 => -f32::NAN,
+                                    5 => f32::NAN,
+                                    _ => (i % 13) as f32 * 0.01,
+                                },
+                            })
+                            .collect();
+                        let sb = be
+                            .alloc(scores.len() * 4, BufferUsage::Activations)
+                            .unwrap();
+                        be.upload(sb.as_ref(), bytemuck::cast_slice(&scores))
+                            .unwrap();
+                        let work = be
+                            .alloc(QSA_TOPK_PARALLEL_WORK_BYTES, BufferUsage::Activations)
+                            .unwrap();
+                        for parallel in [false, true] {
+                            if parallel && (rows != 1 || blocks <= top) {
+                                continue;
+                            }
+                            let mut expected = vec![0xa5a5a5a5u32; rows * top + 8];
+                            for row in 0..rows {
+                                let visible = (kv_len - rows + row + 1) / 8;
+                                let mut indices: Vec<usize> = (0..visible).collect();
+                                indices.sort_unstable_by(|&a, &b| {
+                                    scores[row * blocks + b]
+                                        .total_cmp(&scores[row * blocks + a])
+                                        .then_with(|| a.cmp(&b))
+                                });
+                                indices.truncate(top);
+                                indices.sort_unstable();
+                                for (slot, value) in indices.iter().enumerate() {
+                                    expected[4 + row * top + slot] = *value as u32;
+                                }
+                            }
+                            for scan in [false, true] {
+                                let output =
+                                    be.alloc(expected.len() * 4, BufferUsage::Readback).unwrap();
+                                be.upload(
+                                    output.as_ref(),
+                                    bytemuck::cast_slice(&vec![0xa5a5a5a5u32; expected.len()]),
+                                )
+                                .unwrap();
+                                let rec = be.recorder().unwrap();
+                                rec.qsa_indexer_topk(
+                                    sb.as_ref(),
+                                    parallel.then_some(work.as_ref()),
+                                    output.as_ref(),
+                                    blocks as u32,
+                                    top as u32,
+                                    rows as u32,
+                                    kv_len as u32,
+                                    8,
+                                    16,
+                                    scan,
+                                );
+                                rec.finish().unwrap();
+                                let mut got = vec![0u32; expected.len()];
+                                be.download(output.as_ref(), bytemuck::cast_slice_mut(&mut got))
+                                    .unwrap();
+                                assert_eq!(got, expected, "blocks={blocks} rows={rows} top={top} kind={kind} parallel={parallel} scan={scan}");
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for name in [
+            "qsa_indexer_topk_scan",
+            "qsa_indexer_topk_select_scan",
+            "qsa_indexer_topk_collect_scan",
+        ] {
+            assert!(
+                be.built_kernel_names().contains(&name),
+                "missing actual scan kernel {name}"
+            );
+        }
+        eprintln!("QSA integer prefix exact cases={cases} (two GPU paths each, host ordered oracle, guarded offsets)");
     }
 
     /// A cached multi-token continuation must be causal: every row must match a scalar forward at
@@ -14785,6 +21893,7 @@ mod tests {
                 nkv,
                 pos_offset,
                 false,
+                true,
                 None,
             );
         } else {
@@ -15727,6 +22836,260 @@ mod tests {
         assert!(e < 2e-2, "native_gemm_mmq_q6k mismatch: {e}"); // int8 activation quant tolerance
     }
 
+    #[test]
+    #[ignore = "requires a Vulkan GPU; IQ grid/bounds/grouping parity and probe"]
+    fn iq2s_shared_grid_grouping_probe() {
+        use infr_core::backend::{Backend, BufferUsage};
+        let mut references = std::collections::HashMap::new();
+        for dtype in [infr_core::DType::Iq2S, infr_core::DType::Iq3S] {
+            for (buffer_grid, nr) in [false, true]
+                .into_iter()
+                .flat_map(|buffer| [1u32, 2, 4, 8].map(move |nr| (buffer, nr)))
+            {
+                let mut cfg = infr_core::config::Config::default();
+                cfg.kernels.vulkan.gemv.id_grid_buffer_nr = Some(nr);
+                cfg.kernels.vulkan.gemv.id_grid_nr = nr;
+                cfg.kernels.vulkan.gemv.id_grid_buffer = Some(buffer_grid);
+                let be = VulkanBackend::new_on_with(1, std::sync::Arc::new(cfg)).unwrap();
+                for (k, n) in [(2560usize, 641usize), (768, 2561)] {
+                    for rows in [1usize, 2, 3] {
+                        for (with_shared, per_slot) in
+                            [false, true].into_iter().flat_map(|shared| {
+                                [false, true].map(move |per_slot| (shared, per_slot))
+                            })
+                        {
+                            // The ragged output also exercises the last grouped workgroup.
+                            let (experts, used) = (10usize, 10usize);
+                            let width = used + usize::from(with_shared);
+                            let weight_bytes =
+                                infr_testkit::synth_weight(dtype, k * n * experts, 456);
+                            let stride = infr_testkit::synth_weight(dtype, k * n, 456).len();
+                            let weight = be.upload_weight_bytes(&weight_bytes).unwrap();
+                            let shared = be
+                                .upload_weight_bytes(&infr_testkit::synth_weight(
+                                    infr_core::DType::Q8_0,
+                                    k * n,
+                                    457,
+                                ))
+                                .unwrap();
+                            let lut_words = (0..experts)
+                                .flat_map(|e| {
+                                    let address =
+                                        weight.device_addr().unwrap() + (e * stride) as u64;
+                                    [address as u32, (address >> 32) as u32]
+                                })
+                                .collect::<Vec<_>>();
+                            let mut ids = (0..rows)
+                                .flat_map(|r| {
+                                    (0..used).map(move |s| ((s + r * 3) % experts) as u32)
+                                })
+                                .collect::<Vec<_>>();
+                            for r in 0..rows {
+                                ids.push(((1u32 << width) - 1) & !(1 << (r + 2)));
+                            }
+                            let x = (0..rows * (if per_slot { width } else { 1 }) * k)
+                                .map(|i| (i as f32 * 0.031).sin() * 0.2)
+                                .collect::<Vec<_>>();
+                            let input = be.alloc(x.len() * 4, BufferUsage::Activations).unwrap();
+                            let lut = be
+                                .alloc(lut_words.len() * 4, BufferUsage::Activations)
+                                .unwrap();
+                            let ids_b = be.alloc(ids.len() * 4, BufferUsage::Activations).unwrap();
+                            let output = be
+                                .alloc(rows * width * n * 4, BufferUsage::Readback)
+                                .unwrap();
+                            be.upload(input.as_ref(), bytemuck::cast_slice(&x)).unwrap();
+                            be.upload(lut.as_ref(), bytemuck::cast_slice(&lut_words))
+                                .unwrap();
+                            be.upload(ids_b.as_ref(), bytemuck::cast_slice(&ids))
+                                .unwrap();
+                            be.upload(output.as_ref(), &vec![0; output.len_bytes()])
+                                .unwrap();
+                            let run = |reps| {
+                                let rec = be.recorder().unwrap();
+                                for _ in 0..reps {
+                                    if with_shared {
+                                        rec.linear_native_id_multi_paged_shared(
+                                            dtype,
+                                            weight.device_addr().unwrap(),
+                                            stride as u32,
+                                            lut.as_ref(),
+                                            ids_b.as_ref(),
+                                            used,
+                                            0,
+                                            shared.as_ref(),
+                                            input.as_ref(),
+                                            per_slot,
+                                            output.as_ref(),
+                                            k,
+                                            n,
+                                            rows,
+                                            0,
+                                            1,
+                                        );
+                                    } else {
+                                        rec.linear_native_id_multi_paged(
+                                            dtype,
+                                            weight.device_addr().unwrap(),
+                                            stride as u32,
+                                            lut.as_ref(),
+                                            ids_b.as_ref(),
+                                            used,
+                                            0,
+                                            input.as_ref(),
+                                            per_slot,
+                                            output.as_ref(),
+                                            k,
+                                            n,
+                                            rows,
+                                            0,
+                                            1,
+                                        );
+                                    }
+                                }
+                                let start = std::time::Instant::now();
+                                rec.finish().unwrap();
+                                start.elapsed().as_secs_f64() * 1e6 / reps as f64
+                            };
+                            run(1);
+                            if buffer_grid {
+                                let effective_nr = nr;
+                                let (expected, _) = if with_shared {
+                                    crate::gemm::native_idm_grid_buffer_shared_spv(
+                                        dtype,
+                                        effective_nr,
+                                    )
+                                    .unwrap()
+                                } else {
+                                    crate::gemm::native_idm_grid_buffer_paged_spv(
+                                        dtype,
+                                        effective_nr,
+                                    )
+                                    .unwrap()
+                                };
+                                assert!(
+                                    be.built_kernel_names().contains(&expected),
+                                    "grid probe took a fallback instead of {expected}"
+                                );
+                            }
+                            let mut values = vec![0u8; output.len_bytes()];
+                            be.download(output.as_ref(), &mut values).unwrap();
+                            if nr == 1 && !buffer_grid {
+                                references
+                                    .insert((dtype, k, n, rows, per_slot, with_shared), values);
+                            } else {
+                                assert_eq!(
+                            &values,
+                            &references[&(dtype, k, n, rows, per_slot, with_shared)],
+                                "{dtype:?} K={k}, N={n}, shared={with_shared}, buffer={buffer_grid}, nr={nr}, rows={rows}, per_slot={per_slot}"
+                        );
+                            }
+                            let measurements = (0..4).map(|_| run(64)).collect::<Vec<_>>();
+                            println!("{dtype:?} K={k}, N={n}, shared={with_shared}, buffer={buffer_grid}, nr={nr}, rows={rows}, per_slot={per_slot}, warm_us={measurements:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan1; exact Q8_0 Wave32 parity and timing"]
+    fn q8_wave32_matches_tree_bitwise() {
+        use infr_core::backend::{Backend, BufferUsage};
+
+        let be = VulkanBackend::new_on_with(
+            1,
+            std::sync::Arc::new(infr_core::config::Config::default()),
+        )
+        .unwrap();
+        for (case, (k, n)) in [
+            (320usize, 10240usize),
+            (2560usize, 6144usize),
+            (2560, 10240),
+            (6144, 2560),
+            (10240, 320),
+            (10240, 2560),
+            (12288, 2560),
+            (2560, 248320),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weight = be
+                .upload_weight_bytes(&infr_testkit::synth_weight(
+                    infr_core::DType::Q8_0,
+                    k * n,
+                    900 + case as u32,
+                ))
+                .unwrap();
+            let input_values = (0..k)
+                .map(|i| (i as f32 * 0.013).sin() * 0.2)
+                .collect::<Vec<_>>();
+            let input = be.alloc(k * 4, BufferUsage::Activations).unwrap();
+            let tree = be.alloc(n * 4, BufferUsage::Readback).unwrap();
+            let waves = (0..3)
+                .map(|_| be.alloc(n * 4, BufferUsage::Readback).unwrap())
+                .collect::<Vec<_>>();
+            be.upload(input.as_ref(), bytemuck::cast_slice(&input_values))
+                .unwrap();
+
+            let run = |nr: u32, reps: usize| {
+                let rec = be.recorder().unwrap();
+                for _ in 0..reps {
+                    if nr != 0 {
+                        rec.linear_native_q8_wave32_at(
+                            weight.device_addr().unwrap(),
+                            0,
+                            input.as_ref(),
+                            None,
+                            waves[nr.trailing_zeros() as usize].as_ref(),
+                            k,
+                            n,
+                            nr,
+                        );
+                    } else {
+                        rec.linear_native_at(
+                            infr_core::DType::Q8_0,
+                            weight.device_addr().unwrap(),
+                            0,
+                            input.as_ref(),
+                            tree.as_ref(),
+                            1,
+                            k,
+                            n,
+                        );
+                    }
+                }
+                let start = std::time::Instant::now();
+                rec.finish().unwrap();
+                start.elapsed().as_secs_f64() * 1e6 / reps as f64
+            };
+
+            run(0, 1);
+            for nr in [1, 2, 4] {
+                run(nr, 1);
+            }
+            let mut tree_bytes = vec![0u8; n * 4];
+            be.download(tree.as_ref(), &mut tree_bytes).unwrap();
+            for (nr, wave) in [1u32, 2, 4].into_iter().zip(&waves) {
+                let mut wave_bytes = vec![0u8; n * 4];
+                be.download(wave.as_ref(), &mut wave_bytes).unwrap();
+                assert_eq!(
+                    wave_bytes, tree_bytes,
+                    "Q8 Wave32 NR={nr} differs at K={k}, N={n}"
+                );
+            }
+
+            let tree_us = (0..4).map(|_| run(0, 64)).collect::<Vec<_>>();
+            let waves_us = [1u32, 2, 4]
+                .into_iter()
+                .map(|nr| (nr, (0..4).map(|_| run(nr, 64)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            println!("Q8 K={k}, N={n}, tree_us={tree_us:?}, waves_us={waves_us:?}");
+        }
+    }
+
     /// Q8_0 BN=64/BK=64 A_GLOBAL tile used by Qwen3.8's N=320 recurrent projections. The
     /// non-multiple-of-64 row count exercises padded rows without changing the logical N stride.
     #[test]
@@ -16234,53 +23597,131 @@ mod tests {
         );
     }
 
-    /// Exercise every wave in the 512-expert, top-10 sigmoid router shape used by Qwen3.5 MoE.
+    /// Exercise every lane in the 512-expert, top-10 fast router for both supported gates.
     #[test]
     #[ignore = "requires a Vulkan GPU"]
     fn moe_topk_512_experts_selects_exact_top10() {
-        let be = be_with(|_| {});
         let (n_tokens, n_expert, n_used) = (1usize, 512usize, 10usize);
         let logits: Vec<f32> = (0..n_expert).map(|i| i as f32 / 512.0).collect();
         let dummy = vec![0.0f32; n_expert];
-        let blog = upf32(&be, &logits);
-        let bdummy = upf32(&be, &dummy);
-        let bids = be
-            .alloc(n_tokens * n_used * 4, BufferUsage::Readback)
-            .unwrap();
-        let bwts = be
-            .alloc(n_tokens * n_used * 4, BufferUsage::Readback)
-            .unwrap();
-        let rec = be.recorder().unwrap();
-        rec.moe_topk(
-            blog.as_ref(),
-            bids.as_ref(),
-            bwts.as_ref(),
-            bdummy.as_ref(),
-            n_tokens,
-            n_expert,
-            n_used,
-            1.0,
-            1,    // sigmoid
-            true, // normalize selected weights
-            false,
-            0,
-            0,
-            bdummy.as_ref(),
-            false,
-        );
-        rec.finish().unwrap();
+        let run = |wave32: bool, gating: u32, reps: usize| {
+            let be = be_with(|cfg| cfg.moe_topk_sg = wave32);
+            let blog = upf32(&be, &logits);
+            let bdummy = upf32(&be, &dummy);
+            let bids = be
+                .alloc(n_tokens * n_used * 4, BufferUsage::Readback)
+                .unwrap();
+            let bwts = be
+                .alloc(n_tokens * n_used * 4, BufferUsage::Readback)
+                .unwrap();
+            let rec = be.recorder().unwrap();
+            for _ in 0..reps {
+                rec.moe_topk(
+                    blog.as_ref(),
+                    bids.as_ref(),
+                    bwts.as_ref(),
+                    bdummy.as_ref(),
+                    n_tokens,
+                    n_expert,
+                    n_used,
+                    1.0,
+                    gating,
+                    true, // normalize selected weights
+                    false,
+                    0,
+                    0,
+                    bdummy.as_ref(),
+                    false,
+                );
+            }
+            let start = std::time::Instant::now();
+            rec.finish().unwrap();
+            let us = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let mut idb = vec![0u8; n_tokens * n_used * 4];
+            be.download(bids.as_ref(), &mut idb).unwrap();
+            let mut wb = vec![0u8; n_tokens * n_used * 4];
+            be.download(bwts.as_ref(), &mut wb).unwrap();
+            (
+                bytemuck::cast_slice::<u8, u32>(&idb).to_vec(),
+                bytemuck::cast_slice::<u8, u32>(&wb).to_vec(),
+                us,
+            )
+        };
+        for gating in [0, 1] {
+            let (ids, weight_bits, fast_us) = run(true, gating, 256);
+            let (fallback_ids, fallback_weight_bits, generic_us) = run(false, gating, 256);
+            println!("moe top-k gating={gating}: wave32={fast_us:.3}us generic={generic_us:.3}us");
+            let expected: Vec<u32> = (502..512).rev().collect();
+            assert_eq!(ids, expected, "512-expert top-10 selection changed");
+            assert_eq!(ids, fallback_ids, "wave32 ids differ from generic router");
+            assert_eq!(
+                weight_bits, fallback_weight_bits,
+                "wave32 weights differ bitwise from generic router for gating={gating}"
+            );
+            let wts: &[f32] = bytemuck::cast_slice(&weight_bits);
+            assert!(wts.iter().all(|w| w.is_finite() && *w > 0.0));
+            assert!((wts.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        }
+    }
 
-        let mut idb = vec![0u8; n_tokens * n_used * 4];
-        be.download(bids.as_ref(), &mut idb).unwrap();
-        let ids: &[u32] = bytemuck::cast_slice(&idb);
-        let expected: Vec<u32> = (502..512).rev().collect();
-        assert_eq!(ids, expected, "512-expert top-10 selection changed");
-
-        let mut wb = vec![0u8; n_tokens * n_used * 4];
-        be.download(bwts.as_ref(), &mut wb).unwrap();
-        let wts: &[f32] = bytemuck::cast_slice(&wb);
-        assert!(wts.iter().all(|w| w.is_finite() && *w > 0.0));
-        assert!((wts.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn router_input_tap_preserves_routing_and_every_input_bit() {
+        let input_bits: Vec<u32> = (0..2560u32).map(|i| i.wrapping_mul(2654435761)).collect();
+        for wave32 in [false, true] {
+            let be = be_with(|cfg| cfg.moe_topk_sg = wave32);
+            let input = be.alloc(2560 * 4, BufferUsage::Activations).unwrap();
+            be.upload(input.as_ref(), bytemuck::cast_slice(&input_bits))
+                .unwrap();
+            let tap = be.alloc(2560 * 4, BufferUsage::Readback).unwrap();
+            let dummy = upf32(&be, &[0.0]);
+            for (n_expert, n_used) in [(512usize, 10usize), (512, 32), (129, 7), (1024, 10)] {
+                let logits: Vec<f32> = (0..n_expert)
+                    .map(|i| (i % 61) as f32 * 0.02 - 0.6)
+                    .collect();
+                let blog = upf32(&be, &logits);
+                for gating in 0..=2 {
+                    let mut routes = Vec::new();
+                    for enabled in [false, true] {
+                        let ids = be.alloc(n_used * 4, BufferUsage::Readback).unwrap();
+                        let weights = be.alloc(n_used * 4, BufferUsage::Readback).unwrap();
+                        let rec = be.recorder().unwrap();
+                        rec.moe_topk_with_tap(
+                            blog.as_ref(),
+                            ids.as_ref(),
+                            weights.as_ref(),
+                            dummy.as_ref(),
+                            1,
+                            n_expert,
+                            n_used,
+                            1.0,
+                            gating,
+                            true,
+                            false,
+                            0,
+                            0,
+                            dummy.as_ref(),
+                            false,
+                            enabled.then_some((input.as_ref(), tap.as_ref())),
+                        );
+                        rec.finish().unwrap();
+                        let mut id_bytes = vec![0u8; n_used * 4];
+                        let mut weight_bytes = vec![0u8; n_used * 4];
+                        be.download(ids.as_ref(), &mut id_bytes).unwrap();
+                        be.download(weights.as_ref(), &mut weight_bytes).unwrap();
+                        routes.push((id_bytes, weight_bytes));
+                    }
+                    assert_eq!(
+                        routes[0], routes[1],
+                        "tap changed routing wave32={wave32} gating={gating}"
+                    );
+                    let mut actual = vec![0u32; 2560];
+                    be.download(tap.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                        .unwrap();
+                    assert_eq!(actual, input_bits);
+                }
+            }
+        }
     }
 
     /// MLA (DeepSeek V2/V3 absorbed form) on the REAL Vulkan path, vs a CPU reference — the

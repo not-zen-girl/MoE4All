@@ -11,23 +11,32 @@
 
 mod adapter;
 mod arena;
+pub mod benchmark_report;
 mod caps;
+mod cpu_miss;
 pub mod ep;
 mod gemm;
+#[cfg(test)]
+mod host_ready_combined_test_support;
+#[cfg(test)]
+pub(crate) mod indirect_copy;
 pub mod linear;
 mod matmul;
+mod narrow_projection;
 mod ops;
 pub mod p2p;
 pub mod pager;
 mod pcache;
 pub mod pipeline;
 mod recorder;
+mod timeline;
 pub mod tp;
 pub mod tp_allreduce;
 pub mod tp_sem;
 mod transfer;
 pub mod unified;
 mod vkext;
+mod weight_layout;
 
 pub use ep::{EpBuffer, ExpertParallelBackend};
 pub use p2p::{P2pExport, P2pHandleType};
@@ -36,6 +45,10 @@ pub use recorder::{FlashStage, RecordedCmd, Recorder};
 pub use tp::{TensorParallelBackend, TpBuffer, TpRole};
 pub use tp_allreduce::{AllReduce, AllReduceMode};
 pub use tp_sem::{TpExportSemaphore, TpImportSemaphore};
+
+/// Maximum routed-token rows represented by one GPU-resident MoE journal entry.
+/// Ordinary parallel Decode and packed MTP verification share this protocol limit.
+pub const GPU_RESIDENT_MAX_ROWS: usize = recorder::RESIDENT_JOURNAL_MASK_WORDS;
 
 /// Shared-memory bytes consumed per query row of a flash-attention prefill tile
 /// (`Ss` + `Ps` + `Os` + softmax state, at `BN=64` / `HD=128`). The tile height is chosen so
@@ -51,14 +64,33 @@ pub const FLASH_HD256_BM16_SHARED: u32 = 30_912;
 /// Keep in sync with `attn_flash_reg.comp`.
 pub const FLASH_REG_SHARED_PER_ROW: u32 = 460;
 
+/// O07 sums[256] + part[8] + gated_local[2560], all F32.
+pub(crate) const PLE_GATE_NORM_LDS_SHARED: u32 = 11_296;
+
+fn ple_gate_norm_lds_device_ok(
+    windows: bool,
+    arch: caps::DeviceArch,
+    caps: &infr_core::backend::Capabilities,
+) -> bool {
+    windows
+        && arch == caps::DeviceArch::AmdRdna3
+        && !caps.integrated
+        && caps.subgroup_min > 0
+        && caps.subgroup_min <= 32
+        && caps.subgroup_max >= 32
+        && caps.max_shared_memory_bytes >= PLE_GATE_NORM_LDS_SHARED
+}
+
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+
+mod host_ready;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use gpu_allocator::vulkan::{
@@ -67,7 +99,10 @@ use gpu_allocator::vulkan::{
 use gpu_allocator::MemoryLocation;
 
 use infr_core::{
-    backend::{Bindings, Buffer, BufferUsage, Capabilities, Plan, SegmentedKvSpec},
+    backend::{
+        Bindings, Buffer, BufferUsage, Capabilities, ExecutionStage, IdleResourceReclaimer, Plan,
+        SegmentedKvSpec, WeightAllocationBatch,
+    },
     budget::{spill_report_line, SpillNouns, SpillTally},
     config::Config,
     error::Result,
@@ -249,10 +284,14 @@ pub(crate) fn max_storage_buffer_range() -> u32 {
 
 /// Device memory snapshot from [`VulkanBackend::vram`]. `available` is live free bytes when
 /// `live` is true (VK_EXT_memory_budget present, or a test resource profile is accounting for
-/// this backend's allocations), otherwise it equals `total` (best-effort).
+/// this backend's allocations), otherwise it equals `total` (best-effort). UMA backend snapshots
+/// additionally cap availability by the shared host-RAM target and live host availability.
 ///
 /// WHICH HEAPS THIS COUNTS depends on the device class (see [`vram_info`]): device-local only on a
-/// discrete card, ALL heaps on a unified-memory part where they are the same physical DDR.
+/// discrete card, ALL heaps on a unified-memory part where they are the same physical DDR. A UMA
+/// backend with no resolved startup RAM target additionally uses live host availability as a
+/// fallback ceiling; a resolved target is already a frozen total-process budget and must not be
+/// clipped again by transient load-time host pressure.
 #[derive(Clone, Copy, Debug)]
 pub struct VramInfo {
     pub total: u64,
@@ -290,10 +329,111 @@ fn backend_physical_alloc_room(vram: VramInfo, tracked_used: u64) -> u64 {
     }
 }
 
+/// One host-RAM ceiling for all owned UMA allocations, regardless of Vulkan heap or location.
+/// The device-local tally remains separate because the spill selector needs that heap alone.
+struct UnifiedRamBudget {
+    limit: Option<u64>,
+    used: AtomicU64,
+}
+
+impl UnifiedRamBudget {
+    fn charge(&self, bytes: u64) {
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, mut vram: VramInfo, host_available: Option<u64>) -> VramInfo {
+        let used = self.used.load(Ordering::Relaxed);
+        if !vram.live {
+            vram.available = vram.available.saturating_sub(used);
+        }
+        if let Some(limit) = self.limit {
+            vram.available = vram.available.min(limit.saturating_sub(used));
+        } else if let Some(available) = host_available {
+            // Without a resolved startup target, live host availability is the only host-side
+            // pressure signal. With a target it would double-charge this process's Vulkan
+            // allocations and clean GGUF source pages: both reduce `available`, while the former
+            // are already in `used` and the latter are released as fixed uploads complete. That
+            // transient collapse used to reject an aggressive 35B UMA load with 90 MiB reported
+            // free even though both the Vulkan heap and the frozen process budget had many GiB
+            // left.
+            vram.available = vram.available.min(available);
+        }
+        // Both fallback heaps and the shared target have now had owned bytes subtracted once.
+        vram.live = true;
+        vram
+    }
+}
+
+/// Windows Xe1's mapped-VRAM path slows down before WDDM's reported budget is exhausted. The
+/// A770 sweep in issue #41 measured its best conservative point at 12 GiB of a 15.88 GiB heap and
+/// a stable higher-capacity point at 13.5 GiB. Keep this device policy inside Vulkan, and leave
+/// every explicit user limit and every other architecture on the shared automatic policy.
+fn automatic_device_vram_budget_cap(
+    total: u64,
+    arch: crate::caps::DeviceArch,
+    profile: infr_core::config::AutoProfile,
+    explicit_limit: bool,
+    windows: bool,
+) -> Option<u64> {
+    if explicit_limit || !windows || arch != crate::caps::DeviceArch::IntelXe1 {
+        return None;
+    }
+    let percent = match profile {
+        infr_core::config::AutoProfile::Conservative => 75,
+        infr_core::config::AutoProfile::Aggressive => 85,
+    };
+    Some(total.saturating_mul(percent) / 100)
+}
+
 const AUTO_SUBMIT_INITIAL_CAP: usize = 16;
+fn use_paged_grid_buffer(
+    requested: Option<bool>,
+    measured_device: bool,
+    k: usize,
+    n: usize,
+    rows: usize,
+) -> bool {
+    requested.unwrap_or(measured_device && k == 2560 && n == 640 && (1..=3).contains(&rows))
+}
+
+fn use_decode_down_overlap(
+    requested: Option<bool>,
+    measured_device: bool,
+    rows: usize,
+    min_context: u32,
+) -> bool {
+    requested.unwrap_or(measured_device && matches!(rows, 2 | 3) && min_context >= 131072)
+}
+
+fn use_small_decode_policy(
+    requested: Option<bool>,
+    measured_device: bool,
+    rows: usize,
+    decode_rows: Option<usize>,
+    mtp_verify: bool,
+) -> bool {
+    requested.unwrap_or(
+        measured_device && !mtp_verify && (1..=3).contains(&rows) && decode_rows == Some(rows),
+    )
+}
+
+fn use_qsa_topk_scan(
+    requested: Option<bool>,
+    measured_device: bool,
+    rows: usize,
+    top: usize,
+    parallel: bool,
+) -> bool {
+    requested.unwrap_or(measured_device && parallel && rows == 1 && top == 512)
+}
+
 const AUTO_SUBMIT_SAMPLES_PER_CAP: usize = 2;
 const AUTO_SUBMIT_MAX_ROUNDS: usize = 12;
-const AGGRESSIVE_SUBMIT_BUDGET_NS: u64 = 500_000_000;
+const AGGRESSIVE_SUBMIT_BUDGET_NS: u64 = 300_000_000;
 const AGGRESSIVE_SUBMIT_EXPLORE_CAP: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -596,13 +736,25 @@ struct VulkanShared {
     _entry: ash::Entry,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
+    exact_silu_quant_order: bool,
+    narrow_f32_device: bool,
+    /// VK_DRIVER_ID_AMD_PROPRIETARY (amdvlk / LLPC) — read once from the probed driver, because the
+    /// shader-compiler defects it has (see `attn_flash_warp_hd256.comp`) are driver properties, not
+    /// device capabilities. `driver_id_reported` guards the default-valued case.
+    amd_proprietary_driver: bool,
     device: ash::Device,
     queue: vk::Queue,
     queue_family_index: u32,
+    /// Optional KHR indirect-copy ABI; availability alone never selects a recorder policy.
+    #[cfg(test)]
+    indirect_copy: Option<crate::indirect_copy::Device>,
     /// Optional transfer-only queue for imported host-RAM to unified-arena copies. Its absence
     /// preserves the established main-queue path on devices without the required family or
     /// timeline support.
     dedicated_transfer: Option<Mutex<crate::transfer::DedicatedTransferQueue>>,
+    /// Conservative lock-free gate for completed-owner retirement. Publish true BEFORE submit;
+    /// recompute under the same dedicated queue mutex after every submit/retirement mutation.
+    dedicated_transfer_keepalive_pending: AtomicBool,
     /// Vulkan requires host access to one queue to be externally synchronized. It also turns the
     /// rare submit-OOM recovery into one atomic drain/retry boundary across the graph and Prefill
     /// upload threads without changing GPU submission order.
@@ -614,10 +766,13 @@ struct VulkanShared {
     /// residency is resolved before its copies are submitted, so allowing a later request after an
     /// ultimately failed submit could turn those unexecuted copies into false cache hits.
     queue_submit_failure: AtomicI32,
+    /// Global buffer-lifetime generation for revalidating unsubmitted raw references.
+    resource_epoch: AtomicU64,
     /// Serialises all one-shot command-buffer submissions.
     cmd_pool: Mutex<vk::CommandPool>,
     /// Completed transient recorder command buffers. Acquisition resets one before recording.
     recorder_cmds: Mutex<Vec<vk::CommandBuffer>>,
+    recorder_prepared_pools: recorder::PreparedPoolCache,
     /// Completed transient recorder descriptor-pool tranches. They are reset on acquisition.
     recorder_desc_pools: Mutex<Vec<vk::DescriptorPool>>,
     /// Completed fences from non-blocking recorder submissions. They are reset on acquisition.
@@ -628,6 +783,8 @@ struct VulkanShared {
     /// Must be dropped before the device is destroyed.
     allocator: ManuallyDrop<Mutex<Allocator>>,
     caps: Capabilities,
+    /// Subgroup operations actually available to compute shaders; empty means scalar fallback.
+    compute_subgroup_operations: vk::SubgroupFeatureFlags,
     /// Architecture bucket retained for narrow Vulkan kernel-policy decisions that must not leak
     /// vendor-specific flags into infr-core's backend-neutral `Capabilities`.
     device_arch: crate::caps::DeviceArch,
@@ -642,6 +799,9 @@ struct VulkanShared {
     /// single alloc of a whole multi-GiB model is impossible. Falls back to a conservative 1 GiB
     /// (the Vulkan-guaranteed floor) if the device reports 0.
     max_mem_alloc_size: u64,
+    /// Alignment and supported physical buffer cap for upfront resident-weight batches.
+    resident_weight_alignment: u64,
+    resident_weight_block_cap: u64,
     /// `maxPushConstantsSize` — every kernel's push block is checked against THIS rather than
     /// against the 128 bytes Vulkan merely guarantees (see `ops::try_make_compute_kernel`, which
     /// refuses an oversize block by name instead of letting `vkCreatePipelineLayout` fail a VUID).
@@ -657,6 +817,7 @@ struct VulkanShared {
     /// `bind_descriptors`) instead of a pooled `alloc_set` + `update_descriptor_sets` +
     /// `cmd_bind_descriptor_sets` per op. `None` falls back to the pooled path.
     push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
     /// `VK_KHR_external_memory_fd` loader (`vkGetMemoryFdKHR` / `vkGetMemoryFdPropertiesKHR`), when
     /// the device enabled it. `Some` is the gate for the host-less cross-device P2P transport (a
     /// buffer's memory exported as an fd on one backend and imported on another — see `p2p.rs`).
@@ -700,6 +861,8 @@ struct VulkanShared {
     /// VK_EXT_memory_budget is absent — the live per-heap budget is preferred when present
     /// (it also sees other processes' VRAM).
     device_used: AtomicU64,
+    /// Includes UMA overflow and staging/readback, but excludes imported aliases and subranges.
+    unified_ram: Option<UnifiedRamBudget>,
     /// Concurrently-live [`BufferUsage::Activations`] bytes, and the high-water mark that figure
     /// has reached since this backend was built ([`VulkanBackend::activation_peak`]).
     ///
@@ -737,6 +900,8 @@ struct VulkanShared {
     submit_auto_tuner: Mutex<Option<SubmitAutoTuner>>,
     submit_timestamp_period_ns: f32,
     submit_timestamp_valid_bits: u32,
+    timeline_clock: Option<crate::timeline::Clock>,
+    timeline_query_pools: Arc<Mutex<Vec<vk::QueryPool>>>,
     /// UNIFIED-MEMORY parts only (`None` on every discrete GPU): the host-visible memory type on
     /// the non-device-local heap that `GpuOnly` allocations SPILL into once the device-local heap
     /// is full. See [`probe_host_visible_non_device_local_type`] for why counting that heap in the
@@ -918,6 +1083,25 @@ impl Drop for VramKeepalive {
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl VulkanShared {
+    fn budget_used(&self) -> u64 {
+        self.unified_ram.as_ref().map_or_else(
+            || self.device_used.load(Ordering::Relaxed),
+            |ram| ram.used.load(Ordering::Relaxed),
+        )
+    }
+
+    fn charge_owned_ram(&self, bytes: u64) {
+        if let Some(ram) = &self.unified_ram {
+            ram.charge(bytes);
+        }
+    }
+
+    fn release_owned_ram(&self, bytes: u64) {
+        if let Some(ram) = &self.unified_ram {
+            ram.release(bytes);
+        }
+    }
+
     fn dedicated_transfer_families(&self) -> Option<[u32; 2]> {
         self.dedicated_transfer.as_ref().map(|queue| {
             let family = queue.lock().unwrap().family_index();
@@ -930,6 +1114,9 @@ impl VulkanShared {
         queue: vk::Queue,
         submit: &vk::SubmitInfo<'_>,
     ) -> Result<()> {
+        if adapter::preparing_commands() {
+            return Err(be("next-token preparation cannot submit GPU transfers"));
+        }
         if let Some(error) = self.queue_submit_failure() {
             return Err(be(format!(
                 "dedicated transfer queue is unavailable after an earlier submit failure: {error}"
@@ -989,13 +1176,30 @@ impl VulkanShared {
         &self,
         batches: &[crate::transfer::TransferCopyBatch],
     ) -> Result<Option<u64>> {
+        if batches.is_empty() {
+            return Ok(None);
+        }
         let Some(queue) = self.dedicated_transfer.as_ref() else {
             return Ok(None);
         };
-        queue.lock().unwrap().submit(self, batches).map(Some)
+        let mut retired = std::array::from_fn(|_| Vec::new());
+        let result = {
+            let mut queue = queue.lock().unwrap();
+            // A probe that sees true serializes with this submit. Unwind leaves true (safe),
+            // rather than losing the only retirement notification for accepted GPU work.
+            self.dedicated_transfer_keepalive_pending
+                .store(true, Ordering::Release);
+            let result = queue.submit(self, batches, &mut retired).map(Some);
+            self.dedicated_transfer_keepalive_pending
+                .store(queue.has_pending_keepalive(), Ordering::Release);
+            result
+        };
+        drop(retired);
+        result
     }
 
     fn wait_dedicated_transfer(&self, value: u64) -> Result<()> {
+        let _timeline_wait = infr_core::timeline::span("dma_timeline_wait");
         if value == 0 {
             return Ok(());
         }
@@ -1020,7 +1224,96 @@ impl VulkanShared {
         if let Some(elapsed) = infr_core::pager_profile::elapsed(wait_t0) {
             infr_core::pager_profile::record_dedicated_transfer_timeline_wait(elapsed);
         }
-        wait.map_err(|error| be(format!("wait dedicated transfer timeline {value}: {error}")))
+        wait.map_err(|error| be(format!("wait dedicated transfer timeline {value}: {error}")))?;
+        self.retire_waited_dedicated_transfer_through(value);
+        Ok(())
+    }
+
+    /// A successful CPU wait proves this prefix without another Vulkan query or queue-idle.
+    fn retire_waited_dedicated_transfer_through(&self, completed: u64) {
+        if completed == 0
+            || !self
+                .dedicated_transfer_keepalive_pending
+                .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(queue) = self.dedicated_transfer.as_ref() else {
+            return;
+        };
+        let retired = {
+            let Ok(mut queue) = queue.lock() else {
+                return; // No new poisoned-lock/error retirement policy.
+            };
+            let retired = queue.take_completed_keepalive(completed);
+            self.dedicated_transfer_keepalive_pending
+                .store(queue.has_pending_keepalive(), Ordering::Release);
+            retired
+        };
+        // The caller still owns Shared while VkBuffer::drop may use its allocator/device.
+        drop(retired);
+    }
+
+    /// A successfully drained compute fence proves ONLY its submitted timeline-wait prefix.
+    /// Pass that submission's captured transfer value, never a current/newest queue value.
+    /// Cleanup is opportunistic: contention leaves owners for a later proof or CPU wait, without
+    /// blocking the foreground on another transfer slot's wait/recording. No Vulkan query needed.
+    pub(crate) fn retire_dedicated_transfer_through(&self, completed: u64) {
+        if completed == 0
+            || !self
+                .dedicated_transfer_keepalive_pending
+                .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(queue) = self.dedicated_transfer.as_ref() else {
+            return;
+        };
+        let retired = {
+            let Ok(mut queue) = queue.try_lock() else {
+                return;
+            };
+            let retired = queue.take_completed_keepalive(completed);
+            self.dedicated_transfer_keepalive_pending
+                .store(queue.has_pending_keepalive(), Ordering::Release);
+            retired
+        };
+        drop(retired);
+    }
+
+    /// Best-effort fallback after an existing queue/device-idle boundary, not per-fence cleanup.
+    /// Main-queue idle alone does not prove all transfer work complete: read the actual timeline.
+    pub(crate) fn retire_completed_dedicated_transfers(&self) {
+        if !self
+            .dedicated_transfer_keepalive_pending
+            .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(queue) = self.dedicated_transfer.as_ref() else {
+            return;
+        };
+        let retired = {
+            let Ok(mut queue) = queue.try_lock() else {
+                return;
+            };
+            // Another retirement may have won between the atomic load and try_lock.
+            if !queue.has_pending_keepalive() {
+                self.dedicated_transfer_keepalive_pending
+                    .store(false, Ordering::Release);
+                return;
+            }
+            let completed =
+                match unsafe { self.device.get_semaphore_counter_value(queue.timeline()) } {
+                    Ok(value) => value,
+                    Err(_) => return, // Unproven owners stay pinned; D3 error policy is unchanged.
+                };
+            let retired = queue.take_completed_keepalive(completed);
+            self.dedicated_transfer_keepalive_pending
+                .store(queue.has_pending_keepalive(), Ordering::Release);
+            retired
+        };
+        drop(retired);
     }
 
     fn queue_submit_commands_recovering(
@@ -1031,26 +1324,57 @@ impl VulkanShared {
         context: &str,
         transfer_wait: u64,
     ) -> std::result::Result<(), vk::Result> {
-        if transfer_wait == 0 {
+        self.queue_submit_commands_host_ready_recovering(
+            commands,
+            fence,
+            profile_dispatches,
+            context,
+            transfer_wait,
+            None,
+        )
+    }
+
+    fn queue_submit_commands_host_ready_recovering(
+        &self,
+        commands: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        profile_dispatches: Option<usize>,
+        context: &str,
+        transfer_wait: u64,
+        host_ready: Option<(vk::Semaphore, u64)>,
+    ) -> std::result::Result<(), vk::Result> {
+        if transfer_wait == 0 && host_ready.is_none() {
             let submits = [vk::SubmitInfo::default().command_buffers(commands)];
             return self.queue_submit_recovering(&submits, fence, profile_dispatches, context);
         }
-        let timeline = self
-            .dedicated_transfer
-            .as_ref()
-            .expect("a transfer timeline wait requires the dedicated queue")
-            .lock()
-            .unwrap()
-            .timeline();
-        let waits = [timeline];
-        let values = [transfer_wait];
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let mut waits = [vk::Semaphore::null(); 2];
+        let mut values = [0u64; 2];
+        let mut count = 0;
+        if transfer_wait != 0 {
+            let transfer_queue = self
+                .dedicated_transfer
+                .as_ref()
+                .expect("a transfer timeline wait requires the dedicated queue");
+            let transfer_lock_span = infr_core::timeline::span("mainqueue_transfer_lock_wait");
+            let transfer = transfer_queue.lock().unwrap();
+            drop(transfer_lock_span);
+            waits[count] = transfer.timeline();
+            drop(transfer);
+            values[count] = transfer_wait;
+            count += 1;
+        }
+        if let Some((semaphore, value)) = host_ready {
+            waits[count] = semaphore;
+            values[count] = value;
+            count += 1;
+        }
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 2];
         let mut timeline_info =
-            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values[..count]);
         let submits = [vk::SubmitInfo::default()
             .command_buffers(commands)
-            .wait_semaphores(&waits)
-            .wait_dst_stage_mask(&stages)
+            .wait_semaphores(&waits[..count])
+            .wait_dst_stage_mask(&stages[..count])
             .push_next(&mut timeline_info)];
         self.queue_submit_recovering(&submits, fence, profile_dispatches, context)
     }
@@ -1079,25 +1403,70 @@ impl VulkanShared {
     /// Wait for every in-flight staging copy and tear the ring down. Called when the weight-load
     /// scope ends, so all weights are fully resident before any forward is recorded — this is the
     /// synchronization point that replaced the old per-tensor `queue_wait_idle`.
-    fn drain_staging_ring(&self) {
-        let Some(mut ring) = self.staging_ring.lock().unwrap().take() else {
-            return;
-        };
-        let pending: Vec<vk::Fence> = (0..RING_SLOTS)
-            .filter(|&i| ring.busy[i])
-            .map(|i| ring.fences[i])
-            .collect();
-        unsafe {
-            if !pending.is_empty() {
-                let _ = self.device.wait_for_fences(&pending, true, u64::MAX);
+    fn drain_staging_ring(&self) -> Result<()> {
+        let result = drain_staging_resource(
+            &self.staging_ring,
+            |ring| {
+                let pending: Vec<vk::Fence> = ring
+                    .fences
+                    .iter()
+                    .zip(&ring.busy)
+                    .filter_map(|(&fence, &busy)| busy.then_some(fence))
+                    .collect();
+                let result = if pending.is_empty() {
+                    Ok(())
+                } else {
+                    unsafe { self.device.wait_for_fences(&pending, true, u64::MAX) }
+                };
+                if let Err(error) = result {
+                    // Publish failure while the ring is locked, before another uploader/drainer
+                    // can see it. A later successful cleanup must not revive this queue.
+                    if self.queue_submit_failure().is_none() {
+                        let _ = self.make_queue_unusable(error, "staging-ring fence wait");
+                    }
+                }
+                result
+            },
+            |mut ring| {
+                // This immutable pool handle remains valid even if another pool user panicked.
+                let pool = self.cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
+                unsafe {
+                    self.device.free_command_buffers(*pool, &ring.cmds);
+                    for fence in ring.fences.drain(..) {
+                        self.device.destroy_fence(fence, None);
+                    }
+                }
+                // Both staging buffers and quarantined rollback destinations drop only after
+                // successful completion, or terminal device loss (never a successful upload).
+            },
+        );
+        if let Err(error) = result {
+            if self.queue_submit_failure().is_none() {
+                let _ = self.make_queue_unusable(error, "staging-ring drain");
             }
-            let pool = self.cmd_pool.lock().unwrap();
-            self.device.free_command_buffers(*pool, &ring.cmds);
-            for f in ring.fences.drain(..) {
-                self.device.destroy_fence(f, None);
+            return Err(be(format!("staging-ring drain: {error}")));
+        }
+        if let Some(error) = self.queue_submit_failure() {
+            return Err(be(format!(
+                "staging-ring drain: queue remains unusable ({error})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn retain_aborted_weight_blocks(&self, mut blocks: Vec<BdaArenaBlock>) {
+        let mut guard = self.staging_ring.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ring) = guard.as_mut() {
+            // A non-terminal wait failure left the ring pending. Preserve its destinations even
+            // if the backend/loader now drops. A later drain can retire these references safely.
+            if ring.retained_weight_blocks.is_empty() {
+                ring.retained_weight_blocks = blocks;
+            } else {
+                ring.retained_weight_blocks.append(&mut blocks);
             }
         }
-        // `ring.bufs` drop here → the staging slots are freed.
+        // None means another drainer has already completed cleanup (or observed device loss).
+        // In that case these destination references may be released immediately.
     }
 }
 
@@ -1131,7 +1500,9 @@ impl VulkanShared {
         let started = profile_dispatches
             .filter(|_| infr_core::pager_profile::active())
             .map(|_| std::time::Instant::now());
+        let submit_span = infr_core::timeline::span("mainqueue_vk_submit");
         let result = unsafe { self.device.queue_submit(self.queue, submits, fence) };
+        drop(submit_span);
         if let (Some(dispatches), Some(t0)) = (profile_dispatches, started) {
             infr_core::pager_profile::record_queue_submit(dispatches, t0.elapsed());
         }
@@ -1171,7 +1542,12 @@ impl VulkanShared {
         profile_dispatches: Option<usize>,
         context: &str,
     ) -> std::result::Result<(), vk::Result> {
+        if adapter::preparing_commands() {
+            return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+        }
+        let queue_lock_span = infr_core::timeline::span("mainqueue_host_lock_wait");
         let _queue = self.queue_access.lock().unwrap();
+        drop(queue_lock_span);
         if let Some(error) = self.queue_submit_failure() {
             return Err(error);
         }
@@ -1300,13 +1676,25 @@ impl VulkanShared {
     }
 
     pub(crate) fn queue_wait_idle_serialized(&self) -> std::result::Result<(), vk::Result> {
-        let _queue = self.queue_access.lock().unwrap();
-        unsafe { self.device.queue_wait_idle(self.queue) }
+        let result = {
+            let _queue = self.queue_access.lock().unwrap();
+            unsafe { self.device.queue_wait_idle(self.queue) }
+        };
+        if result.is_ok() {
+            self.retire_completed_dedicated_transfers();
+        }
+        result
     }
 
     fn device_wait_idle_serialized(&self) -> std::result::Result<(), vk::Result> {
-        let _queue = self.queue_access.lock().unwrap();
-        unsafe { self.device.device_wait_idle() }
+        let result = {
+            let _queue = self.queue_access.lock().unwrap();
+            unsafe { self.device.device_wait_idle() }
+        };
+        if result.is_ok() {
+            self.retire_completed_dedicated_transfers();
+        }
+        result
     }
 }
 
@@ -1531,6 +1919,7 @@ impl Drop for VulkanShared {
                 self.device.device_wait_idle(),
                 Err(vk::Result::ERROR_DEVICE_LOST)
             );
+            self.recorder_prepared_pools.destroy(&self.device);
             if let Ok(map) = self.kernels.lock() {
                 for k in map.values() {
                     crate::ops::destroy_compute_kernel(&self.device, k);
@@ -1556,7 +1945,11 @@ impl Drop for VulkanShared {
             if let Some(queue) = self.dedicated_transfer.take() {
                 queue.into_inner().unwrap().destroy(&self.device);
             }
+            for pool in self.timeline_query_pools.lock().unwrap().drain(..) {
+                self.device.destroy_query_pool(pool, None);
+            }
             // Destroy command pool.
+            self.recorder_prepared_pools.destroy(&self.device);
             let pool = self.cmd_pool.lock().unwrap();
             self.device.destroy_command_pool(*pool, None);
             // Drop the allocator *before* destroying the device.
@@ -1571,6 +1964,12 @@ impl Drop for VulkanShared {
 
 /// How a `VkBuffer`'s device memory is owned.
 enum Backing {
+    /// Non-owning snapshot used only by a scoped recording worker. The caller pins the owner.
+    RecordingAlias {
+        mapped: Option<*mut u8>,
+        /// Original arena/shard extent for descriptor range clamping; `None` for whole buffers.
+        backing_len: Option<usize>,
+    },
     /// A gpu-allocator sub-allocation — freed back to the allocator on drop (transient buffers,
     /// host-visible staging/readback).
     Pooled(ManuallyDrop<Allocation>),
@@ -1597,7 +1996,7 @@ enum Backing {
     /// mapped device-local heap is absent or too small (notably RDNA2 on the Windows AMD driver).
     Device { memory: vk::DeviceMemory },
     /// A logical BYTE RANGE of a [`BdaWeightArena`] block's single big `vk::Buffer` (resident weight
-    /// sub-tensors — see [`VulkanBackend::bda_weight_alloc`]). Unlike every other
+    /// sub-tensors — see [`VulkanBackend::bda_weight_alloc`]). Unlike an owning
     /// variant, `VkBuffer::buffer` here is NOT this handle's own object: it is the block's buffer,
     /// shared byte-for-byte with every other sub-tensor carved from the same block, and with the
     /// block's own keepalive copy. The `Arc` is what keeps the block (and therefore its memory and
@@ -1673,12 +2072,45 @@ struct VkBuffer {
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl VkBuffer {
+    /// Snapshot buffer identity without owning or allocating GPU storage.
+    ///
+    /// # Safety
+    /// The caller must keep the original allocation, buffer identity, and mapping alive and
+    /// unchanged until the scoped recording worker joins and drops all aliases. Pin original
+    /// scratch-pool entries against growth/free. Use the alias only to record descriptors; it
+    /// must never escape the worker or be used for host reads/writes or resource management.
+    /// Recorded commands retain no allocation ownership and require the parent's lifetime and
+    /// resource-epoch validation before submission.
+    pub(crate) unsafe fn recording_alias(&self) -> VkBuffer {
+        let backing_len = match &self.backing {
+            Backing::BdaSub(block) => Some(block.buf.size),
+            Backing::UnifiedSub(handle) => Some(handle.shard_bytes()),
+            Backing::RecordingAlias { backing_len, .. } => *backing_len,
+            _ => None,
+        };
+        VkBuffer {
+            shared: Arc::clone(&self.shared),
+            buffer: self.buffer,
+            backing: Backing::RecordingAlias {
+                mapped: self.mapped_ptr(),
+                backing_len,
+            },
+            size: self.size,
+            mem_size: 0,
+            location: self.location,
+            sub_offset: self.sub_offset,
+            own_addr: self.device_addr(),
+            act_bytes: 0,
+        }
+    }
+
     /// Persistently-mapped host pointer for host-visible buffers — pooled host-visible allocations
     /// AND [`Backing::Vram`] weights (device-local VRAM the host can write through, via ReBAR).
     /// `None` for plain device-local or arena buffers, which are filled via a staging copy.
     /// Every "can I just memcpy into this?" decision (`upload`, `fill_buf`) keys off this.
     fn mapped_ptr(&self) -> Option<*mut u8> {
         match &self.backing {
+            Backing::RecordingAlias { mapped, .. } => *mapped,
             Backing::Pooled(a) => a.mapped_ptr().map(|p| p.as_ptr() as *mut u8),
             Backing::Vram { ptr, .. } => Some(*ptr),
             Backing::Device { .. } => None,
@@ -1704,6 +2136,11 @@ impl VkBuffer {
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl Drop for VkBuffer {
     fn drop(&mut self) {
+        if matches!(&self.backing, Backing::RecordingAlias { .. }) {
+            return;
+        }
+        // Invalidate prepared commands before backing storage or buffer handles can be reused.
+        self.shared.resource_epoch.fetch_add(1, Ordering::AcqRel);
         // Release this buffer's share of the live-activation tally (see `VulkanShared::act_live`).
         // `act_peak` is a high-water mark and deliberately never comes back down.
         if self.act_bytes > 0 {
@@ -1713,8 +2150,10 @@ impl Drop for VkBuffer {
         }
         unsafe {
             match &mut self.backing {
+                Backing::RecordingAlias { .. } => return,
                 Backing::Pooled(alloc) => {
                     let alloc = ManuallyDrop::take(alloc);
+                    self.shared.release_owned_ram(alloc.size());
                     // Keep the budget guard's fallback accounting balanced.
                     if self.location == MemoryLocation::GpuOnly {
                         self.shared
@@ -1730,6 +2169,7 @@ impl Drop for VkBuffer {
                 Backing::Vram {
                     memory, spilled, ..
                 } => {
+                    self.shared.release_owned_ram(self.mem_size);
                     if !*spilled {
                         self.shared
                             .device_used
@@ -1739,6 +2179,7 @@ impl Drop for VkBuffer {
                     self.shared.device.free_memory(*memory, None);
                 }
                 Backing::Device { memory } => {
+                    self.shared.release_owned_ram(self.mem_size);
                     self.shared
                         .device_used
                         .fetch_sub(self.mem_size, Ordering::Relaxed);
@@ -1935,6 +2376,14 @@ const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         // the partial pass's workgroup count GPU-side).
         | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw(),
 );
+
+fn allocation_buffer_usage(device_address: bool) -> vk::BufferUsageFlags {
+    if device_address {
+        BUFFER_USAGE | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+    } else {
+        BUFFER_USAGE
+    }
+}
 
 /// On-demand block size floor for a resident-BDA arena block (see [`BdaWeightArena`]) — big enough
 /// to amortize a dedicated `vkAllocateMemory` across a run of small tensors, small enough not to
@@ -2193,6 +2642,13 @@ fn preferred_device_index(devices: &[(vk::PhysicalDeviceType, u64)]) -> usize {
 pub struct DeviceInfo {
     pub index: usize,
     pub name: String,
+    /// Vulkan's PCI vendor/device identity. These stay available even when the driver does not
+    /// expose `VK_EXT_pci_bus_info`, so platform benchmark collectors can disambiguate adapters.
+    pub vendor_id: u32,
+    pub device_id: u32,
+    /// PCI BDF from `VK_EXT_pci_bus_info`, when the driver exposes it. This identifies the
+    /// physical endpoint; it says nothing by itself about the upstream slot/switch path.
+    pub pci_address: Option<String>,
     pub device_type: &'static str,
     pub integrated: bool,
     /// Physical DEVICE_LOCAL capacity used for device selection. Windows NVIDIA discrete GPUs
@@ -2244,6 +2700,27 @@ fn copy_to_mapped(src: &[u8], dst: *mut u8) {
     });
 }
 
+/// Serialize the entire wait/cleanup, including empty observations by other drainers. On errors
+/// other than device loss, leave the resource in place: completion has not been established.
+/// Device loss permits resource teardown but must still propagate as an error to the caller.
+fn drain_staging_resource<T>(
+    slot: &Mutex<Option<T>>,
+    wait: impl FnOnce(&T) -> std::result::Result<(), vk::Result>,
+    cleanup: impl FnOnce(T),
+) -> std::result::Result<(), vk::Result> {
+    let mut guard = slot.lock().map_err(|_| vk::Result::ERROR_UNKNOWN)?;
+    let Some(resource) = guard.as_ref() else {
+        return Ok(());
+    };
+    let result = wait(resource);
+    if result.is_ok() || result == Err(vk::Result::ERROR_DEVICE_LOST) {
+        if let Some(resource) = guard.take() {
+            cleanup(resource);
+        }
+    }
+    result
+}
+
 /// A ring of REUSED, fixed-size staging buffers — the weight-upload path on every device.
 ///
 /// The old path allocated a fresh DEDICATED staging buffer as large as each tensor, memcpy'd into
@@ -2263,6 +2740,9 @@ struct StagingRing {
     /// Whether slot `i` has work in flight that its fence must be waited on before reuse.
     busy: Vec<bool>,
     next: usize,
+    /// Rollbacks whose upload completion could not be established. This deliberate keepalive may
+    /// retain the device after a persistent wait error; freeing pending destinations is unsafe.
+    retained_weight_blocks: Vec<BdaArenaBlock>,
 }
 
 /// RAII for the raw command buffer used by [`VulkanBackend::one_shot`]. Vulkan command buffers do
@@ -2294,10 +2774,9 @@ const RING_SLOT_BYTES: usize = 32 * 1024 * 1024;
 // path. This is the ONLY weight path: every `BufferUsage::Weights` alloc routes through here (see
 // `make_alloc`).
 
-/// Byte alignment for resident-BDA weight sub-tensors within a block. Sub-tensors share one buffer
-/// object rather than getting their own `VkMemoryRequirements`, so this is a fixed constant rather
-/// than a probed one — 256 comfortably covers every access width a weight-reading shader uses (the
-/// widest today is a 16-byte vec4 load) with headroom to spare for future wider kernels.
+/// Minimum alignment for resident-BDA weight sub-tensors. The on-demand path retains its 256-byte
+/// alignment; upfront batches additionally honor the device's minStorageBufferOffsetAlignment.
+/// Sub-tensors share one buffer object rather than getting their own `VkMemoryRequirements`.
 const BDA_WEIGHT_ALIGN: u64 = 256;
 
 /// Initial and maximum size floors for resident-BDA arena blocks (see
@@ -2324,7 +2803,7 @@ fn bda_block_geometry(want: u64, floor: u64, max_alloc: u64) -> (u64, u64) {
 /// GiB truncates into a coherent-but-wrong pointer. This is also `maxStorageBufferRange` on RADV,
 /// the cap on the sub-range a `vkb` descriptor can bind. Enforced today by model reality; a single
 /// >4 GiB tensor would need a wider addressing scheme, not just a bigger allocation.
-const BDA_ADDRESSING_UNIT_MAX: u64 = 1 << 32;
+const BDA_ADDRESSING_UNIT_MAX: u64 = weight_layout::ADDRESSING_UNIT_MAX;
 
 /// Keepalive + addressing info for one [`BdaWeightArena`] block: a single dedicated
 /// `bufferDeviceAddress` buffer (exactly what [`VulkanBackend::alloc_arena_bda`] builds) that
@@ -2345,6 +2824,17 @@ struct BdaBlockHandle {
     base_addr: u64,
 }
 
+impl BdaBlockHandle {
+    fn physical_allocation_bytes(&self) -> u64 {
+        // BDA blocks force dedicated allocations. Use the allocator's returned size; the direct
+        // UMA path records its exact vkAllocateMemory allocationSize in mem_size instead.
+        match &self.buf.backing {
+            Backing::Pooled(allocation) => allocation.size(),
+            _ => self.buf.mem_size,
+        }
+    }
+}
+
 /// One [`BdaWeightArena`] block: the shared keepalive handle plus its live bump cursor. Split apart
 /// from `BdaBlockHandle` so the cursor can be mutated (behind `VulkanBackend::bda_weight_arena`'s
 /// `Mutex`) while sub-tensors hold their own `Arc` clone of the handle without needing `&mut`
@@ -2355,12 +2845,13 @@ struct BdaArenaBlock {
     size: u64,
     /// Next free byte offset (pre-alignment). Monotonic — sub-tensors are never freed individually.
     cursor: u64,
+    /// Raw tensor bytes represented by this block (excludes alignment padding).
+    requested_bytes: u64,
 }
 
-/// The resident-weight sub-allocator (the ONLY weight path — see `make_alloc`). Blocks are created
-/// ON DEMAND as `bda_weight_alloc` calls outgrow the current block; this is pure allocation/upload
-/// plumbing and doesn't thread a loader's total through this path, so an up-front-sized version can
-/// be layered on the same block/bump primitives later. Each block is capped at `max_mem_alloc_size`
+/// The resident-weight sub-allocator (the ONLY primary weight path — see `make_alloc`). Blocks are
+/// created on demand, or prepared transactionally for an upfront ordered allocation batch.
+/// Each block is capped at `max_mem_alloc_size`
 /// (a whole multi-GiB model can't be one `vkAllocateMemory`); a tensor never straddles a block
 /// boundary — one that doesn't fit the current block's remainder opens a fresh one.
 ///
@@ -2376,6 +2867,7 @@ struct BdaArenaBlock {
 /// tensors.
 struct BdaWeightArena {
     blocks: Vec<BdaArenaBlock>,
+    active_plan: Option<BdaWeightPlan>,
     /// Floor for the next block opened for a small tensor. Adaptive growth avoids the many
     /// partially-used 64 MiB tails seen on tensor-rich models without charging a 256 MiB minimum
     /// to every small model.
@@ -2386,7 +2878,126 @@ impl Default for BdaWeightArena {
     fn default() -> Self {
         Self {
             blocks: Vec::new(),
+            active_plan: None,
             next_block_floor: BDA_BLOCK_MIN,
+        }
+    }
+}
+
+struct BdaWeightPlan {
+    token: Arc<()>,
+    layout: weight_layout::WeightLayout,
+    /// Kept separate from older blocks so rollback cannot remove or mutate an old allocation.
+    blocks: Vec<BdaArenaBlock>,
+    consumed: usize,
+}
+
+/// Snapshot of arena-owned resident-weight reservations, including the entire active batch.
+/// After rollback, escaped subviews can keep physical blocks alive outside this snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentWeightAllocationStats {
+    /// Raw requested tensor bytes, excluding padding. Active batches count all declared tensors.
+    pub requested_bytes: u64,
+    /// Reserved tensor spans including alignment padding (zero-size tensors reserve one span).
+    pub padded_bytes: u64,
+    /// Sum of buffer capacities; on-demand blocks may have unused tails, packed blocks do not.
+    pub capacity_bytes: u64,
+    /// Sum of dedicated Vulkan memory allocation sizes, including driver allocation alignment.
+    pub physical_allocation_bytes: u64,
+    pub block_count: usize,
+}
+
+struct VulkanWeightAllocationBatch<'a> {
+    backend: &'a VulkanBackend,
+    token: Arc<()>,
+    finished: bool,
+}
+
+impl WeightAllocationBatch for VulkanWeightAllocationBatch<'_> {
+    fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        // Async weight uploads retain only raw destination handles. Complete them before closing
+        // the batch, independently of the caller's longer-lived weight-progress scope. Never
+        // hold the weight-arena mutex while draining the staging ring/command pool.
+        self.backend.shared.drain_staging_ring()?;
+        let mut guard = self.backend.bda_weight_arena.lock().unwrap();
+        let arena = guard
+            .as_mut()
+            .ok_or_else(|| be("resident weight batch lost its arena"))?;
+        let plan = arena
+            .active_plan
+            .as_ref()
+            .filter(|p| Arc::ptr_eq(&p.token, &self.token))
+            .ok_or_else(|| be("resident weight batch is no longer active"))?;
+        if plan.consumed != plan.layout.placements.len() {
+            return Err(be(format!(
+                "resident weight batch incomplete: consumed {} of {} allocations",
+                plan.consumed,
+                plan.layout.placements.len()
+            )));
+        }
+        let plan = arena.active_plan.take().unwrap();
+        let tensors = plan.consumed;
+        let blocks = plan.blocks.len();
+        let requested_bytes: u64 = plan.blocks.iter().map(|b| b.requested_bytes).sum();
+        let padded_bytes: u64 = plan.blocks.iter().map(|b| b.cursor).sum();
+        let capacity_bytes: u64 = plan.blocks.iter().map(|b| b.size).sum();
+        let physical_allocation_bytes: u64 = plan
+            .blocks
+            .iter()
+            .map(|b| b.handle.physical_allocation_bytes())
+            .sum();
+        arena.blocks.extend(plan.blocks);
+        self.finished = true;
+        drop(guard);
+        tracing::info!(
+            "[infr] resident weight batch finished: tensors={tensors} requested_bytes={requested_bytes} \
+             padded_bytes={padded_bytes} capacity_bytes={capacity_bytes} \
+             physical_allocation_bytes={physical_allocation_bytes} blocks={blocks}"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for VulkanWeightAllocationBatch<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Loader unwind drops this guard before its weight buffers, then weight_progress last.
+        // Drain before removing arena keepalives so those later buffer drops cannot free a
+        // destination that still has an in-flight staging copy (including escaped subviews).
+        let drained = self.backend.shared.drain_staging_ring();
+        let plan = {
+            let mut guard = self
+                .backend
+                .bda_weight_arena
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.as_mut().and_then(|arena| {
+                if arena
+                    .active_plan
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.token, &self.token))
+                {
+                    arena.active_plan.take()
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(plan) = plan {
+            if drained.is_err() {
+                self.backend
+                    .shared
+                    .retain_aborted_weight_blocks(plan.blocks);
+            }
+            // Only this batch's arena references disappear; escaped BdaSub Arcs remain valid.
+        }
+        if let Err(error) = drained {
+            tracing::error!("[infr] resident weight rollback drain failed: {error}; pending destinations retained");
         }
     }
 }
@@ -2398,6 +3009,7 @@ pub struct VulkanBackend {
     // NOTE: the prefetch worker is declared before `moe_pager` and `shared`, so it is stopped and
     // joined before either dependency drops. The pager itself likewise drops before `shared`.
     decode_prefetch: Mutex<Option<adapter::DecodePrefetchScheduler>>,
+    cpu_miss: std::sync::OnceLock<Option<cpu_miss::Worker>>,
     /// Paged MoE expert cache (see `pager::MoePagerSession`) — `Some` only when the loaded model's
     /// expert banks don't fit VRAM and the seam's placement policy chose paging over the legacy
     /// host-visible split (see `infr-llama`'s `generate_dense_vulkan_session`). `None` is the
@@ -2438,6 +3050,8 @@ pub struct VulkanBackend {
     /// whole device for a paged-MoE session before `moe_pager` was moved off it — see
     /// `backend_drop_frees_device_after_moe_pager`.
     bda_weight_arena: Mutex<Option<BdaWeightArena>>,
+    iq2s_grid: Option<Arc<dyn Buffer>>,
+    iq3s_grid: Option<Arc<dyn Buffer>>,
     /// Service-level elastic VRAM arena. Kept on backend handles rather than `VulkanShared`
     /// because its physical shard buffers retain `Arc<VulkanShared>` and would otherwise form a
     /// device-leaking reference cycle.
@@ -2446,10 +3060,10 @@ pub struct VulkanBackend {
     /// the write side because both primary and auxiliary graphs allocate elastic scratch lazily;
     /// the thread-local owner lets those nested allocations reuse the non-reentrant lease.
     unified_exec: Arc<RwLock<()>>,
-    /// Runtime ownership across backend forks. Switching between LLM and an auxiliary client drops
-    /// only the inactive client's phase scratch; same-client token execution stays untouched.
+    /// Independent runtime caches across clients sharing the serialized execution gate.
     unified_phases: Arc<UnifiedPhaseRegistry>,
     unified_phase_id: u64,
+    auxiliary_runtime_reaper: Option<AuxiliaryRuntimeReaper>,
     /// Auxiliary-engine allocation routing. `None` keeps every established LLM allocation path;
     /// an Embedding fork sends only weights and graph activations into the shared elastic arena.
     unified_client: Option<UnifiedClient>,
@@ -2476,6 +3090,7 @@ struct UnifiedPhaseState {
     active: Option<u64>,
     next_id: u64,
     arenas: Vec<(u64, std::sync::Weak<Mutex<adapter::RuntimePhaseArena>>)>,
+    idle_reclaimers: Vec<(u64, Weak<dyn IdleResourceReclaimer>)>,
 }
 
 struct UnifiedPhaseRegistry {
@@ -2491,6 +3106,7 @@ impl UnifiedPhaseRegistry {
                 active: None,
                 next_id: Self::PRIMARY_ID + 1,
                 arenas: vec![(Self::PRIMARY_ID, Arc::downgrade(primary))],
+                idle_reclaimers: Vec::new(),
             }),
         })
     }
@@ -2503,28 +3119,177 @@ impl UnifiedPhaseRegistry {
         id
     }
 
-    /// Return true only for a real client transition. The caller holds `unified_exec`, so clearing
-    /// upgraded peer caches outside the registry lock cannot race another activation.
+    fn register_idle_reclaimer(&self, owner: u64, reclaimer: Weak<dyn IdleResourceReclaimer>) {
+        let mut state = self.state.lock().unwrap();
+        state
+            .idle_reclaimers
+            .retain(|(_, entry)| entry.strong_count() != 0);
+        state.idle_reclaimers.push((owner, reclaimer));
+    }
+
+    fn idle_reclaim_candidates(&self, current: u64) -> Vec<Arc<dyn IdleResourceReclaimer>> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .idle_reclaimers
+            .retain(|(_, entry)| entry.strong_count() != 0);
+        state
+            .idle_reclaimers
+            .iter()
+            .filter(|(owner, _)| *owner != current)
+            .filter_map(|(_, entry)| entry.upgrade())
+            .collect()
+    }
+
+    /// Track transitions without destroying another client's reusable workspace.
     fn activate(&self, id: u64) -> bool {
-        let peers = {
-            let mut state = self.state.lock().unwrap();
-            state.arenas.retain(|(_, arena)| arena.strong_count() != 0);
-            if state.active == Some(id) {
-                return false;
-            }
-            state.active = Some(id);
-            state
-                .arenas
-                .iter()
-                .filter_map(|&(peer_id, ref arena)| {
-                    (peer_id != id).then(|| arena.upgrade()).flatten()
-                })
-                .collect::<Vec<_>>()
-        };
-        for arena in peers {
-            arena.lock().unwrap().release_phase();
+        let mut state = self.state.lock().unwrap();
+        state.arenas.retain(|(_, arena)| arena.strong_count() != 0);
+        if state.active == Some(id) {
+            return false;
         }
+        state.active = Some(id);
         true
+    }
+
+    /// The caller holds the execution gate. Prefer auxiliary caches, then primary scratch;
+    /// never reclaim the current execute's workspace, which may already be referenced by commands.
+    fn reclaim_candidates(&self, current: u64) -> Vec<Arc<Mutex<adapter::RuntimePhaseArena>>> {
+        let mut state = self.state.lock().unwrap();
+        state.arenas.retain(|(_, arena)| arena.strong_count() != 0);
+        let mut peers = state
+            .arenas
+            .iter()
+            .filter_map(|&(id, ref arena)| {
+                (id != current)
+                    .then(|| arena.upgrade().map(|arena| (id, arena)))
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        peers.sort_by_key(|(id, _)| *id == Self::PRIMARY_ID);
+        peers.into_iter().map(|(_, arena)| arena).collect()
+    }
+
+    fn claim_with_reclaim<T>(
+        &self,
+        current: u64,
+        mut claim: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let mut error = match claim() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        for arena in self.reclaim_candidates(current) {
+            arena.lock().unwrap().release_phase();
+            match claim() {
+                Ok(value) => return Ok(value),
+                Err(next) => error = next,
+            }
+        }
+        // Callbacks run without the registry lock and must never wait on a request-owned lock.
+        // Preserve the successful fast path and exhaust the existing scratch recovery first.
+        for reclaimer in self.idle_reclaim_candidates(current) {
+            if reclaimer.try_reclaim_idle() {
+                match claim() {
+                    Ok(value) => return Ok(value),
+                    Err(next) => error = next,
+                }
+            }
+        }
+        Err(error)
+    }
+}
+
+const AUXILIARY_RUNTIME_IDLE: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct AuxiliaryRuntimeDeadline {
+    deadline: Option<Instant>,
+    stop: bool,
+}
+
+impl AuxiliaryRuntimeDeadline {
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+}
+
+struct AuxiliaryRuntimeReaper {
+    state: Arc<(Mutex<AuxiliaryRuntimeDeadline>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AuxiliaryRuntimeReaper {
+    fn spawn(
+        arena: &Arc<Mutex<adapter::RuntimePhaseArena>>,
+        gate: &Arc<RwLock<()>>,
+    ) -> Result<Self> {
+        let state = Arc::new((
+            Mutex::new(AuxiliaryRuntimeDeadline::default()),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let arena = Arc::downgrade(arena);
+        let gate = Arc::downgrade(gate);
+        let worker = std::thread::Builder::new()
+            .name("infr-aux-runtime-idle".into())
+            .spawn(move || {
+                let (state, changed) = &*worker_state;
+                let mut idle = state.lock().unwrap();
+                loop {
+                    if idle.stop {
+                        return;
+                    }
+                    let Some(deadline) = idle.deadline else {
+                        idle = changed.wait(idle).unwrap();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if !idle.expired(now) {
+                        idle = changed.wait_timeout(idle, deadline - now).unwrap().0;
+                        continue;
+                    }
+                    let Some(gate) = gate.upgrade() else { return };
+                    // Do not wait on the GPU gate while holding the deadline lock: the executing
+                    // client refreshes its deadline before releasing that same gate.
+                    match gate.try_write() {
+                        Ok(_exclusive) => {
+                            if let Some(arena) = arena.upgrade() {
+                                arena.lock().unwrap().release_phase();
+                            }
+                            idle.deadline = None;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            idle = changed
+                                .wait_timeout(idle, Duration::from_millis(20))
+                                .unwrap()
+                                .0;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => return,
+                    };
+                }
+            })
+            .map_err(|error| be(format!("start auxiliary runtime reaper: {error}")))?;
+        Ok(Self {
+            state,
+            worker: Some(worker),
+        })
+    }
+
+    fn arm(&self) {
+        let (state, changed) = &*self.state;
+        state.lock().unwrap().deadline = Some(Instant::now() + AUXILIARY_RUNTIME_IDLE);
+        changed.notify_one();
+    }
+}
+
+impl Drop for AuxiliaryRuntimeReaper {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.state;
+        state.lock().unwrap().stop = true;
+        changed.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -2615,15 +3380,22 @@ fn physical_vram_info(
     }
 }
 
-fn vram_info(s: &VulkanShared) -> VramInfo {
+fn raw_vram_info(s: &VulkanShared) -> VramInfo {
     physical_vram_info(
         &s.instance,
         s.physical_device,
         s.caps.unified_memory,
         s.largest_device_local_heap_only,
         s.has_mem_budget,
-        s.device_used.load(Ordering::Relaxed),
+        s.budget_used(),
     )
+}
+
+fn vram_info(s: &VulkanShared) -> VramInfo {
+    let vram = raw_vram_info(s);
+    s.unified_ram.as_ref().map_or(vram, |ram| {
+        ram.snapshot(vram, infr_core::hostmem::available_bytes())
+    })
 }
 
 /// RAII scope for a weight-load progress bar (see [`VulkanBackend::weight_progress`]). While alive,
@@ -2642,8 +3414,16 @@ impl Drop for WeightProgress {
         // Drain the staging ring FIRST: its copies are still in flight (we fence per slot instead
         // of stalling the queue per tensor), and the weights must be fully resident before the
         // loader records a forward.
-        self.shared.drain_staging_ring();
-        if let Some(pb) = self.shared.weight_pb.lock().unwrap().take() {
+        if let Err(error) = self.shared.drain_staging_ring() {
+            tracing::error!("[infr] weight-progress drain failed: {error}");
+        }
+        if let Some(pb) = self
+            .shared
+            .weight_pb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             pb.finish_and_clear();
         }
         // Post-load memory-hygiene visibility (`prof.vram`): the LIVE in-use figure right
@@ -2690,6 +3470,14 @@ impl VulkanBackend {
         &self.shared.caps
     }
 
+    /// True on the AMD proprietary Windows driver (amdvlk / LLPC). Kernel-tier picks use this to
+    /// dodge driver compiler faults — the hd256 fused flash build is the current case, see
+    /// `attn_flash_warp_hd256.comp`'s UNROLL macro. RADV (`AMD_OPEN_SOURCE`) and every other vendor
+    /// get the default build.
+    pub(crate) fn is_amd_proprietary_driver(&self) -> bool {
+        self.shared.amd_proprietary_driver
+    }
+
     /// The measured Windows/RDNA3 decode policy. Keep the unmeasured Linux/RADV path unchanged,
     /// and keep architecture quirks out of the backend-neutral capability API.
     pub(crate) fn prefers_generic_hd256_decode(&self) -> bool {
@@ -2706,6 +3494,195 @@ impl VulkanBackend {
     /// long-context K/V reads while staying within RDNA3's 32 KiB workgroup-memory limit.
     pub(crate) fn prefers_hd256_prefill_br128_f16score(&self) -> bool {
         cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+    }
+
+    /// The Qwen3.8 HC-down PF4 layout measured on Windows/Navi 31. Other drivers and architectures
+    /// retain the established kernel until separately validated.
+    pub(crate) fn prefers_qwen_hc_down_prefetch4(&self) -> bool {
+        cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+    }
+
+    /// IQ4_NL pair-table MMQ was measured on Windows/Navi 31; other architectures keep the
+    /// scalar codebook kernel until their occupancy and initialization costs are validated.
+    pub(crate) fn prefers_iq4_pair_lut(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    pub(crate) fn prefers_deltanet_fused_norm(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    pub(crate) fn prefers_kquant_packed_decode(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    pub(crate) fn prefers_q8_prefill_bm128(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+            && self.shared.caps.name.contains("Radeon RX 7900 XTX")
+    }
+
+    pub(crate) fn prefers_segmented_q8_decode(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    pub(crate) fn prefers_hc_up_mix(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    pub(crate) fn prefers_ple_gate_norm_lds(&self) -> bool {
+        ple_gate_norm_lds_device_ok(
+            cfg!(target_os = "windows"),
+            self.shared.device_arch,
+            &self.shared.caps,
+        )
+    }
+
+    pub(crate) fn prefers_silu_quant_q8(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+            && self.shared.exact_silu_quant_order
+    }
+
+    pub(crate) fn prefers_qsa_topk_ordered(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+            && !self.shared.caps.integrated
+    }
+
+    /// The hd256/Q8/GQA4 replay layout measured on Windows/Navi 31. Its register/LDS tradeoff is
+    /// device-sensitive, so unmeasured drivers and architectures
+    /// retain the established per-query-head replay kernel even when the feature knobs are enabled.
+    pub(crate) fn prefers_q8_decode_gqa4_replay(&self) -> bool {
+        cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+    }
+
+    /// The planar-Q8 hd256 query-int8 path measured on Windows/Navi 31. Packed integer-dot is
+    /// still checked separately; other devices retain fp16 Q.K until they have matched A/B data.
+    pub(crate) fn prefers_q8_qk_i8(&self) -> bool {
+        cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+    }
+
+    fn measured_decode_kernel_device(&self) -> bool {
+        cfg!(target_os = "windows") && self.shared.device_arch == crate::caps::DeviceArch::AmdRdna3
+    }
+
+    pub(crate) fn use_paged_grid_buffer(&self, k: usize, n: usize, rows: usize) -> bool {
+        use_paged_grid_buffer(
+            self.cfg().kernels.vulkan.gemv.id_grid_buffer,
+            self.measured_decode_kernel_device(),
+            k,
+            n,
+            rows,
+        )
+    }
+
+    pub(crate) fn paged_grid_buffer_nr(&self) -> u32 {
+        self.cfg()
+            .kernels
+            .vulkan
+            .gemv
+            .id_grid_buffer_nr
+            .unwrap_or_else(|| {
+                if self.measured_decode_kernel_device() {
+                    2
+                } else {
+                    4
+                }
+            })
+    }
+
+    pub(crate) fn use_q8_wave32(&self) -> bool {
+        self.cfg()
+            .kernels
+            .vulkan
+            .gemv
+            .q8_wave32
+            .unwrap_or_else(|| self.measured_decode_kernel_device())
+    }
+
+    pub(crate) fn use_decode_down_overlap(&self, rows: usize, min_context: u32) -> bool {
+        use_decode_down_overlap(
+            self.cfg().kernels.vulkan.decode_down_overlap,
+            self.measured_decode_kernel_device(),
+            rows,
+            min_context,
+        )
+    }
+
+    pub(crate) fn use_decode_sparse_lut(
+        &self,
+        rows: usize,
+        decode_rows: Option<usize>,
+        mtp_verify: bool,
+    ) -> bool {
+        use_small_decode_policy(
+            self.cfg().kernels.vulkan.decode_sparse_lut,
+            self.measured_decode_kernel_device(),
+            rows,
+            decode_rows,
+            mtp_verify,
+        )
+    }
+
+    pub(crate) fn use_decode_early_submit(
+        &self,
+        rows: usize,
+        decode_rows: Option<usize>,
+        mtp_verify: bool,
+    ) -> bool {
+        use_small_decode_policy(
+            self.cfg().kernels.vulkan.decode_early_submit,
+            self.measured_decode_kernel_device(),
+            rows,
+            decode_rows,
+            mtp_verify,
+        )
+    }
+
+    pub(crate) fn cpu_miss_worker(&self) -> Option<&cpu_miss::Worker> {
+        let cfg = &self.cfg().kernels.vulkan;
+        self.cpu_miss
+            .get_or_init(|| {
+                cpu_miss::Worker::new_options(
+                    cfg.cpu_miss_threads,
+                    cfg.cpu_miss_push,
+                    cfg.cpu_miss_split_acc,
+                    cfg.cpu_miss_flush_denormals,
+                    cfg.cpu_miss_spin,
+                    cfg.cpu_miss_grouped_dot,
+                    cfg.cpu_miss_idle_park,
+                    if cfg.cpu_miss_token_park {
+                        cfg.cpu_miss_poll
+                    } else {
+                        0
+                    },
+                    self.cfg().prof.cpu_miss_fixture_dir.clone(),
+                )
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn use_qsa_topk_scan(&self, rows: usize, top: usize, parallel: bool) -> bool {
+        use_qsa_topk_scan(
+            self.cfg().kernels.vulkan.qsa_topk_scan,
+            self.measured_decode_kernel_device(),
+            rows,
+            top,
+            parallel,
+        )
     }
 
     /// Borrowed engine configuration — every knob this backend (and the seam code holding it)
@@ -2846,6 +3823,15 @@ impl VulkanBackend {
                     exts.iter()
                         .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
                 };
+                let pci_address = has(c"VK_EXT_pci_bus_info").then(|| {
+                    let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+                    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+                    unsafe { instance.get_physical_device_properties2(pd, &mut props) };
+                    format!(
+                        "{:04x}:{:02x}:{:02x}.{:x}",
+                        pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
+                    )
+                });
                 let integrated = p.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
                 let vram = physical_vram_info(
                     &instance,
@@ -2870,6 +3856,9 @@ impl VulkanBackend {
                 out.push(DeviceInfo {
                     index,
                     name,
+                    vendor_id: p.vendor_id,
+                    device_id: p.device_id,
+                    pci_address,
                     device_type: device_type_str(p.device_type),
                     integrated,
                     vram_bytes,
@@ -2953,6 +3942,11 @@ impl VulkanBackend {
     }
 
     fn new_selected(explicit_index: Option<usize>, cfg: Arc<Config>) -> Result<Self> {
+        cfg.kernels
+            .vulkan
+            .validate_attention_splits()
+            .map_err(|e| be(e.to_string()))?;
+
         // Apple: the Vulkan backend is DELIBERATELY unsupported (the only Vulkan on Apple is
         // MoltenVK, which lacks features this backend depends on — e.g. `bufferDeviceAddress` for
         // the paged MoE arena — and is slower than talking to Metal directly). infr ships a NATIVE
@@ -3096,6 +4090,17 @@ impl VulkanBackend {
             .position(|p| p.queue_flags.contains(vk::QueueFlags::COMPUTE))
             .map(|i| i as u32)
             .ok_or_else(|| be("no compute queue family found"))?;
+        #[cfg(test)]
+        let test_aux_compute = std::env::var("MOE4ALL_TEST_AUX_COMPUTE_QUEUE")
+            .ok()
+            .as_deref()
+            == Some("1");
+        #[cfg(test)]
+        if test_aux_compute && qf_props[queue_family_index as usize].queue_count < 2 {
+            return Err(be(
+                "test auxiliary compute queue requires main-family queue_count >= 2",
+            ));
+        }
         let dedicated_transfer_family_index = qf_props
             .iter()
             .position(|p| {
@@ -3118,6 +4123,46 @@ impl VulkanBackend {
                 .iter()
                 .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
         };
+
+        #[cfg(test)]
+        let indirect_copy_support = unsafe {
+            crate::indirect_copy::query(
+                &instance,
+                physical_device,
+                has_ext(crate::indirect_copy::EXTENSION_NAME),
+            )
+        };
+        #[cfg(test)]
+        let enable_indirect_copy =
+            indirect_copy_support.supports_queue(qf_props[queue_family_index as usize].queue_flags);
+
+        #[cfg(test)]
+        let test_shader_clock =
+            shader_clock_test_opt_in(std::env::var_os("MOE4ALL_TEST_SHADER_CLOCK").as_deref());
+        #[cfg(not(test))]
+        let test_shader_clock = false;
+        #[cfg(test)]
+        let mut shader_clock_ci = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
+        #[cfg(test)]
+        if test_shader_clock {
+            if !has_ext(c"VK_KHR_shader_clock") {
+                return Err(be(
+                    "MOE4ALL_TEST_SHADER_CLOCK=1 requires VK_KHR_shader_clock",
+                ));
+            }
+            let mut clock_features =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut shader_clock_ci);
+            unsafe { instance.get_physical_device_features2(physical_device, &mut clock_features) };
+            if shader_clock_ci.shader_subgroup_clock == vk::FALSE {
+                return Err(be(
+                    "MOE4ALL_TEST_SHADER_CLOCK=1 requires shaderSubgroupClock",
+                ));
+            }
+            // Enable only reported bits; device-clock timestamps remain optional.
+            shader_clock_ci.shader_subgroup_clock = vk::TRUE;
+            shader_clock_ci.shader_device_clock =
+                u32::from(shader_clock_ci.shader_device_clock != vk::FALSE);
+        }
 
         let has_coop_matrix = has_ext(c"VK_KHR_cooperative_matrix");
         let has_16bit_storage = has_ext(c"VK_KHR_16bit_storage");
@@ -3192,6 +4237,8 @@ impl VulkanBackend {
         // Intel Arc/ANV that RADV runs never reproduce because the classic pools are never created
         // here). Test/diagnosis knob only.
         let has_push_descriptor = has_ext(c"VK_KHR_push_descriptor") && vkcfg.push_desc;
+        let probe_conditional =
+            has_ext(c"VK_EXT_conditional_rendering") && vkcfg.decode_gpu_resident;
 
         // ── probe features (via VK 1.1 get_physical_device_features2) ─────────
         // Memory model and subgroup-size-control are probed rather than assumed: a portability
@@ -3212,6 +4259,7 @@ impl VulkanBackend {
         // all-reduce (a shared timeline signalled on one device, waited on another). Probed so we
         // never try to enable it where absent (which would fail create_device).
         let mut timeline_feat = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut conditional_feat = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
         let mut feat2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f16_feat)
             .push_next(&mut memmodel_feat)
@@ -3220,6 +4268,9 @@ impl VulkanBackend {
             .push_next(&mut intdot_feat)
             .push_next(&mut bda_feat)
             .push_next(&mut timeline_feat);
+        if probe_conditional {
+            feat2 = feat2.push_next(&mut conditional_feat);
+        }
         unsafe { instance.get_physical_device_features2(physical_device, &mut feat2) };
         // Core Vulkan 1.0 feature (no extension struct — `get_physical_device_features2` always
         // populates the chain's base `.features`). Several KV-cache dequant/attention shaders
@@ -3243,17 +4294,26 @@ impl VulkanBackend {
         // pushed feature struct (incl. `bda_feat`) until its last use, so the pushed structs can
         // only be read once `feat2` itself is done being touched.
         let has_bda = bda_feat.buffer_device_address != 0;
+        let has_conditional = probe_conditional && conditional_feat.conditional_rendering != 0;
         // The external-semaphore all-reduce needs BOTH the fd extension and the timeline feature
         // (read here, after `feat2`'s last use, for the same borrow reason as `has_bda`).
         let has_ext_sem = has_ext_sem_fd && timeline_feat.timeline_semaphore != 0;
         // The same transfer-only queue consumes either imported host RAM or a temporary
         // host-visible staging buffer. It therefore remains useful on devices that cannot expose
         // their expert arena through ReBAR or VK_EXT_external_memory_host (notably RDNA2).
-        let dedicated_transfer_family_index = (cfg.paging.host_dma
+        let dedicated_transfer_family_index = (cfg.paging.dedicated_transfer
             && timeline_feat.timeline_semaphore != 0)
             .then_some(dedicated_transfer_family_index)
             .flatten();
         let timeline_enabled = has_ext_sem || dedicated_transfer_family_index.is_some();
+        #[cfg(test)]
+        if test_aux_compute && timeline_feat.timeline_semaphore == 0 {
+            return Err(be(
+                "test auxiliary compute queue requires timeline semaphores",
+            ));
+        }
+        #[cfg(test)]
+        let timeline_enabled = timeline_enabled || test_aux_compute;
         // Hard requirement, not a fallback: the paged-MoE arena is addressed by a 64-bit device
         // pointer, so a device that cannot hand out one has no 64-bit address space for infr to
         // use. bufferDeviceAddress is core in Vulkan 1.2 and this backend targets 1.3, so on any
@@ -3557,6 +4617,10 @@ impl VulkanBackend {
 
         // ── build extension name list (only available ones) ────────────────────
         let mut ext_ptrs: Vec<*const i8> = Vec::new();
+        #[cfg(test)]
+        if enable_indirect_copy {
+            ext_ptrs.push(crate::indirect_copy::EXTENSION_NAME.as_ptr());
+        }
         if has_coop_matrix {
             ext_ptrs.push(c"VK_KHR_cooperative_matrix".as_ptr());
         }
@@ -3574,6 +4638,17 @@ impl VulkanBackend {
         }
         if has_push_descriptor {
             ext_ptrs.push(c"VK_KHR_push_descriptor".as_ptr());
+        }
+        if has_conditional {
+            ext_ptrs.push(c"VK_EXT_conditional_rendering".as_ptr());
+        }
+        if test_shader_clock {
+            ext_ptrs.push(c"VK_KHR_shader_clock".as_ptr());
+        }
+        let has_timeline_clock =
+            infr_core::timeline::device_enabled() && has_ext(c"VK_EXT_calibrated_timestamps");
+        if has_timeline_clock {
+            ext_ptrs.push(c"VK_EXT_calibrated_timestamps".as_ptr());
         }
         // The int8 dp4a decode GEMVs (native_mmv.comp, native_mmv_mrow.comp, native_mmv_id_q4k.comp,
         // mul_mat_vec_q.comp's dotPacked builtins) compile to SPIR-V with the DotProduct /
@@ -3626,6 +4701,14 @@ impl VulkanBackend {
         let queue_ci = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&priorities);
+        #[cfg(test)]
+        let test_main_priorities = [1.0f32, 1.0f32];
+        #[cfg(test)]
+        let queue_ci = if test_aux_compute {
+            queue_ci.queue_priorities(&test_main_priorities)
+        } else {
+            queue_ci
+        };
         let mut queue_cis = vec![queue_ci];
         if let Some(family) = dedicated_transfer_family_index {
             queue_cis.push(
@@ -3667,6 +4750,13 @@ impl VulkanBackend {
         // (chained below when `has_ext_sem`).
         let mut timeline_sem_ci =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let mut conditional_ci = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default()
+            .conditional_rendering(true);
+        #[cfg(test)]
+        let mut indirect_copy_ci = indirect_copy_support.enable_features();
+        #[cfg(test)]
+        let mut indirect_copy_sync2_ci = vk::PhysicalDeviceSynchronization2Features::default()
+            .synchronization2(indirect_copy_support.synchronization2);
 
         // Core 1.0 features (shaderInt16 — see the probe comment above): passed via
         // `enabled_features`, NOT a pNext-chained `PhysicalDeviceFeatures2` (the two are mutually
@@ -3695,6 +4785,17 @@ impl VulkanBackend {
         if timeline_enabled {
             device_ci = device_ci.push_next(&mut timeline_sem_ci);
         }
+        if has_conditional {
+            device_ci = device_ci.push_next(&mut conditional_ci);
+        }
+        #[cfg(test)]
+        if enable_indirect_copy && indirect_copy_support.synchronization2 {
+            device_ci = device_ci.push_next(&mut indirect_copy_sync2_ci);
+        }
+        #[cfg(test)]
+        if test_shader_clock {
+            device_ci = device_ci.push_next(&mut shader_clock_ci);
+        }
         // The two post-ash feature structs (see `vkext`): chained by hand, asking for exactly the
         // bits the device reported, and only when their tier is live. Both must outlive
         // `create_device`, which the block below guarantees.
@@ -3706,12 +4807,32 @@ impl VulkanBackend {
         if coopmat_f8.is_some() {
             unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut f8_ci) };
         }
+        #[cfg(test)]
+        if enable_indirect_copy {
+            unsafe { crate::vkext::chain_into_device_ci(&mut device_ci, &mut indirect_copy_ci) };
+        }
 
         let device = unsafe { instance.create_device(physical_device, &device_ci, None) }
             .map_err(|e| be(format!("create_device: {e}")))?;
         // Register the device so any Err below (subgroup-32/env guards, allocator build) destroys
         // it instead of leaking it — see `InstanceCleanup` above.
         cleanup.device = Some(device.clone());
+        #[cfg(test)]
+        let indirect_copy = if enable_indirect_copy {
+            unsafe {
+                crate::indirect_copy::Device::load(
+                    &instance,
+                    &device,
+                    indirect_copy_support,
+                    qf_props[queue_family_index as usize].queue_flags,
+                )
+            }
+        } else {
+            None
+        };
+        let timeline_clock = has_timeline_clock
+            .then(|| crate::timeline::Clock::new(&entry, &instance, &device, physical_device))
+            .flatten();
 
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
@@ -3735,17 +4856,39 @@ impl VulkanBackend {
         // Maintenance3 (core in Vulkan 1.1) carries `maxMemoryAllocationSize` — the weight arena
         // splits its up-front reservation into blocks no larger than this.
         let mut maint3_props = vk::PhysicalDeviceMaintenance3Properties::default();
+        let mut maint4_props = vk::PhysicalDeviceMaintenance4Properties::default();
+        let has_maint4_props = has_ext(c"VK_KHR_maintenance4")
+            || unsafe { instance.get_physical_device_properties(physical_device) }.api_version
+                >= vk::API_VERSION_1_3;
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut sgsize_props)
-            .push_next(&mut maint3_props);
+            .push_next(&mut maint3_props)
+            .push_next(&mut subgroup_props);
+        if has_maint4_props {
+            props2 = props2.push_next(&mut maint4_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2) };
         let props = props2.properties;
+        let compute_subgroup_operations = compute_subgroup_operations(
+            subgroup_props.supported_stages,
+            subgroup_props.supported_operations,
+        );
         // 0 = not reported → fall back to the Vulkan-guaranteed floor (2^30 = 1 GiB).
         let max_mem_alloc_size = if maint3_props.max_memory_allocation_size == 0 {
             1 << 30
         } else {
             maint3_props.max_memory_allocation_size
         };
+        let resident_weight_alignment =
+            BDA_WEIGHT_ALIGN.max(props.limits.min_storage_buffer_offset_alignment);
+        let resident_weight_block_cap = max_mem_alloc_size.min(BDA_ADDRESSING_UNIT_MAX).min(
+            if maint4_props.max_buffer_size == 0 {
+                max_mem_alloc_size
+            } else {
+                maint4_props.max_buffer_size
+            },
+        );
         let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -3762,9 +4905,11 @@ impl VulkanBackend {
 
         // infr's Vulkan compute kernels are written for a PINNED subgroup size of 32 (RDNA3 wave32):
         // rmsnorm / softmax / quant_q8 / the coopmat GEMM / attention QK+PV / flash / DeltaNet all
-        // dispatch via `kernel_sg(..., 32)`, which sets `requiredSubgroupSize=32` and FAILS pipeline
-        // creation on any device that can't provide a size-32 subgroup (no `subgroup_size_control`,
-        // or 32 outside `[minSubgroupSize, maxSubgroupSize]`). rmsnorm/softmax run on EVERY forward
+        // run at wave32. Explicit specializations dispatch via `kernel_sg(..., 32)`; the ordinary
+        // `kernel()` builder also inspects SPIR-V and safely pins subgroup-using modules to 32. Both
+        // set `requiredSubgroupSize=32` and FAIL pipeline creation on any device that can't provide
+        // it (no `subgroup_size_control`, or 32 outside `[minSubgroupSize, maxSubgroupSize]`).
+        // rmsnorm/softmax run on EVERY forward
         // and are NOT coopmat-gated, so gating only the coopmat caps wouldn't prevent the crash —
         // the whole backend needs 32. Refuse the Vulkan backend here (a clean Err, not a mid-forward
         // panic) so `gpu_available()`/the seam falls back to CPU. Every real target — RADV (32-64),
@@ -3865,6 +5010,7 @@ impl VulkanBackend {
             // kernels); the runner compiles the eligible qwen3 decode graph once.
             decode_replay: true,
             combined_gu: true,
+            qsa_prepare: true,
             embed_gather: true,
             gpu_sample: true,
             sample_rows: true,
@@ -3875,6 +5021,15 @@ impl VulkanBackend {
             // read-after-write barrier into one dispatch. INFR_NO_GATED_RMSNORM forces the split
             // form for A/B.
             gated_rmsnorm: true,
+            // Two F32 DeltaNet projections share one dispatch while retaining separate weights
+            // and outputs. The paired kernel mirrors every scalar/vec4/mrow shape tier.
+            linear_pair_f32: true,
+            linear_pair_q8: cfg.kernels.vulkan.q8_linear_pair
+                && cfg!(target_os = "windows")
+                && !integrated
+                && device_arch == crate::caps::DeviceArch::AmdRdna3,
+            // Qwen3.8 decode-only mixed Q8_0 down + scaled SiLU + F32 inject dispatch.
+            qwen_hc_down_inject: true,
             // Every KV write/read kernel maps position -> row modulo the cache's row capacity
             // (identity on full-context caches), so SWA layers may get window-sized ring caches.
             kv_swa_ring: true,
@@ -4050,6 +5205,27 @@ impl VulkanBackend {
         // Built before `instance`/`device` move into `VulkanShared` below.
         let push_descriptor =
             has_push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let conditional_rendering = has_conditional
+            .then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
+        if vkcfg.decode_gpu_resident {
+            if has_conditional {
+                tracing::info!(
+                    layers = vkcfg.decode_gpu_resident_layers,
+                    submit_layers = if vkcfg.decode_gpu_resident_submit_layers == 0 {
+                        "auto".to_owned()
+                    } else {
+                        vkcfg.decode_gpu_resident_submit_layers.to_string()
+                    },
+                    hit_first = vkcfg.decode_gpu_resident_hit_first,
+                    early_recovery = vkcfg.decode_gpu_resident_early_recovery,
+                    "[infr] GPU-resident paged Decode controller enabled"
+                );
+            } else {
+                tracing::warn!(
+                    "[infr] GPU-resident paged Decode unavailable: device lacks VK_EXT_conditional_rendering; using CPU-controlled paging"
+                );
+            }
+        }
 
         // External-memory fd loader (`vkGetMemoryFdKHR`/`vkGetMemoryFdPropertiesKHR`) — present only
         // when the device extension was enabled above. `Some` here is the sole gate the P2P path
@@ -4083,19 +5259,23 @@ impl VulkanBackend {
                 submit_timestamp_period_ns,
             ) {
                 Ok(queue) => {
-                    tracing::info!(
-                        "[infr] host DMA: dedicated transfer queue family {family} enabled"
-                    );
+                    tracing::info!("[infr] pager: dedicated transfer queue family {family} enabled");
                     Some(Mutex::new(queue))
                 }
                 Err(error) => {
                     tracing::warn!(
-                        "[infr] host DMA: dedicated transfer queue unavailable ({error}); using the main queue"
+                        "[infr] pager: dedicated transfer queue unavailable ({error}); using the main queue"
                     );
                     None
                 }
             }
         });
+        tracing::info!(
+            host_import_requested = cfg.paging.host_dma,
+            dedicated_transfer_requested = cfg.paging.dedicated_transfer,
+            dedicated_transfer_active = dedicated_transfer.is_some(),
+            "[infr] pager transfer policy"
+        );
         let queue_access = Arc::new(Mutex::new(()));
         let vram_keepalive = if needs_amd_windows_vram_keepalive(
             &device_probe,
@@ -4124,37 +5304,78 @@ impl VulkanBackend {
 
         let runtime_phase = Arc::new(Mutex::new(adapter::RuntimePhaseArena::default()));
         let unified_phases = UnifiedPhaseRegistry::new(&runtime_phase);
-        let backend = Self {
+        let unified_ram = caps.unified_memory.then(|| {
+            let resident = infr_core::hostmem::process_resident_bytes();
+            let limit = infr_core::hostmem::unified_device_budget_for_snapshot(
+                &cfg,
+                infr_core::hostmem::available_bytes(),
+                infr_core::hostmem::total_bytes(),
+                resident,
+            );
+            tracing::info!(
+                shared_device_budget_bytes = limit,
+                host_baseline_resident_bytes = resident,
+                "[infr] UMA RAM and Vulkan heaps share one process budget; device allocations are charged once, not added to an independent RAM cache"
+            );
+            UnifiedRamBudget {
+                limit,
+                used: AtomicU64::new(0),
+            }
+        });
+        let mut backend = Self {
             decode_prefetch: Mutex::new(None),
+            cpu_miss: std::sync::OnceLock::new(),
             moe_pager: Arc::new(Mutex::new(None)),
             session_finalization_deferred: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dense_pager: Mutex::new(None),
             runtime_phase,
             bda_weight_arena: Mutex::new(None),
+            iq2s_grid: None,
+            iq3s_grid: None,
             unified_pool: Arc::new(Mutex::new(None)),
             unified_exec: Arc::new(RwLock::new(())),
             unified_phases,
             unified_phase_id: UnifiedPhaseRegistry::PRIMARY_ID,
+            auxiliary_runtime_reaper: None,
             unified_client: None,
             cfg,
             shared: Arc::new(VulkanShared {
                 _entry: entry,
                 instance,
                 physical_device,
+                // This fusion preserves the split shader's measured driver arithmetic order.
+                // Unknown compilers retain the original pair until exactness is qualified.
+                exact_silu_quant_order: device_probe.driver_id_reported
+                    && device_probe.driver_id == vk::DriverId::AMD_PROPRIETARY
+                    && props.driver_version == 8_389_003,
+                narrow_f32_device: crate::narrow_projection::device_eligible(
+                    &device_probe,
+                    device_arch,
+                    has_bda,
+                    cfg!(target_os = "windows"),
+                ),
+                amd_proprietary_driver: device_probe.driver_id_reported
+                    && device_probe.driver_id == vk::DriverId::AMD_PROPRIETARY,
                 device,
                 queue,
                 queue_family_index,
                 dedicated_transfer,
+                dedicated_transfer_keepalive_pending: AtomicBool::new(false),
+                #[cfg(test)]
+                indirect_copy,
                 queue_access,
                 vram_keepalive,
                 queue_submit_failure: AtomicI32::new(vk::Result::SUCCESS.as_raw()),
+                resource_epoch: AtomicU64::new(1),
                 cmd_pool: Mutex::new(cmd_pool),
                 recorder_cmds: Mutex::new(Vec::new()),
+                recorder_prepared_pools: recorder::PreparedPoolCache::default(),
                 recorder_desc_pools: Mutex::new(Vec::new()),
                 recorder_fences: Mutex::new(Vec::new()),
                 recorder_submit_query_pools: Mutex::new(Vec::new()),
                 allocator: ManuallyDrop::new(Mutex::new(allocator)),
                 caps,
+                compute_subgroup_operations,
                 device_arch,
                 largest_device_local_heap_only: uses_largest_device_local_heap_only(
                     device_probe.vendor_id,
@@ -4163,9 +5384,12 @@ impl VulkanBackend {
                 ),
                 has_mem_budget,
                 max_mem_alloc_size,
+                resident_weight_alignment,
+                resident_weight_block_cap,
                 max_push_constants: props.limits.max_push_constants_size,
                 i8cm_layout_ok: OnceLock::new(),
                 push_descriptor,
+                conditional_rendering,
                 external_memory_fd,
                 has_dma_buf: has_ext_mem_dma_buf,
                 external_memory_host,
@@ -4181,6 +5405,7 @@ impl VulkanBackend {
                 pcache,
                 weight_pb: Mutex::new(None),
                 device_used: AtomicU64::new(0),
+                unified_ram,
                 act_live: AtomicU64::new(0),
                 act_peak: AtomicU64::new(0),
                 submit_dispatch_cap: AtomicUsize::new(submit_dispatch_cap),
@@ -4189,6 +5414,8 @@ impl VulkanBackend {
                 submit_auto_tuner: Mutex::new(submit_auto_tuner),
                 submit_timestamp_period_ns,
                 submit_timestamp_valid_bits,
+                timeline_clock,
+                timeline_query_pools: Arc::new(Mutex::new(Vec::new())),
                 uma_overflow_type,
                 host_overflow_type,
                 kv_spill: SpillTally::default(),
@@ -4199,6 +5426,29 @@ impl VulkanBackend {
         // The int8 coopmat tier's accumulator-layout check — a real dispatch, so it can only run
         // once the backend exists. No-op unless that tier is actually asked for.
         backend.verify_i8_coopmat_layout();
+
+        if backend
+            .cfg()
+            .kernels
+            .vulkan
+            .gemv
+            .id_grid_buffer
+            .unwrap_or(backend.measured_decode_kernel_device())
+        {
+            let words: Vec<u32> = infr_core::iquant_grids::IQ2S_GRID
+                .iter()
+                .flat_map(|&word| [word as u32, (word >> 32) as u32])
+                .collect();
+            let grid = backend.make_buf(words.len() * 4, MemoryLocation::GpuOnly, "iq2s-grid")?;
+            backend.upload(&grid, bytemuck::cast_slice(&words))?;
+            backend.iq2s_grid = Some(Arc::new(grid));
+            let grid = backend.make_buf(2048, MemoryLocation::GpuOnly, "iq3s-grid")?;
+            backend.upload(
+                &grid,
+                bytemuck::cast_slice(&infr_core::iquant_grids::IQ3S_GRID),
+            )?;
+            backend.iq3s_grid = Some(Arc::new(grid));
+        }
 
         Ok(backend)
     }
@@ -4421,14 +5671,46 @@ impl VulkanBackend {
         offset: usize,
         len: usize,
     ) -> Result<ImportedHostShard> {
+        if self.cfg.kernels.vulkan.decode_gpu_resident_copy != Some(false)
+            && self.shared.caps.buffer_device_address
+        {
+            match self.try_import_host_shard_with_address(
+                ext,
+                Arc::clone(&owner),
+                offset,
+                len,
+                true,
+            ) {
+                Ok(shard) => return Ok(shard),
+                Err(error) => {
+                    tracing::debug!(%error, "GPU-copy host alias unavailable; retaining ordinary DMA import")
+                }
+            }
+        }
+        self.try_import_host_shard_with_address(ext, owner, offset, len, false)
+    }
+
+    fn try_import_host_shard_with_address(
+        &self,
+        ext: &ash::ext::external_memory_host::Device,
+        owner: Arc<AlignedHostBuffer>,
+        offset: usize,
+        len: usize,
+        device_address: bool,
+    ) -> Result<ImportedHostShard> {
         let device = &self.shared.device;
         let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
         let queue_families = self.shared.dedicated_transfer_families();
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if device_address {
+            usage |=
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         let mut info = vk::BufferCreateInfo::default()
             .push_next(&mut external)
             .size(len as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+            .usage(usage);
         if let Some(families) = queue_families.as_ref() {
             info = info
                 .sharing_mode(vk::SharingMode::CONCURRENT)
@@ -4487,10 +5769,15 @@ impl VulkanBackend {
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(handle_type)
             .host_pointer(host_ptr.cast());
-        let allocation = vk::MemoryAllocateInfo::default()
+        let mut address_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut allocation = vk::MemoryAllocateInfo::default()
             .push_next(&mut import)
             .allocation_size(requirements.size)
             .memory_type_index(memory_type_index);
+        if device_address {
+            allocation = allocation.push_next(&mut address_flags);
+        }
         let memory = unsafe { device.allocate_memory(&allocation, None) }.map_err(|e| {
             unsafe { device.destroy_buffer(buffer, None) };
             be(format!("import host shard {offset}..{}: {e}", offset + len,))
@@ -4502,6 +5789,9 @@ impl VulkanBackend {
             }
             return Err(be(format!("bind imported-host shard at {offset}: {e}")));
         }
+        let own_addr = device_address.then(|| unsafe {
+            device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        });
         let imported: Arc<dyn Buffer> = Arc::new(VkBuffer {
             shared: Arc::clone(&self.shared),
             buffer,
@@ -4514,7 +5804,7 @@ impl VulkanBackend {
             mem_size: requirements.size,
             location: MemoryLocation::CpuToGpu,
             sub_offset: 0,
-            own_addr: None,
+            own_addr,
             act_bytes: 0,
         });
         Ok(ImportedHostShard {
@@ -4592,7 +5882,7 @@ impl VulkanBackend {
             0,
             // The kernel this probes is dispatched at a pinned subgroup 32, and its lane->element
             // arithmetic only holds there; pin the probe identically.
-            Some(32),
+            crate::ops::SubgroupContract::Fixed(32),
             self.shared.push_descriptor.is_some(),
             self.shared.max_push_constants,
         )?;
@@ -4707,8 +5997,8 @@ impl VulkanBackend {
 
     /// Finish and release the temporary weight-upload ring before a caller measures live device
     /// room for a steady-state arena. Idempotent: the weight-progress guard may call it again.
-    pub fn finish_resident_uploads(&self) {
-        self.shared.drain_staging_ring();
+    pub fn finish_resident_uploads(&self) -> Result<()> {
+        self.shared.drain_staging_ring()
     }
 
     /// Allocate device-local dedicated buffers used only as a physical load-time reservation.
@@ -4771,6 +6061,14 @@ impl VulkanBackend {
 
     /// `INFR_PAGER_STATS=1` reporting hook — a no-op when no paged model is loaded.
     pub fn print_moe_pager_stats(&self) {
+        if self.cfg().paging.stats {
+            self.with_unified_gate(|| {
+                if let Some(session) = self.moe_pager.lock().unwrap().as_ref() {
+                    session.print_stats_with_owner(self);
+                }
+            });
+            return;
+        }
         if let Some(s) = self.moe_pager.lock().unwrap().as_ref() {
             s.print_stats_if_enabled();
         }
@@ -4867,15 +6165,25 @@ impl VulkanBackend {
     /// the room only before this backend has allocated — which is when placement runs.
     pub fn alloc_room(&self) -> u64 {
         let vram = self.vram();
-        let tracked_used = self.shared.device_used.load(Ordering::Relaxed);
-        infr_core::budget::unified_vram_room_for_profile(
+        let tracked_used = self.shared.budget_used();
+        let room = infr_core::budget::unified_vram_room_for_profile(
             vram.total,
             backend_physical_alloc_room(vram, tracked_used),
             tracked_used,
             self.cfg.device.vram_budget,
             self.cfg.device.vram_reserve,
             self.cfg.device.auto_profile,
+        );
+        let explicit_limit =
+            self.cfg.device.vram_budget.is_some() || self.cfg.device.vram_reserve.is_some();
+        automatic_device_vram_budget_cap(
+            vram.total,
+            self.shared.device_arch,
+            self.cfg.device.auto_profile,
+            explicit_limit,
+            cfg!(target_os = "windows"),
         )
+        .map_or(room, |cap| room.min(cap.saturating_sub(tracked_used)))
     }
 
     /// Device-memory budget guard: hard-error BEFORE a device-local allocation of `want` bytes
@@ -4900,6 +6208,7 @@ impl VulkanBackend {
         const CHECK_MIN: u64 = 1 << 20; // 1 MiB
         let unified_limit = self.cfg.device.vram_budget.is_some()
             || self.cfg.device.vram_reserve.is_some()
+            || self.shared.unified_ram.is_some()
             || infr_core::test_resource::active().is_some();
         if (want < CHECK_MIN && !unified_limit) || self.cfg.kernels.vulkan.no_vram_guard {
             return Ok(());
@@ -4910,13 +6219,13 @@ impl VulkanBackend {
         if self.vram_budget_fits(want) {
             return Ok(());
         }
-        let v = self.vram();
+        let v = raw_vram_info(&self.shared);
         let global_used = if v.live {
             v.total.saturating_sub(v.available)
         } else {
-            self.shared.device_used.load(Ordering::Relaxed)
+            self.shared.budget_used()
         };
-        let process_used = self.shared.device_used.load(Ordering::Relaxed);
+        let process_used = self.shared.budget_used();
         let physical_budget = v.total.saturating_sub(GUARD_HEADROOM).saturating_sub(
             self.cfg
                 .device
@@ -4930,7 +6239,7 @@ impl VulkanBackend {
             .map(|spec| spec.resolve(v.total).min(v.total));
         Err(be(format!(
             "{} budget exceeded: {} requested with {} physical / {} backend bytes already in use; \
-                 {} remains under the unified limit (physical cap {}, configured cap {}). \
+                 {} remains under the unified limit (physical cap {}, configured cap {}, shared RAM cap {}). \
                  Refusing to over-commit: exceeding it doesn't fail \
                  cleanly — the driver evicts (weights get read back over the bus) or the device is \
                  lost (TDR) mid-inference. Use a smaller context (INFR_CTX), a smaller/more- \
@@ -4943,6 +6252,11 @@ impl VulkanBackend {
             fmt_bytes(self.alloc_room()),
             fmt_bytes(physical_budget),
             configured_budget.map_or_else(|| "unlimited".to_owned(), fmt_bytes),
+            self.shared
+                .unified_ram
+                .as_ref()
+                .and_then(|ram| ram.limit)
+                .map_or_else(|| "not applicable".to_owned(), fmt_bytes),
         )))
     }
 
@@ -5043,6 +6357,7 @@ impl VulkanBackend {
                 .device_used
                 .fetch_add(requirements.size, Ordering::Relaxed);
         }
+        self.shared.charge_owned_ram(requirements.size);
 
         // Mirror `make_buf_ex`'s own-address computation: `device_address` here means the caller
         // already added `SHADER_DEVICE_ADDRESS` to the buffer's usage AND (just above) chained the
@@ -5117,11 +6432,18 @@ impl VulkanBackend {
                     .to_string(),
             ));
         }
-        // spilled=true (NOT charged to device_used), device_address=true,
-        // budget_check=false (this is system RAM). On Err, `alloc_vram_mapped` leaves the buffer
-        // to us.
-        self.alloc_vram_mapped(buffer, size, &requirements, ty, true, true, false)
-            .inspect_err(|_| unsafe { self.shared.device.destroy_buffer(buffer, None) })
+        // Spills stay outside the device-local tally; UMA still charges and guards their shared
+        // host RAM. On Err, `alloc_vram_mapped` leaves the buffer to us.
+        self.alloc_vram_mapped(
+            buffer,
+            size,
+            &requirements,
+            ty,
+            true,
+            true,
+            self.shared.caps.unified_memory,
+        )
+        .inspect_err(|_| unsafe { self.shared.device.destroy_buffer(buffer, None) })
     }
 
     /// Allocate the paged-MoE expert arena as a `bufferDeviceAddress` buffer and return it with its
@@ -5214,6 +6536,7 @@ impl VulkanBackend {
         self.shared
             .device_used
             .fetch_add(requirements.size, Ordering::Relaxed);
+        self.shared.charge_owned_ram(requirements.size);
         let address = unsafe {
             self.shared
                 .device
@@ -5242,9 +6565,28 @@ impl VulkanBackend {
     /// Requiring DEVICE_LOCAL here is intentional. Falling back to a host-visible system-memory
     /// heap would silently recreate the full GPU-visible HostWeights mirror this path removes.
     pub fn alloc_mapped_arena_bda(&self, bytes: usize) -> Result<(Box<dyn Buffer>, u64)> {
-        let usage = vk::BufferUsageFlags::from_raw(
+        self.alloc_mapped_arena_bda_inner(bytes, false)
+    }
+
+    pub(crate) fn alloc_mapped_predicate(&self, bytes: usize) -> Result<Box<dyn Buffer>> {
+        self.alloc_mapped_arena_bda_inner(bytes, true)
+            .map(|(buffer, _)| buffer)
+    }
+
+    fn alloc_mapped_arena_bda_inner(
+        &self,
+        bytes: usize,
+        predicate: bool,
+    ) -> Result<(Box<dyn Buffer>, u64)> {
+        let mut usage = vk::BufferUsageFlags::from_raw(
             BUFFER_USAGE.as_raw() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
         );
+        if predicate {
+            if self.shared.conditional_rendering.is_none() {
+                return Err(be("mapped predicate requires conditional rendering"));
+            }
+            usage |= vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT;
+        }
         let queue_families = self.shared.dedicated_transfer_families();
         let mut info = vk::BufferCreateInfo::default()
             .size(fill_span(bytes))
@@ -5458,17 +6800,23 @@ impl VulkanBackend {
         }
         let runtime_phase = Arc::new(Mutex::new(adapter::RuntimePhaseArena::default()));
         let unified_phase_id = self.unified_phases.register(&runtime_phase);
+        let auxiliary_runtime_reaper =
+            AuxiliaryRuntimeReaper::spawn(&runtime_phase, &self.unified_exec)?;
         Ok(Self {
             decode_prefetch: Mutex::new(None),
+            cpu_miss: std::sync::OnceLock::new(),
             moe_pager: Arc::clone(&self.moe_pager),
             session_finalization_deferred: Arc::clone(&self.session_finalization_deferred),
             dense_pager: Mutex::new(None),
             runtime_phase,
             bda_weight_arena: Mutex::new(None),
+            iq2s_grid: self.iq2s_grid.clone(),
+            iq3s_grid: self.iq3s_grid.clone(),
             unified_pool: Arc::clone(&self.unified_pool),
             unified_exec: Arc::clone(&self.unified_exec),
             unified_phases: Arc::clone(&self.unified_phases),
             unified_phase_id,
+            auxiliary_runtime_reaper: Some(auxiliary_runtime_reaper),
             unified_client: Some(client),
             cfg: Arc::clone(&self.cfg),
             shared: Arc::clone(&self.shared),
@@ -5482,10 +6830,11 @@ impl VulkanBackend {
         if self.unified_client.is_none() {
             return Err(be("the primary LLM backend is not an auxiliary client"));
         }
-        self.with_unified_exclusive(|| {
+        self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
             self.runtime_phase.lock().unwrap().release_phase();
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Drop the primary LLM's retained Decode high-water workspace after an active batch cohort
@@ -5497,12 +6846,17 @@ impl VulkanBackend {
             self.unified_client.is_none(),
             "only the primary LLM owns the decode cohort"
         );
-        self.with_unified_exclusive(|| {
+        let result = self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
             self.runtime_phase.lock().unwrap().release_phase();
             if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
                 session.restore_released_unified_slots();
             }
+            Ok(())
         });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not release primary runtime after cohort shrink");
+        }
     }
 
     /// Hold optional Host DMA imports until a caller has materialized a batch of persistent KV
@@ -5546,7 +6900,7 @@ impl VulkanBackend {
         size: usize,
         class: crate::unified::UnifiedVramClass,
     ) -> Result<VkBuffer> {
-        self.with_unified_exclusive(|| self.alloc_unified_buffer_locked(size, class))
+        self.with_unified_exclusive_result(|| self.alloc_unified_buffer_locked(size, class))
     }
 
     fn alloc_unified_buffer_locked(
@@ -5554,6 +6908,7 @@ impl VulkanBackend {
         size: usize,
         class: crate::unified::UnifiedVramClass,
     ) -> Result<VkBuffer> {
+        self.handoff_gpu_decode()?;
         let pool = self
             .unified_vram()
             .ok_or_else(|| be("unified VRAM arena has not been initialized"))?;
@@ -5564,13 +6919,21 @@ impl VulkanBackend {
                 ));
             }
             let protected = self.protected_unified_experts();
-            let mut plan = pool.plan_owner_claim(&[size], class, &protected)?;
+            let mut plan = self
+                .unified_phases
+                .claim_with_reclaim(self.unified_phase_id, || {
+                    pool.plan_owner_claim(&[size], class, &protected)
+                })?;
             if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
                 // The worker may have changed LRU residency before it was stopped. Physical arena
                 // ownership is unchanged, but recomputing keeps relocation/victim choice based on
                 // the final pager state that this transaction will commit.
                 let protected = self.protected_unified_experts();
-                plan = pool.plan_owner_claim(&[size], class, &protected)?;
+                plan = self
+                    .unified_phases
+                    .claim_with_reclaim(self.unified_phase_id, || {
+                        pool.plan_owner_claim(&[size], class, &protected)
+                    })?;
             }
             let mut handles = self.commit_unified_claim_locked(&pool, plan)?;
             let handle = handles
@@ -5579,13 +6942,17 @@ impl VulkanBackend {
             debug_assert!(handles.is_empty());
             return self.unified_sub_buffer(handle, size);
         }
-        let handle = pool.allocate(size, class).ok_or_else(|| {
-            let stats = pool.stats();
-            be(format!(
+        let handle = self
+            .unified_phases
+            .claim_with_reclaim(self.unified_phase_id, || {
+                pool.allocate(size, class).ok_or_else(|| {
+                    let stats = pool.stats();
+                    be(format!(
                 "unified VRAM arena cannot fit {size} {class:?} bytes ({} free, largest range {})",
                 stats.free_bytes, stats.largest_free_bytes,
             ))
-        })?;
+                })
+            })?;
         self.unified_sub_buffer(handle, size)
     }
 
@@ -5619,7 +6986,7 @@ impl VulkanBackend {
     /// nested from graph lowering reuse the outer lease; calls made by model loading or another
     /// request acquire it normally. This is deliberately exclusive rather than an upgradable read
     /// lock: scratch allocation may have to evict cold expert slots before recording can proceed.
-    fn with_unified_exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
+    fn with_unified_gate<T>(&self, f: impl FnOnce() -> T) -> T {
         if self.unified_vram().is_none() {
             return f();
         }
@@ -5634,13 +7001,67 @@ impl VulkanBackend {
         );
         let _exclusive = self.unified_exec.write().unwrap();
         let _scope = UnifiedExecScope::enter(owner);
+        f()
+    }
+
+    fn handoff_gpu_decode(&self) -> Result<()> {
+        if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
+            session.handoff_gpu_decode(self)?;
+        }
+        Ok(())
+    }
+
+    // Execute-local recorders and pending transfers have drained before this boundary.
+    // Export only completed payloads; abandoned COPYING slots must not survive a retry.
+    fn recover_decode_execution(&self, result: Result<()>) -> Result<()> {
+        let Err(error) = result else { return Ok(()) };
+        let cleanup = adapter::cancel_decode_prefetch(self).and_then(|()| {
+            if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
+                session.finish_gpu_decode_forward();
+                session.handoff_gpu_decode(self)?;
+            }
+            Ok(())
+        });
+        match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(be(format!(
+                "{error} (GPU Decode recovery also failed: {cleanup})"
+            ))),
+        }
+    }
+
+    fn activate_unified_phase(&self) -> Result<()> {
+        if self.unified_vram().is_none() {
+            return Ok(());
+        }
+        let changed =
+            self.unified_phases.state.lock().unwrap().active != Some(self.unified_phase_id);
+        if changed && self.unified_client.is_some() {
+            self.handoff_gpu_decode()?;
+        }
         let client_changed = self.unified_phases.activate(self.unified_phase_id);
         if client_changed && self.unified_client.is_none() {
             if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
                 session.restore_released_unified_slots();
             }
         }
-        f()
+        Ok(())
+    }
+
+    fn with_unified_exclusive_result<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.with_unified_gate(|| {
+            self.activate_unified_phase()?;
+            f()
+        })
+    }
+
+    // Non-fallible scope entry is retained for existing internal queue-ownership tests.
+    #[cfg(test)]
+    fn with_unified_exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.with_unified_gate(|| {
+            self.activate_unified_phase().unwrap();
+            f()
+        })
     }
 
     pub(crate) fn alloc_unified(
@@ -5707,7 +7128,7 @@ impl VulkanBackend {
             identities.push(identity);
         }
 
-        self.with_unified_exclusive(|| {
+        self.with_unified_exclusive_result(|| {
             let mut locked = Vec::with_capacity(buffers.len());
             for buffer in buffers {
                 locked.push(buffer.segments.lock().unwrap());
@@ -5722,9 +7143,29 @@ impl VulkanBackend {
                 return Ok(());
             }
 
+            self.handoff_gpu_decode()?;
+
             let pool = self
                 .unified_vram()
                 .ok_or_else(|| be("segmented KV lost its unified VRAM arena"))?;
+            if pool.expert_layout().is_some() {
+                // Prefill may temporarily borrow uncommitted coordinates from the frozen KV
+                // corridor. Growing a slot is a serial phase boundary: retire that transient ring
+                // first, then claim the slot's original exact ranges. The next Prefill execute
+                // rebuilds its ring around every now-live KV segment.
+                let released = self
+                    .moe_pager
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .is_some_and(crate::pager::MoePagerSession::enter_decode);
+                if released {
+                    tracing::debug!(
+                        requested_ranges = requests.len(),
+                        "released Prefill KV loan before segmented-cache growth"
+                    );
+                }
+            }
             let sizes: Vec<_> = requests.iter().map(|&(_, _, bytes)| bytes).collect();
             let handles = if pool.expert_layout().is_some() {
                 let protected = self.protected_unified_experts();
@@ -5753,7 +7194,11 @@ impl VulkanBackend {
                     reserve_starts.push((buffer_idx, start));
                 }
                 if !reserve_sizes.is_empty() {
-                    let owner = pool.reserve_kv_layout(&reserve_sizes, &protected)?;
+                    let owner = self
+                        .unified_phases
+                        .claim_with_reclaim(self.unified_phase_id, || {
+                            pool.reserve_kv_layout(&reserve_sizes, &protected)
+                        })?;
                     debug_assert_eq!(owner.ranges().len(), reserve_sizes.len());
                     for (buffer_idx, start) in reserve_starts {
                         *reservations[buffer_idx] = Some(SegmentedKvReservation {
@@ -5782,18 +7227,26 @@ impl VulkanBackend {
                         Ok(range)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut plan = pool.plan_exact_owner_claim(
-                    &exact_ranges,
-                    crate::unified::UnifiedVramClass::KvCache,
-                    &protected,
-                )?;
+                let mut plan =
+                    self.unified_phases
+                        .claim_with_reclaim(self.unified_phase_id, || {
+                            pool.plan_exact_owner_claim(
+                                &exact_ranges,
+                                crate::unified::UnifiedVramClass::KvCache,
+                                &protected,
+                            )
+                        })?;
                 if !plan.victims().is_empty() && self.quiesce_decode_prefetch_for_vram_claim()? {
                     let protected = self.protected_unified_experts();
-                    plan = pool.plan_exact_owner_claim(
-                        &exact_ranges,
-                        crate::unified::UnifiedVramClass::KvCache,
-                        &protected,
-                    )?;
+                    plan = self
+                        .unified_phases
+                        .claim_with_reclaim(self.unified_phase_id, || {
+                            pool.plan_exact_owner_claim(
+                                &exact_ranges,
+                                crate::unified::UnifiedVramClass::KvCache,
+                                &protected,
+                            )
+                        })?;
                 }
                 debug_assert_eq!(plan.len(), sizes.len());
                 self.commit_unified_claim_locked(&pool, plan)?
@@ -5804,8 +7257,13 @@ impl VulkanBackend {
                 sizes
                     .iter()
                     .map(|&bytes| {
-                        pool.allocate(bytes, crate::unified::UnifiedVramClass::KvCache)
-                            .ok_or_else(|| be("generic unified VRAM cannot fit segmented KV batch"))
+                        self.unified_phases
+                            .claim_with_reclaim(self.unified_phase_id, || {
+                                pool.allocate(bytes, crate::unified::UnifiedVramClass::KvCache)
+                                    .ok_or_else(|| {
+                                        be("generic unified VRAM cannot fit segmented KV batch")
+                                    })
+                            })
                     })
                     .collect::<Result<Vec<_>>>()?
             };
@@ -5848,6 +7306,130 @@ impl VulkanBackend {
         })
     }
 
+    /// Maximum VkBuffer byte capacity used by resident-weight layouts (not a model-total cap).
+    pub fn resident_weight_allocation_limit(&self) -> u64 {
+        self.shared.resident_weight_block_cap
+    }
+
+    /// Pure geometry check, including padding, the device block cap and the <4 GiB tensor limit.
+    /// False does not rule out a paged model whose fixed/placeholder allocation sizes are smaller.
+    /// Driver errors are deliberately left to `resident_weight_allocation_bytes`, never hidden here.
+    pub fn resident_weight_allocations_supported(&self, sizes: &[usize]) -> bool {
+        weight_layout::WeightLayout::build(
+            sizes,
+            self.shared.resident_weight_alignment,
+            self.shared.resident_weight_block_cap,
+        )
+        .is_ok()
+    }
+
+    /// Query the exact dedicated-memory requirement for the same packed layout used by begin.
+    /// Creates only temporary unbound VkBuffer objects: no memory allocations, fills or submits.
+    pub fn resident_weight_allocation_bytes(&self, sizes: &[usize]) -> Result<u64> {
+        let layout = weight_layout::WeightLayout::build(
+            sizes,
+            self.shared.resident_weight_alignment,
+            self.shared.resident_weight_block_cap,
+        )?;
+        let mut total = 0u64;
+        for block in &layout.blocks {
+            let bytes = usize::try_from(block.capacity_bytes)
+                .map_err(|_| be("resident weight block capacity exceeds host address space"))?;
+            let info = vk::BufferCreateInfo::default()
+                .size(fill_span(bytes))
+                .usage(allocation_buffer_usage(true))
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = unsafe { self.shared.device.create_buffer(&info, None) }
+                .map_err(|e| be(format!("resident weight planning create_buffer: {e}")))?;
+            let requirements = unsafe { self.shared.device.get_buffer_memory_requirements(buffer) };
+            // Destroy before the checked addition too, so an overflow cannot leak the probe.
+            unsafe { self.shared.device.destroy_buffer(buffer, None) };
+            total = total
+                .checked_add(requirements.size)
+                .ok_or_else(|| be("resident weight allocation byte total overflow"))?;
+        }
+        Ok(total)
+    }
+
+    fn prepare_weight_allocation_batch(
+        &self,
+        sizes: &[usize],
+    ) -> Result<VulkanWeightAllocationBatch<'_>> {
+        if let Some(error) = self.shared.queue_submit_failure() {
+            return Err(be(format!(
+                "cannot prepare resident weights on an unusable queue ({error})"
+            )));
+        }
+        let mut guard = self.bda_weight_arena.lock().unwrap();
+        if guard.as_ref().is_some_and(|a| a.active_plan.is_some()) {
+            return Err(be("a resident weight allocation batch is already active"));
+        }
+        let layout = weight_layout::WeightLayout::build(
+            sizes,
+            self.shared.resident_weight_alignment,
+            self.shared.resident_weight_block_cap,
+        )?;
+        let mut blocks = Vec::with_capacity(layout.blocks.len());
+        // Do not publish anything, including an empty arena, until EVERY allocation succeeds.
+        // A failure drops the local blocks normally, restoring the physical accounting as well.
+        for block in &layout.blocks {
+            let bytes = usize::try_from(block.capacity_bytes)
+                .map_err(|_| be("resident weight block capacity exceeds host address space"))?;
+            let buf = self.make_buf_ex(
+                bytes,
+                MemoryLocation::GpuOnly,
+                "resident-bda-packed",
+                true,
+                true,
+            )?;
+            let base_addr = buf
+                .own_addr
+                .expect("packed resident block has a device address");
+            blocks.push(BdaArenaBlock {
+                handle: Arc::new(BdaBlockHandle { buf, base_addr }),
+                size: block.capacity_bytes,
+                // Packed blocks have no fallback tail, even before all views are consumed.
+                cursor: block.capacity_bytes,
+                requested_bytes: block.requested_bytes,
+            });
+        }
+        let token = Arc::new(());
+        guard
+            .get_or_insert_with(BdaWeightArena::default)
+            .active_plan = Some(BdaWeightPlan {
+            token: Arc::clone(&token),
+            layout,
+            blocks,
+            consumed: 0,
+        });
+        Ok(VulkanWeightAllocationBatch {
+            backend: self,
+            token,
+            finished: false,
+        })
+    }
+
+    /// Arena-owned resident weight totals. Includes all prepared active-batch blocks, excludes
+    /// unified auxiliary weights and blocks retained solely by subviews after a batch rollback.
+    pub fn resident_weight_allocation_stats(&self) -> ResidentWeightAllocationStats {
+        let guard = self.bda_weight_arena.lock().unwrap();
+        let mut stats = ResidentWeightAllocationStats::default();
+        if let Some(arena) = guard.as_ref() {
+            for block in arena
+                .blocks
+                .iter()
+                .chain(arena.active_plan.iter().flat_map(|p| p.blocks.iter()))
+            {
+                stats.requested_bytes += block.requested_bytes;
+                stats.padded_bytes += block.cursor;
+                stats.capacity_bytes += block.size;
+                stats.physical_allocation_bytes += block.handle.physical_allocation_bytes();
+                stats.block_count += 1;
+            }
+        }
+        stats
+    }
+
     /// Sub-allocate `size` bytes for a resident weight tensor from the BDA arena (see
     /// [`BdaWeightArena`]). Bump-allocates within the current block at [`BDA_WEIGHT_ALIGN`]; when the
     /// request doesn't fit the current block's remainder, opens a fresh dedicated block (never
@@ -5856,6 +7438,23 @@ impl VulkanBackend {
     /// offset within it — see that variant's doc for why the handle must never be bound as a
     /// descriptor at its full range.
     fn bda_weight_alloc(&self, size: usize) -> Result<VkBuffer> {
+        let mut guard = self.bda_weight_arena.lock().unwrap();
+        if let Some(plan) = guard.as_mut().and_then(|a| a.active_plan.as_mut()) {
+            let placement = plan.layout.expected(plan.consumed, size)?;
+            let handle = Arc::clone(&plan.blocks[placement.block].handle);
+            plan.consumed += 1;
+            return Ok(VkBuffer {
+                shared: Arc::clone(&self.shared),
+                buffer: handle.buf.buffer,
+                backing: Backing::BdaSub(handle),
+                size,
+                mem_size: 0,
+                location: MemoryLocation::GpuOnly,
+                sub_offset: placement.offset as usize,
+                own_addr: None,
+                act_bytes: 0,
+            });
+        }
         // Load-time guard for the BYTE half of the addressing invariant (see
         // [`BDA_ADDRESSING_UNIT_MAX`] / [`BdaWeightArena`]): a single arena tensor at or above 4 GiB
         // would wrap the u32 intra-unit byte offsets the STREAMED kernels apply, silently reading
@@ -5872,7 +7471,6 @@ impl VulkanBackend {
             )));
         }
         let want = (size as u64).max(1).next_multiple_of(BDA_WEIGHT_ALIGN);
-        let mut guard = self.bda_weight_arena.lock().unwrap();
         let arena = guard.get_or_insert_with(BdaWeightArena::default);
 
         // First-fit over ALL open blocks, not just the last: a big tensor opens an exact-size
@@ -5884,6 +7482,7 @@ impl VulkanBackend {
             let off = b.cursor.div_ceil(BDA_WEIGHT_ALIGN) * BDA_WEIGHT_ALIGN;
             if off + want <= b.size {
                 b.cursor = off + want;
+                b.requested_bytes += size as u64;
                 return Ok(VkBuffer {
                     shared: Arc::clone(&self.shared),
                     buffer: b.handle.buf.buffer,
@@ -5937,6 +7536,7 @@ impl VulkanBackend {
             handle: Arc::clone(&handle),
             size: block_bytes,
             cursor: want,
+            requested_bytes: size as u64,
         });
         Ok(VkBuffer {
             shared: Arc::clone(&self.shared),
@@ -6109,13 +7709,10 @@ impl VulkanBackend {
         // matching DEVICE_ADDRESS alloc flag — gpu-allocator sets it (built with
         // `buffer_device_address: true`) on the pooled path below, and the UMA-overflow spill passes
         // it through to `alloc_vram_mapped` explicitly.
-        let usage = if device_address {
-            vk::BufferUsageFlags::from_raw(
-                BUFFER_USAGE.as_raw() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
-            )
-        } else {
-            BUFFER_USAGE
-        };
+        let mut usage = allocation_buffer_usage(device_address);
+        if self.shared.conditional_rendering.is_some() && label == "readback" {
+            usage |= vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT;
+        }
         // Created at the 4-byte-rounded size (`fill_span`) so the device-local zero-init can cover
         // the whole logical extent — see `fill_span`. Identity for any 4-aligned `size` (all current
         // tensors), so `requirements.size`/the address are unchanged on every live path.
@@ -6139,10 +7736,9 @@ impl VulkanBackend {
         } else {
             AllocationScheme::GpuAllocatorManaged
         };
-        // Budget guard: fail fast, with a clear error, BEFORE committing device-local memory the
-        // budget can't cover (host-visible staging/readback/host-weights are exempt — the guard
-        // protects VRAM only).
-        if location == MemoryLocation::GpuOnly {
+        // UMA staging/readback consumes the same physical pool as GPU weights and runtime.
+        // Discrete devices retain the device-local-only guard.
+        if location == MemoryLocation::GpuOnly || self.shared.unified_ram.is_some() {
             if let Err(e) = self.check_vram_budget(requirements.size) {
                 unsafe { self.shared.device.destroy_buffer(buffer, None) };
                 return Err(e);
@@ -6237,6 +7833,7 @@ impl VulkanBackend {
                 .device_used
                 .fetch_add(allocation.size(), Ordering::Relaxed);
         }
+        self.shared.charge_owned_ram(allocation.size());
 
         // `device_address` callers added `SHADER_DEVICE_ADDRESS` to the buffer's usage above; the
         // allocator itself was built with `buffer_device_address: true` (see `VulkanShared::new`),
@@ -6295,20 +7892,32 @@ impl VulkanBackend {
         sizes: &[usize],
         usage: BufferUsage,
     ) -> Result<Vec<VkBuffer>> {
+        if adapter::preparing_commands() && !sizes.is_empty() {
+            return Err(be("command preparation requires retained batch workspace"));
+        }
         let buffers = if sizes.is_empty() {
             Vec::new()
         } else if let (Some(class), Some(pool)) =
             (self.unified_class_for_usage(usage), self.unified_vram())
         {
             if pool.expert_layout().is_some() {
-                self.with_unified_exclusive(|| {
+                self.with_unified_exclusive_result(|| {
+                    self.handoff_gpu_decode()?;
                     let protected = self.protected_unified_experts();
-                    let mut plan = pool.plan_owner_claim(sizes, class, &protected)?;
+                    let mut plan = self
+                        .unified_phases
+                        .claim_with_reclaim(self.unified_phase_id, || {
+                            pool.plan_owner_claim(sizes, class, &protected)
+                        })?;
                     if !plan.victims().is_empty()
                         && self.quiesce_decode_prefetch_for_vram_claim()?
                     {
                         let protected = self.protected_unified_experts();
-                        plan = pool.plan_owner_claim(sizes, class, &protected)?;
+                        plan = self
+                            .unified_phases
+                            .claim_with_reclaim(self.unified_phase_id, || {
+                                pool.plan_owner_claim(sizes, class, &protected)
+                            })?;
                     }
                     let handles = self.commit_unified_claim_locked(&pool, plan)?;
                     if handles.len() != sizes.len() {
@@ -6433,6 +8042,9 @@ impl VulkanBackend {
     }
 
     fn make_alloc(&self, bytes: usize, usage: BufferUsage) -> Result<VkBuffer> {
+        if adapter::preparing_commands() {
+            return Err(be("command preparation requires retained workspace"));
+        }
         let unified_class = self.unified_class_for_usage(usage);
         if let Some(class) = unified_class {
             let mut buf = self.alloc_unified_buffer(bytes, class)?;
@@ -6555,8 +8167,28 @@ impl VulkanBackend {
     /// tensors (see [`Backing::BdaSub`]) — without it every such tensor would land at the block's
     /// byte 0 and overwrite whatever the previous tensor wrote there.
     fn upload_staged_ring(&self, dst_buf: vk::Buffer, dst_base: u64, src: &[u8]) -> Result<()> {
+        self.with_unified_exclusive_result(|| {
+            self.upload_staged_ring_locked(dst_buf, dst_base, src)
+        })
+    }
+
+    fn upload_staged_ring_locked(
+        &self,
+        dst_buf: vk::Buffer,
+        dst_base: u64,
+        src: &[u8],
+    ) -> Result<()> {
         let device = &self.shared.device;
-        let mut guard = self.shared.staging_ring.lock().unwrap();
+        let mut guard = self
+            .shared
+            .staging_ring
+            .lock()
+            .map_err(|_| be("staging-ring upload: ring mutex is poisoned"))?;
+        if let Some(error) = self.shared.queue_submit_failure() {
+            return Err(be(format!(
+                "staging-ring upload: queue is unusable ({error})"
+            )));
+        }
         if guard.is_none() {
             *guard = Some(self.make_staging_ring()?);
         }
@@ -6670,6 +8302,7 @@ impl VulkanBackend {
             fences,
             busy: vec![false; RING_SLOTS],
             next: 0,
+            retained_weight_blocks: Vec::new(),
         })
     }
 
@@ -6771,8 +8404,13 @@ impl VulkanBackend {
     /// compute queue, and block until idle.
     ///
     /// The closure receives the command buffer handle to record into.
-    /// All operations are serialised through the `cmd_pool` mutex.
+    /// The execution gate also excludes graph recording on this pool. The pool mutex alone
+    /// cannot protect against a Recorder that released it after allocating its command buffer.
     fn one_shot(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        self.with_unified_exclusive_result(|| self.one_shot_locked(f))
+    }
+
+    fn one_shot_locked(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
         let device = &self.shared.device;
         // Vulkan command-pool access is externally synchronized. Keep this guard until
         // `OneShotCommand` frees the command buffer on every success/error path.
@@ -6828,6 +8466,18 @@ impl Backend for VulkanBackend {
 
     fn capabilities(&self) -> Capabilities {
         self.shared.caps.clone()
+    }
+
+    fn begin_weight_allocation_batch(
+        &self,
+        sizes: &[usize],
+    ) -> Result<Option<Box<dyn WeightAllocationBatch + '_>>> {
+        // Vision/embedding clients allocate weights from the shared elastic unified arena.
+        // Reserving separate BDA blocks here would bypass that allocator's ownership/budgeting.
+        if self.unified_client.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.prepare_weight_allocation_batch(sizes)?)))
     }
 
     fn weight_progress(
@@ -7073,10 +8723,39 @@ impl Backend for VulkanBackend {
         Ok(())
     }
 
+    fn trim_segmented_kv(&self, buffer: &dyn Buffer, keep: usize) -> Result<()> {
+        let segmented = as_segmented_kv(buffer)
+            .ok_or_else(|| be("trim_segmented_kv received a flat or foreign buffer"))?;
+        if !Arc::ptr_eq(&segmented.shared, &self.shared) {
+            return Err(be(
+                "segmented KV trim belongs to a different backend/device",
+            ));
+        }
+        self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
+            let mut segments = segmented.segments.lock().unwrap();
+            if keep > segments.len() {
+                return Err(be("segmented KV trim cannot grow the committed prefix"));
+            }
+            let ptr = segmented
+                .table
+                .mapped_ptr()
+                .ok_or_else(|| be("KV address table is not host-visible"))?;
+            let offset = keep * std::mem::size_of::<u64>();
+            unsafe {
+                std::ptr::write_bytes(ptr.add(offset), 0, segmented.table.size - offset);
+            }
+            // Keep the reservation: future growth must reuse the same frozen coordinates.
+            segments.truncate(keep);
+            Ok(())
+        })
+    }
+
     fn release_segmented_kv(&self, buffer: &dyn Buffer) -> Result<()> {
         let segmented = as_segmented_kv(buffer)
             .ok_or_else(|| be("release_segmented_kv received a flat or foreign buffer"))?;
-        self.with_unified_exclusive(|| {
+        self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
             let table_ptr = segmented
                 .table
                 .mapped_ptr()
@@ -7095,6 +8774,9 @@ impl Backend for VulkanBackend {
     /// If `dst` is host-visible (`CpuToGpu`), writes directly through the
     /// Device-side prefix copy (`vkCmdCopyBuffer` region `[0, bytes)`) — no host bounce.
     fn copy_buffer(&self, src: &dyn Buffer, dst: &dyn Buffer, bytes: usize) -> Result<()> {
+        if as_segmented_kv(src).is_some() || as_segmented_kv(dst).is_some() {
+            return self.copy_buffer_ranges(&[(src, 0, dst, 0, bytes)]);
+        }
         let (s, d) = (as_vk_buf(src)?, as_vk_buf(dst)?);
         // BOTH sides, unlike `upload`/`download` which each have only one device buffer to police.
         // An oversize `bytes` here is a `vkCmdCopyBuffer` region that runs off the end of the source
@@ -7122,6 +8804,16 @@ impl Backend for VulkanBackend {
     fn copy_buffers(&self, copies: &[(&dyn Buffer, &dyn Buffer, usize)]) -> Result<()> {
         if copies.is_empty() {
             return Ok(());
+        }
+        if copies
+            .iter()
+            .any(|&(src, dst, _)| as_segmented_kv(src).is_some() || as_segmented_kv(dst).is_some())
+        {
+            let ranges: Vec<_> = copies
+                .iter()
+                .map(|&(src, dst, bytes)| (src, 0, dst, 0, bytes))
+                .collect();
+            return self.copy_buffer_ranges(&ranges);
         }
         let mut prepared = Vec::with_capacity(copies.len());
         for &(src, dst, bytes) in copies {
@@ -7152,12 +8844,223 @@ impl Backend for VulkanBackend {
         })
     }
 
+    fn copy_kv_prefixes(
+        &self,
+        copies: &[(&dyn Buffer, &dyn Buffer, infr_core::tensor::DType, usize)],
+    ) -> Result<()> {
+        use infr_core::tensor::DType;
+        if copies.is_empty() {
+            return Ok(());
+        }
+        self.with_unified_exclusive_result(|| {
+            let mut virtual_buffers: Vec<_> = copies
+                .iter()
+                .flat_map(|&(src, dst, _, _)| [src, dst])
+                .filter_map(as_segmented_kv)
+                .collect();
+            virtual_buffers.sort_unstable_by_key(|b| std::ptr::from_ref(*b) as usize);
+            virtual_buffers.dedup_by_key(|b| std::ptr::from_ref(*b) as usize);
+            for buffer in &virtual_buffers {
+                if !Arc::ptr_eq(&buffer.shared, &self.shared) {
+                    return Err(be("KV prefix belongs to a different Vulkan backend/device"));
+                }
+            }
+            let locked: Vec<_> = virtual_buffers
+                .iter()
+                .map(|buffer| buffer.segments.lock().unwrap())
+                .collect();
+            let storage_bytes = |dtype, elements: usize| -> Result<usize> {
+                let (block_elements, block_bytes) = infr_core::decode_spec::block_layout(dtype);
+                if !elements.is_multiple_of(block_elements) {
+                    return Err(be("unaligned KV prefix format"));
+                }
+                (elements / block_elements)
+                    .checked_mul(block_bytes)
+                    .ok_or_else(|| be("KV prefix size overflow"))
+            };
+            let endpoint = |buffer: &dyn Buffer, dtype, element: usize| -> Result<_> {
+                if let Some(segmented) = as_segmented_kv(buffer) {
+                    let index = virtual_buffers
+                        .binary_search_by_key(&(std::ptr::from_ref(segmented) as usize), |b| {
+                            std::ptr::from_ref(*b) as usize
+                        })
+                        .expect("locked KV prefix buffer");
+                    let capacity = segmented.spec.segment_elements;
+                    let segment = locked[index]
+                        .get(element / capacity)
+                        .ok_or_else(|| be("KV prefix exceeds committed segments"))?;
+                    check_extent(
+                        "KV prefix segment",
+                        "into",
+                        storage_bytes(dtype, capacity)?,
+                        segment.size,
+                    )?;
+                    Ok((
+                        segment.buffer,
+                        segment.sub_offset,
+                        element % capacity,
+                        capacity,
+                    ))
+                } else {
+                    let flat = as_vk_buf(buffer)?;
+                    let (block_elements, block_bytes) = infr_core::decode_spec::block_layout(dtype);
+                    let capacity = (flat.size / block_bytes)
+                        .checked_mul(block_elements)
+                        .ok_or_else(|| be("KV prefix capacity overflow"))?;
+                    Ok((flat.buffer, flat.sub_offset, element, capacity))
+                }
+            };
+            let mut prepared = Vec::new();
+            for &(src, dst, dtype, elements) in copies {
+                let bytes = storage_bytes(dtype, elements)?;
+                check_extent("KV prefix", "out of", bytes, src.len_bytes())?;
+                check_extent("KV prefix", "into", bytes, dst.len_bytes())?;
+                if std::ptr::eq(src, dst) {
+                    continue;
+                }
+                let mut offset = 0;
+                while offset < elements {
+                    let (sb, so, se, sc) = endpoint(src, dtype, offset)?;
+                    let (db, doff, de, dc) = endpoint(dst, dtype, offset)?;
+                    let count = (elements - offset).min(sc - se).min(dc - de);
+                    if dtype == DType::Q8_0 {
+                        // Vulkan Q8 is planar within EACH physical segment: codes, then scales.
+                        // A byte prefix would leave the scales uninitialized, including those
+                        // beyond the logical byte extent of a partially used final segment.
+                        prepared.push((sb, db, so + se, doff + de, count));
+                        let scale_bytes = count / 32 * 2;
+                        prepared.push((
+                            sb,
+                            db,
+                            so + sc + se / 32 * 2,
+                            doff + dc + de / 32 * 2,
+                            scale_bytes,
+                        ));
+                    } else {
+                        let (block_elements, block_bytes) =
+                            infr_core::decode_spec::block_layout(dtype);
+                        prepared.push((
+                            sb,
+                            db,
+                            so + se / block_elements * block_bytes,
+                            doff + de / block_elements * block_bytes,
+                            count / block_elements * block_bytes,
+                        ));
+                    }
+                    offset += count;
+                }
+            }
+            self.one_shot(move |cmd| unsafe {
+                for (src, dst, src_offset, dst_offset, size) in prepared {
+                    self.shared.device.cmd_copy_buffer(
+                        cmd,
+                        src,
+                        dst,
+                        &[vk::BufferCopy {
+                            src_offset: src_offset as u64,
+                            dst_offset: dst_offset as u64,
+                            size: size as u64,
+                        }],
+                    );
+                }
+            })
+        })
+    }
+
     fn copy_buffer_ranges(
         &self,
         copies: &[(&dyn Buffer, usize, &dyn Buffer, usize, usize)],
     ) -> Result<()> {
         if copies.is_empty() {
             return Ok(());
+        }
+        if copies.iter().any(|&(src, _, dst, _, _)| {
+            as_segmented_kv(src).is_some() || as_segmented_kv(dst).is_some()
+        }) {
+            return self.with_unified_exclusive_result(|| {
+                let mut virtual_buffers: Vec<_> = copies
+                    .iter()
+                    .flat_map(|&(src, _, dst, _, _)| [src, dst])
+                    .filter_map(as_segmented_kv)
+                    .collect();
+                virtual_buffers.sort_unstable_by_key(|b| std::ptr::from_ref(*b) as usize);
+                virtual_buffers.dedup_by_key(|b| std::ptr::from_ref(*b) as usize);
+                for buffer in &virtual_buffers {
+                    if !Arc::ptr_eq(&buffer.shared, &self.shared) {
+                        return Err(be(
+                            "segmented KV copy belongs to a different Vulkan backend/device",
+                        ));
+                    }
+                }
+                // Hold each buffer once, under the execution gate, through completion. This also
+                // supports copying disjoint ranges within one segmented buffer without deadlock.
+                let locked: Vec<_> = virtual_buffers
+                    .iter()
+                    .map(|buffer| buffer.segments.lock().unwrap())
+                    .collect();
+                let physical = |buffer: &dyn Buffer,
+                                offset: usize|
+                 -> Result<(vk::Buffer, u64, usize)> {
+                    if let Some(segmented) = as_segmented_kv(buffer) {
+                        let index = virtual_buffers
+                            .binary_search_by_key(&(std::ptr::from_ref(segmented) as usize), |b| {
+                                std::ptr::from_ref(*b) as usize
+                            })
+                            .expect("locked segmented copy buffer");
+                        let within = offset % segmented.spec.segment_bytes;
+                        let segment = locked[index]
+                            .get(offset / segmented.spec.segment_bytes)
+                            .ok_or_else(|| {
+                                be("copy_buffer_ranges exceeds committed segmented KV")
+                            })?;
+                        Ok((
+                            segment.buffer,
+                            (segment.sub_offset + within) as u64,
+                            segment.size - within,
+                        ))
+                    } else {
+                        let flat = as_vk_buf(buffer)?;
+                        Ok((
+                            flat.buffer,
+                            (flat.sub_offset + offset) as u64,
+                            flat.size - offset,
+                        ))
+                    }
+                };
+                let mut prepared = Vec::with_capacity(copies.len());
+                for &(src, src_offset, dst, dst_offset, bytes) in copies {
+                    let src_end = src_offset
+                        .checked_add(bytes)
+                        .ok_or_else(|| be("copy_buffer_ranges source range overflow"))?;
+                    let dst_end = dst_offset
+                        .checked_add(bytes)
+                        .ok_or_else(|| be("copy_buffer_ranges destination range overflow"))?;
+                    check_extent("copy_buffer_ranges", "out of", src_end, src.len_bytes())?;
+                    check_extent("copy_buffer_ranges", "into", dst_end, dst.len_bytes())?;
+                    let mut copied = 0;
+                    while copied < bytes {
+                        let (sb, so, sn) = physical(src, src_offset + copied)?;
+                        let (db, doff, dn) = physical(dst, dst_offset + copied)?;
+                        let count = (bytes - copied).min(sn).min(dn);
+                        prepared.push((sb, db, so, doff, count as u64));
+                        copied += count;
+                    }
+                }
+                self.one_shot(move |cmd| unsafe {
+                    for (src, dst, src_offset, dst_offset, size) in prepared {
+                        self.shared.device.cmd_copy_buffer(
+                            cmd,
+                            src,
+                            dst,
+                            &[vk::BufferCopy {
+                                src_offset,
+                                dst_offset,
+                                size,
+                            }],
+                        );
+                    }
+                })
+            });
         }
         let mut prepared = Vec::with_capacity(copies.len());
         for &(src, src_offset, dst, dst_offset, bytes) in copies {
@@ -7353,12 +9256,143 @@ impl Backend for VulkanBackend {
         Some(self.shared.act_peak.load(Ordering::Relaxed))
     }
 
+    fn release_transient_runtime(&self) {
+        let result = self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
+            self.runtime_phase.lock().unwrap().release_phase();
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not release transient runtime");
+        }
+    }
+
+    fn register_idle_reclaimer(&self, reclaimer: Weak<dyn IdleResourceReclaimer>) {
+        if matches!(self.unified_client, Some(UnifiedClient::Embedding)) {
+            self.unified_phases
+                .register_idle_reclaimer(self.unified_phase_id, reclaimer);
+        }
+    }
+
+    fn prepare_prefill(&self, candidates: &[(usize, u64)]) -> Result<Option<usize>> {
+        if !self.cfg().paging.moe_layer_stream {
+            return Ok(None);
+        }
+        self.with_unified_exclusive_result(|| {
+            self.handoff_gpu_decode()?;
+            adapter::cancel_decode_prefetch(self)?;
+            self.runtime_phase.lock().unwrap().release_phase();
+            self.unified_phases
+                .claim_with_reclaim(self.unified_phase_id, || {
+                    let mut guard = self.moe_pager().lock().unwrap();
+                    let Some(session) = guard.as_mut() else {
+                        return Ok(None);
+                    };
+                    session.plan_prefill(candidates).map(Some)
+                })
+        })
+    }
+
+    fn supports_async_compile(&self) -> bool {
+        // Compile only clones/inspects the graph; preparation memoizes graph-only CPU metadata.
+        true
+    }
+
+    fn supports_execution_lookahead(&self) -> bool {
+        adapter::command_recording_supported(self)
+    }
+
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>> {
         adapter::compile(self, graph)
     }
 
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()> {
-        self.with_unified_exclusive(|| adapter::execute(self, plan, bindings))
+        self.with_unified_exclusive_result(|| {
+            let result = adapter::execute(self, plan, bindings);
+            let result = self.recover_decode_execution(result);
+            if let Some(reaper) = &self.auxiliary_runtime_reaper {
+                if result.is_err() {
+                    self.runtime_phase.lock().unwrap().release_phase();
+                }
+                reaper.arm();
+            }
+            result
+        })
+    }
+
+    fn execute_with_lookahead(
+        &self,
+        plan: &dyn Plan,
+        bindings: &Bindings,
+        next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    ) -> Result<()> {
+        self.with_unified_exclusive_result(|| {
+            let result = adapter::execute_with_lookahead(self, plan, bindings, next);
+            let result = self.recover_decode_execution(result);
+            if let Some(reaper) = &self.auxiliary_runtime_reaper {
+                if result.is_err() {
+                    self.runtime_phase.lock().unwrap().release_phase();
+                }
+                reaper.arm();
+            }
+            result
+        })
+    }
+
+    fn execute_staged(
+        &self,
+        stages: &[ExecutionStage<'_>],
+        input_ready: &mut dyn FnMut(usize) -> Result<()>,
+        next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    ) -> Result<()> {
+        // Share the same drained panic boundary even when there is no future token.
+        let future = next.map(|(plan, bindings, _)| [ExecutionStage::new(plan, bindings)]);
+        let lookahead = future
+            .as_ref()
+            .zip(next)
+            .map(|(stages, (_, _, positions))| {
+                infr_core::backend::ExecutionLookahead::new(stages, positions)
+            });
+        self.execute_staged_lookahead(stages, input_ready, lookahead)
+    }
+
+    fn execute_staged_lookahead(
+        &self,
+        stages: &[ExecutionStage<'_>],
+        input_ready: &mut dyn FnMut(usize) -> Result<()>,
+        next: Option<infr_core::backend::ExecutionLookahead<'_>>,
+    ) -> Result<()> {
+        if stages.is_empty() {
+            return Ok(());
+        }
+        let outcome = self.with_unified_exclusive_result(|| {
+            // Drain stage-owned work during unwind, but release the outer lease before the
+            // panic crosses it. A caller callback must not poison unrelated later requests.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = adapter::stages::execute_lookahead(self, stages, input_ready, next);
+                let result = self.recover_decode_execution(result);
+                if let Some(reaper) = &self.auxiliary_runtime_reaper {
+                    if result.is_err() {
+                        self.runtime_phase.lock().unwrap().release_phase();
+                    }
+                    reaper.arm();
+                }
+                result
+            }));
+            if outcome.is_err() {
+                let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.recover_decode_execution(Err(be("staged forward panicked")))
+                }));
+                if cleanup.is_err() {
+                    tracing::error!("staged Decode panic recovery also panicked");
+                }
+            }
+            Ok(outcome)
+        })?;
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// See `Backend::max_decode_chain`. Persistent decode keeps the established platform cap
@@ -7378,7 +9412,7 @@ impl Backend for VulkanBackend {
         bindings: &Bindings,
         n: usize,
     ) -> Result<Option<Vec<u32>>> {
-        self.with_unified_exclusive(|| adapter::execute_chain(self, plan, bindings, n))
+        self.with_unified_exclusive_result(|| adapter::execute_chain(self, plan, bindings, n))
     }
 
     fn sync(&self) -> Result<()> {
@@ -7427,6 +9461,16 @@ impl Backend for VulkanBackend {
             .map(crate::pager::MoePagerSession::take_transfer_sources)
             .unwrap_or_default();
         if !sources.is_empty() {
+            // Warmup can execute before host aliases are finalized. A session-wide GPU owner
+            // must not retain that provisional, all-CPU source directory or its workspace.
+            self.with_unified_exclusive_result(|| {
+                self.handoff_gpu_decode()?;
+                if let Some(session) = self.moe_pager.lock().unwrap().as_mut() {
+                    session.gpu_decode_owner = None;
+                }
+                self.runtime_phase.lock().unwrap().release_phase();
+                Ok(())
+            })?;
             let plan = Arc::new(self.build_session_transfer_plan(sources));
             self.moe_pager
                 .lock()
@@ -7802,10 +9846,240 @@ fn probe_flash_attention_hd256(
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
+fn compute_subgroup_operations(
+    stages: vk::ShaderStageFlags,
+    operations: vk::SubgroupFeatureFlags,
+) -> vk::SubgroupFeatureFlags {
+    if stages.contains(vk::ShaderStageFlags::COMPUTE) {
+        operations
+    } else {
+        vk::SubgroupFeatureFlags::empty()
+    }
+}
+
+#[cfg(test)]
+fn shader_clock_test_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attention_splits_reject_invalid_configs_before_vulkan_initialization() {
+        for key in ["flash_splits", "pv_splits"] {
+            for splits in [0, 9, usize::MAX] {
+                let mut cfg = Config::default();
+                if key == "flash_splits" {
+                    cfg.kernels.vulkan.flash_splits = Some(splits);
+                } else {
+                    cfg.kernels.vulkan.pv_splits = Some(splits);
+                }
+                for device in [None, Some(usize::MAX)] {
+                    let result = VulkanBackend::new_selected(device, Arc::new(cfg.clone()));
+                    let err = match result {
+                        Ok(_) => panic!("invalid {key}={splits} was accepted"),
+                        Err(err) => err.to_string(),
+                    };
+                    assert!(err.contains(&format!("kernels.vulkan.{key}")), "{err}");
+                    assert!(err.contains("1..=8"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_subgroup_operations_require_reported_compute_support() {
+        let basic = vk::SubgroupFeatureFlags::BASIC;
+        let scan = basic | vk::SubgroupFeatureFlags::ARITHMETIC;
+        for stages in [
+            vk::ShaderStageFlags::empty(),
+            vk::ShaderStageFlags::FRAGMENT,
+        ] {
+            assert!(super::compute_subgroup_operations(stages, scan).is_empty());
+        }
+        assert_eq!(
+            super::compute_subgroup_operations(vk::ShaderStageFlags::COMPUTE, basic),
+            basic
+        );
+        assert_eq!(
+            super::compute_subgroup_operations(vk::ShaderStageFlags::COMPUTE, scan),
+            scan
+        );
+    }
+
+    #[test]
+    fn shader_clock_test_opt_in_requires_exact_one() {
+        use std::ffi::OsStr;
+
+        assert!(super::shader_clock_test_opt_in(Some(OsStr::new("1"))));
+        assert!(!super::shader_clock_test_opt_in(None));
+        for value in ["", "0", "true", "yes", "01", " 1", "1 "] {
+            assert!(!super::shader_clock_test_opt_in(Some(OsStr::new(value))));
+        }
+    }
+
     use super::*;
     use infr_core::Backend;
+
+    #[test]
+    fn paged_grid_buffer_auto_is_device_and_shape_scoped() {
+        for measured_device in [false, true] {
+            for (k, n, rows) in [
+                (2560, 640, 1),
+                (2560, 640, 2),
+                (2560, 640, 3),
+                (2560, 640, 0),
+                (2560, 640, 4),
+                (2560, 640, 2048),
+                (768, 640, 1),
+                (2560, 641, 1),
+            ] {
+                assert_eq!(
+                    use_paged_grid_buffer(None, measured_device, k, n, rows),
+                    measured_device && k == 2560 && n == 640 && (1..=3).contains(&rows)
+                );
+                assert!(!use_paged_grid_buffer(
+                    Some(false),
+                    measured_device,
+                    k,
+                    n,
+                    rows
+                ));
+                assert!(use_paged_grid_buffer(
+                    Some(true),
+                    measured_device,
+                    k,
+                    n,
+                    rows
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn down_overlap_auto_keeps_unmeasured_cohorts_on_the_original_path() {
+        for measured_device in [false, true] {
+            for rows in 0..=4 {
+                for context in [0, 30000, 131071, 131072, 150000] {
+                    assert_eq!(
+                        use_decode_down_overlap(None, measured_device, rows, context),
+                        measured_device && matches!(rows, 2 | 3) && context >= 131072
+                    );
+                    assert!(!use_decode_down_overlap(
+                        Some(false),
+                        measured_device,
+                        rows,
+                        context
+                    ));
+                    assert!(use_decode_down_overlap(
+                        Some(true),
+                        measured_device,
+                        rows,
+                        context
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn early_ffn_submit_auto_is_decode_and_measured_device_scoped() {
+        for measured in [false, true] {
+            for rows in 1..=8 {
+                for decode_rows in [None, Some(1), Some(2), Some(3), Some(4)] {
+                    for verify in [false, true] {
+                        assert_eq!(
+                            use_small_decode_policy(None, measured, rows, decode_rows, verify),
+                            measured && rows <= 3 && decode_rows == Some(rows) && !verify
+                        );
+                        assert!(!use_small_decode_policy(
+                            Some(false),
+                            measured,
+                            rows,
+                            decode_rows,
+                            verify
+                        ));
+                        assert!(use_small_decode_policy(
+                            Some(true),
+                            measured,
+                            rows,
+                            decode_rows,
+                            verify
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qsa_scan_auto_keeps_unmeasured_shapes_on_the_original_path() {
+        for measured in [false, true] {
+            for rows in [0, 1, 2, 3, 4, 4096] {
+                for top in [0, 1, 511, 512] {
+                    for parallel in [false, true] {
+                        assert_eq!(
+                            use_qsa_topk_scan(None, measured, rows, top, parallel),
+                            measured && parallel && rows == 1 && top == 512
+                        );
+                        assert!(!use_qsa_topk_scan(
+                            Some(false),
+                            measured,
+                            rows,
+                            top,
+                            parallel
+                        ));
+                        assert!(use_qsa_topk_scan(Some(true), measured, rows, top, parallel));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_xe1_automatic_vram_caps_are_architecture_scoped() {
+        const GIB: u64 = 1 << 30;
+        let total = 16 * GIB;
+
+        assert_eq!(
+            automatic_device_vram_budget_cap(
+                total,
+                crate::caps::DeviceArch::IntelXe1,
+                infr_core::config::AutoProfile::Conservative,
+                false,
+                true,
+            ),
+            Some(12 * GIB),
+        );
+        assert_eq!(
+            automatic_device_vram_budget_cap(
+                total,
+                crate::caps::DeviceArch::IntelXe1,
+                infr_core::config::AutoProfile::Aggressive,
+                false,
+                true,
+            ),
+            Some(total * 85 / 100),
+        );
+
+        for (arch, explicit, windows) in [
+            (crate::caps::DeviceArch::AmdRdna3, false, true),
+            (crate::caps::DeviceArch::IntelXe2, false, true),
+            (crate::caps::DeviceArch::IntelXe1, true, true),
+            (crate::caps::DeviceArch::IntelXe1, false, false),
+        ] {
+            assert_eq!(
+                automatic_device_vram_budget_cap(
+                    total,
+                    arch,
+                    infr_core::config::AutoProfile::Conservative,
+                    explicit,
+                    windows,
+                ),
+                None,
+            );
+        }
+    }
 
     #[test]
     fn default_device_prefers_the_largest_discrete_gpu() {
@@ -7927,6 +10201,368 @@ mod tests {
         assert!(registry.activate(UnifiedPhaseRegistry::PRIMARY_ID));
     }
 
+    struct RuntimeDropBuffer(Arc<AtomicUsize>);
+
+    impl Buffer for RuntimeDropBuffer {
+        fn len_bytes(&self) -> usize {
+            64
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl Drop for RuntimeDropBuffer {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted_runtime() -> (Arc<Mutex<adapter::RuntimePhaseArena>>, Arc<AtomicUsize>) {
+        let arena = Arc::new(Mutex::new(adapter::RuntimePhaseArena::default()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        arena
+            .lock()
+            .unwrap()
+            .install_test_workspace(Box::new(RuntimeDropBuffer(Arc::clone(&drops))));
+        (arena, drops)
+    }
+
+    fn expire_runtime_after(reaper: &AuxiliaryRuntimeReaper, delay: Duration) {
+        let (state, changed) = &*reaper.state;
+        state.lock().unwrap().deadline = Some(Instant::now() + delay);
+        changed.notify_one();
+    }
+
+    fn wait_for_runtime_release(drops: &AtomicUsize) {
+        let limit = Instant::now() + Duration::from_secs(2);
+        while drops.load(Ordering::SeqCst) == 0 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unified_phase_registry_retains_all_three_workspaces() {
+        let (primary, primary_drops) = counted_runtime();
+        let (embedding, embedding_drops) = counted_runtime();
+        let (vision, vision_drops) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let embedding_id = registry.register(&embedding);
+        let vision_id = registry.register(&vision);
+        let primary_id = UnifiedPhaseRegistry::PRIMARY_ID;
+        for id in [
+            primary_id,
+            embedding_id,
+            primary_id,
+            vision_id,
+            embedding_id,
+            primary_id,
+        ] {
+            registry.activate(id);
+        }
+        for drops in [&primary_drops, &embedding_drops, &vision_drops] {
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+        }
+        drop(vision);
+        assert_eq!(vision_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.reclaim_candidates(primary_id).len(), 1);
+    }
+
+    #[test]
+    fn unified_workspace_pressure_reclaims_auxiliary_before_primary() {
+        let (primary, primary_drops) = counted_runtime();
+        let (embedding, embedding_drops) = counted_runtime();
+        let (vision, vision_drops) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let current = registry.register(&embedding);
+        registry.register(&vision);
+        assert_eq!(registry.claim_with_reclaim(current, || Ok(7)).unwrap(), 7);
+        assert_eq!(vision_drops.load(Ordering::SeqCst), 0);
+        let claim = || {
+            if vision_drops.load(Ordering::SeqCst) == 1 {
+                Ok(9)
+            } else {
+                Err(be("no room"))
+            }
+        };
+        assert_eq!(registry.claim_with_reclaim(current, claim).unwrap(), 9);
+        assert_eq!(primary_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(embedding_drops.load(Ordering::SeqCst), 0);
+        assert!(registry
+            .claim_with_reclaim::<()>(current, || Err(be("still no room")))
+            .is_err());
+        assert_eq!(primary_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            embedding_drops.load(Ordering::SeqCst),
+            0,
+            "current workspace must never be reclaimed"
+        );
+    }
+
+    struct TestIdleReclaimer<F>(F);
+
+    impl<F: Fn() -> bool + Send + Sync> IdleResourceReclaimer for TestIdleReclaimer<F> {
+        fn try_reclaim_idle(&self) -> bool {
+            (self.0)()
+        }
+    }
+
+    fn test_idle_reclaimer(
+        f: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<dyn IdleResourceReclaimer> {
+        Arc::new(TestIdleReclaimer(f))
+    }
+
+    #[test]
+    fn unified_embedding_pressure_keeps_successful_claims_unchanged() {
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let reclaimer =
+            test_idle_reclaimer(|| panic!("successful allocation must not evict weights"));
+        registry.register_idle_reclaimer(2, Arc::downgrade(&reclaimer));
+        assert_eq!(registry.claim_with_reclaim(1, || Ok(7)).unwrap(), 7);
+    }
+
+    #[test]
+    fn unified_embedding_pressure_frees_real_allocator_ranges_without_dropping_kv() {
+        use crate::unified::{UnifiedRangePool, UnifiedVramClass as Class};
+        let pool = UnifiedRangePool::new([4096]).unwrap();
+        let weights = Arc::new(Mutex::new(Some(
+            pool.allocate(3072, 256, Class::EmbeddingWeights).unwrap(),
+        )));
+        let kv = pool.allocate(512, 256, Class::KvCache).unwrap();
+        assert!(pool.allocate(1024, 256, Class::LlmRuntime).is_none());
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let callback_weights = Arc::clone(&weights);
+        let reclaimer = test_idle_reclaimer(move || {
+            let Ok(mut weights) = callback_weights.try_lock() else {
+                return false;
+            };
+            weights.take().is_some()
+        });
+        registry.register_idle_reclaimer(2, Arc::downgrade(&reclaimer));
+        let runtime = registry
+            .claim_with_reclaim(1, || {
+                pool.allocate(1024, 256, Class::LlmRuntime)
+                    .ok_or_else(|| be("no room"))
+            })
+            .unwrap();
+        let stats = pool.stats();
+        assert_eq!(stats.class_bytes(Class::EmbeddingWeights), 0);
+        assert_eq!(stats.class_bytes(Class::KvCache), 512);
+        assert_eq!(stats.class_bytes(Class::LlmRuntime), 1024);
+        drop(runtime);
+        drop(kv);
+        assert_eq!(pool.stats().free_bytes, 4096);
+    }
+
+    #[test]
+    fn unified_embedding_pressure_runs_only_after_runtime_recovery_fails() {
+        let (primary, _) = counted_runtime();
+        let (runtime, drops) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let owner = registry.register(&runtime);
+        let released = Arc::new(AtomicBool::new(false));
+        let callback_released = Arc::clone(&released);
+        let callback_drops = Arc::clone(&drops);
+        let reclaimer = test_idle_reclaimer(move || {
+            assert_eq!(callback_drops.load(Ordering::SeqCst), 1);
+            callback_released.store(true, Ordering::SeqCst);
+            true
+        });
+        registry.register_idle_reclaimer(owner, Arc::downgrade(&reclaimer));
+        let attempts = AtomicUsize::new(0);
+        let result = registry.claim_with_reclaim(1, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if released.load(Ordering::SeqCst) {
+                Ok(9)
+            } else {
+                Err(be("no room"))
+            }
+        });
+        assert_eq!(result.unwrap(), 9);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn unified_embedding_pressure_keeps_weights_if_runtime_recovery_succeeds() {
+        let (primary, _) = counted_runtime();
+        let (runtime, drops) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let owner = registry.register(&runtime);
+        let reclaimer = test_idle_reclaimer(|| panic!("runtime alone satisfied the allocation"));
+        registry.register_idle_reclaimer(owner, Arc::downgrade(&reclaimer));
+        assert_eq!(
+            registry
+                .claim_with_reclaim(1, || {
+                    if drops.load(Ordering::SeqCst) == 1 {
+                        Ok(9)
+                    } else {
+                        Err(be("no room"))
+                    }
+                })
+                .unwrap(),
+            9
+        );
+    }
+
+    #[test]
+    fn unified_embedding_pressure_excludes_the_allocating_client() {
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let reclaimer = test_idle_reclaimer(|| panic!("current client's weights must stay pinned"));
+        registry.register_idle_reclaimer(1, Arc::downgrade(&reclaimer));
+        assert!(registry
+            .claim_with_reclaim::<()>(1, || Err(be("no room")))
+            .is_err());
+    }
+
+    #[test]
+    fn unified_embedding_pressure_skips_busy_and_expired_callbacks() {
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let reclaimer = test_idle_reclaimer(move || {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        registry.register_idle_reclaimer(2, Arc::downgrade(&reclaimer));
+        let expired = test_idle_reclaimer(|| panic!("expired callback"));
+        registry.register_idle_reclaimer(3, Arc::downgrade(&expired));
+        drop(expired);
+        let attempts = AtomicUsize::new(0);
+        assert!(registry
+            .claim_with_reclaim::<()>(1, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(be("no room"))
+            })
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.state.lock().unwrap().idle_reclaimers.len(), 1);
+    }
+
+    #[test]
+    fn unified_embedding_pressure_retries_once_per_release_and_stops_after_success() {
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let released = Arc::new(AtomicUsize::new(0));
+        let callback_released = Arc::clone(&released);
+        let first = test_idle_reclaimer(move || {
+            callback_released.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let second = test_idle_reclaimer(|| panic!("stop after the first successful retry"));
+        registry.register_idle_reclaimer(2, Arc::downgrade(&first));
+        registry.register_idle_reclaimer(3, Arc::downgrade(&second));
+        let attempts = AtomicUsize::new(0);
+        assert_eq!(
+            registry
+                .claim_with_reclaim(1, || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    if released.load(Ordering::SeqCst) != 0 {
+                        Ok(9)
+                    } else {
+                        Err(be("no room"))
+                    }
+                })
+                .unwrap(),
+            9
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unified_embedding_pressure_calls_back_without_holding_the_registry_lock() {
+        let (primary, _) = counted_runtime();
+        let registry = UnifiedPhaseRegistry::new(&primary);
+        let callback_registry = Arc::clone(&registry);
+        let reclaimer = test_idle_reclaimer(move || {
+            callback_registry.activate(1);
+            true
+        });
+        registry.register_idle_reclaimer(2, Arc::downgrade(&reclaimer));
+        let attempts = AtomicUsize::new(0);
+        assert!(registry
+            .claim_with_reclaim::<()>(1, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(be("still no room"))
+            })
+            .is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop(reclaimer);
+        assert!(registry.idle_reclaim_candidates(1).is_empty());
+    }
+
+    #[test]
+    fn auxiliary_runtime_deadline_is_five_seconds_and_refreshes() {
+        let (arena, drops) = counted_runtime();
+        let gate = Arc::new(RwLock::new(()));
+        let reaper = AuxiliaryRuntimeReaper::spawn(&arena, &gate).unwrap();
+        let before = Instant::now();
+        reaper.arm();
+        let first = reaper.state.0.lock().unwrap().deadline.unwrap();
+        assert!(first >= before + Duration::from_secs(5));
+        let deadline = AuxiliaryRuntimeDeadline {
+            deadline: Some(first),
+            stop: false,
+        };
+        assert!(!deadline.expired(first - Duration::from_nanos(1)));
+        assert!(deadline.expired(first));
+        reaper.arm();
+        assert!(reaper.state.0.lock().unwrap().deadline.unwrap() >= first);
+        drop(reaper);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn auxiliary_runtime_reaper_waits_for_gate_and_new_execute_refreshes_deadline() {
+        let (arena, drops) = counted_runtime();
+        let gate = Arc::new(RwLock::new(()));
+        let reaper = AuxiliaryRuntimeReaper::spawn(&arena, &gate).unwrap();
+        let exclusive = gate.write().unwrap();
+        expire_runtime_after(&reaper, Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "in-flight commands retain their buffers"
+        );
+        reaper.arm();
+        drop(exclusive);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "a new execute cancels stale expiry"
+        );
+        expire_runtime_after(&reaper, Duration::ZERO);
+        wait_for_runtime_release(&drops);
+    }
+
+    #[test]
+    fn auxiliary_runtime_reapers_are_independent_and_do_not_own_backends() {
+        let (embedding, embedding_drops) = counted_runtime();
+        let (vision, vision_drops) = counted_runtime();
+        let gate = Arc::new(RwLock::new(()));
+        let embedding_reaper = AuxiliaryRuntimeReaper::spawn(&embedding, &gate).unwrap();
+        let vision_reaper = AuxiliaryRuntimeReaper::spawn(&vision, &gate).unwrap();
+        assert_eq!(Arc::strong_count(&embedding), 1);
+        assert_eq!(Arc::strong_count(&gate), 1);
+        vision_reaper.arm();
+        expire_runtime_after(&embedding_reaper, Duration::ZERO);
+        wait_for_runtime_release(&embedding_drops);
+        assert_eq!(vision_drops.load(Ordering::SeqCst), 0);
+        drop(vision);
+        assert_eq!(vision_drops.load(Ordering::SeqCst), 1);
+        expire_runtime_after(&vision_reaper, Duration::ZERO);
+        drop(vision_reaper);
+        drop(embedding_reaper);
+    }
+
     #[test]
     fn automatic_paged_decode_uses_platform_cap_without_changing_explicit_overrides() {
         assert_eq!(static_submit_mode(false, false, true, 31), (0, false));
@@ -7934,6 +10570,19 @@ mod tests {
         assert_eq!(static_submit_mode(false, false, false, 31), (31, true));
         assert_eq!(static_submit_mode(true, false, true, 37), (37, true));
         assert_eq!(static_submit_mode(true, false, true, 0), (0, true));
+    }
+
+    #[test]
+    fn submit_auto_profiles_use_reduced_time_budgets() {
+        use infr_core::config::AutoProfile;
+        assert_eq!(
+            SubmitAutoSettings::for_profile(AutoProfile::Conservative).budget_ns,
+            150_000_000
+        );
+        assert_eq!(
+            SubmitAutoSettings::for_profile(AutoProfile::Aggressive).budget_ns,
+            300_000_000
+        );
     }
 
     #[test]
@@ -7981,11 +10630,16 @@ mod tests {
 
     #[test]
     fn submit_auto_policy_tightens_immediately_on_over_budget_submit() {
-        let mut policy = submit_policy(infr_core::config::AutoProfile::Conservative);
-        policy.cap = 64;
-        let done = policy.observe_round(submit_sample(500_000_000, 64), 1);
-        assert_eq!(done.cap, 32);
-        assert_eq!(done.stop, Some(SubmitTuneStop::Budget));
+        for profile in [
+            infr_core::config::AutoProfile::Conservative,
+            infr_core::config::AutoProfile::Aggressive,
+        ] {
+            let mut policy = submit_policy(profile);
+            policy.cap = 64;
+            let done = policy.observe_round(submit_sample(policy.settings.budget_ns * 2, 64), 1);
+            assert_eq!(done.cap, 32);
+            assert_eq!(done.stop, Some(SubmitTuneStop::Budget));
+        }
     }
 
     #[test]
@@ -8028,6 +10682,174 @@ mod tests {
             backend_physical_alloc_room(live, 5 * GIB),
             live.alloc_room(),
             "a live heap budget already nets out tracked allocations"
+        );
+    }
+
+    #[test]
+    fn unified_ram_budget_caps_heap_sums_and_counts_overflow_once() {
+        const GIB: u64 = 1 << 30;
+        let ram = UnifiedRamBudget {
+            limit: Some(19 * GIB),
+            used: AtomicU64::new(0),
+        };
+        // Device-local weights plus overflow/staging all spend the same physical RAM.
+        ram.charge(8 * GIB);
+        ram.charge(3 * GIB);
+        for live in [false, true] {
+            let raw = VramInfo {
+                total: 48 * GIB,
+                available: 32 * GIB,
+                live,
+                uma: true,
+            };
+            let snapshot = ram.snapshot(raw, Some(28 * GIB));
+            assert!(snapshot.live);
+            assert_eq!(snapshot.available, 8 * GIB);
+            assert_eq!(
+                backend_physical_alloc_room(snapshot, 11 * GIB),
+                8 * GIB - GUARD_HEADROOM,
+                "the planner and allocator must not subtract the same UMA bytes twice"
+            );
+        }
+        ram.release(3 * GIB);
+        let raw = VramInfo {
+            total: 48 * GIB,
+            available: 32 * GIB,
+            live: true,
+            uma: true,
+        };
+        assert_eq!(ram.snapshot(raw, Some(28 * GIB)).available, 11 * GIB);
+        ram.release(8 * GIB);
+        assert_eq!(ram.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn unified_ram_budget_preserves_frozen_target_and_driver_pressure() {
+        const GIB: u64 = 1 << 30;
+        let ram = UnifiedRamBudget {
+            limit: Some(19 * GIB),
+            used: AtomicU64::new(11 * GIB),
+        };
+        let raw = VramInfo {
+            total: 48 * GIB,
+            available: 32 * GIB,
+            live: true,
+            uma: true,
+        };
+        assert_eq!(
+            ram.snapshot(raw, Some(2 * GIB)).available,
+            8 * GIB,
+            "live host availability must not rewrite a frozen total-process target"
+        );
+        assert_eq!(
+            ram.snapshot(
+                VramInfo {
+                    available: GIB,
+                    ..raw
+                },
+                None
+            )
+            .available,
+            GIB
+        );
+        ram.charge(20 * GIB);
+        assert_eq!(ram.snapshot(raw, None).available, 0);
+
+        let unknown = UnifiedRamBudget {
+            limit: None,
+            used: AtomicU64::new(11 * GIB),
+        };
+        assert_eq!(
+            unknown.snapshot(raw, Some(2 * GIB)).available,
+            2 * GIB,
+            "live host availability remains the fallback when no startup target resolved"
+        );
+        assert_eq!(
+            unknown
+                .snapshot(VramInfo { live: false, ..raw }, None)
+                .available,
+            21 * GIB
+        );
+        assert_eq!(unknown.snapshot(raw, None).available, 32 * GIB);
+    }
+
+    #[test]
+    fn unified_ram_budget_ignores_transient_load_time_host_collapse() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let ram = UnifiedRamBudget {
+            limit: Some(50 * GIB + 154 * MIB),
+            used: AtomicU64::new(27 * GIB + 20 * MIB),
+        };
+        let raw = VramInfo {
+            total: 31 * GIB + 912 * MIB,
+            available: 19 * GIB + 760 * MIB,
+            live: true,
+            uma: true,
+        };
+        assert_eq!(
+            ram.snapshot(raw, Some(91 * MIB)).available,
+            raw.available,
+            "the driver heap, not transient Windows available RAM, is limiting here"
+        );
+    }
+
+    #[test]
+    #[ignore = "uses small Vulkan buffers with emulated UMA accounting; requires an idle GPU"]
+    fn unified_ram_budget_real_buffers_release_and_alias_once() {
+        const MIB: usize = 1 << 20;
+        let mut config = Config::default();
+        config.device.vram_reserve = Some(infr_core::SizeSpec::Bytes(0));
+        config.kernels.vulkan.gemv.id_grid_buffer = Some(false);
+        let mut backend = VulkanBackend::new_with(Arc::new(config)).unwrap();
+        // No live buffers may predate the synthetic counter. Each owned VkBuffer retains Shared,
+        // so unique ownership here also verifies that there is nothing to charge retroactively.
+        let shared = Arc::get_mut(&mut backend.shared).expect("no live startup buffers");
+        shared.caps.unified_memory = true;
+        shared.unified_ram = Some(UnifiedRamBudget {
+            limit: Some((512 * MIB) as u64),
+            used: AtomicU64::new(0),
+        });
+        let tracking = Arc::clone(&backend.shared);
+        let weights = backend.alloc_uninit(4 * MIB, BufferUsage::Weights).unwrap();
+        let after_weights = tracking.budget_used();
+        assert!(after_weights >= (4 * MIB) as u64);
+        let staging = backend.alloc_uninit(4 * MIB, BufferUsage::Staging).unwrap();
+        assert!(tracking.budget_used() >= after_weights + (4 * MIB) as u64);
+        if backend.shared.host_overflow_type.is_some() {
+            let device_local = tracking.device_used.load(Ordering::Relaxed);
+            let before = tracking.budget_used();
+            let overflow = backend.alloc_kv_host(4 * MIB).unwrap();
+            assert!(tracking.budget_used() >= before + (4 * MIB) as u64);
+            assert_eq!(tracking.device_used.load(Ordering::Relaxed), device_local);
+            drop(overflow);
+            assert_eq!(tracking.budget_used(), before);
+        }
+        assert!(backend.check_vram_budget((512 * MIB) as u64).is_err());
+        let pool = backend.init_unified_vram(8 * MIB).unwrap();
+        let before_views = tracking.budget_used();
+        let a = backend
+            .alloc_unified(MIB, crate::unified::UnifiedVramClass::Expert)
+            .unwrap();
+        let b = backend
+            .alloc_unified(MIB, crate::unified::UnifiedVramClass::LlmRuntime)
+            .unwrap();
+        assert_eq!(
+            tracking.budget_used(),
+            before_views,
+            "views must not charge their parent again"
+        );
+        drop(a);
+        drop(b);
+        assert_eq!(tracking.budget_used(), before_views);
+        drop(pool);
+        drop(weights);
+        drop(staging);
+        drop(backend);
+        assert_eq!(
+            tracking.budget_used(),
+            0,
+            "all owned allocations must be released exactly once"
         );
     }
 
@@ -8455,6 +11277,107 @@ mod tests {
     }
 
     #[test]
+    fn staging_drain_serializes_wait_cleanup_and_empty_observers() {
+        use std::sync::mpsc;
+        let slot = Mutex::new(Some(()));
+        let cleaned = AtomicBool::new(false);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let slot_ref = &slot;
+            let cleaned_ref = &cleaned;
+            let first = scope.spawn(move || {
+                drain_staging_resource(
+                    slot_ref,
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    },
+                    |_| cleaned_ref.store(true, Ordering::Release),
+                )
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // A ring taken out before the wait would leave this lock available: the original bug.
+            assert!(
+                slot.try_lock().is_err(),
+                "drain must keep the mutex through the fence wait"
+            );
+            let second = scope.spawn(|| {
+                drain_staging_resource(
+                    &slot,
+                    |_| panic!("second drainer must observe completed cleanup"),
+                    |_| panic!("resource cleaned twice"),
+                )
+                .unwrap();
+                assert!(cleaned.load(Ordering::Acquire));
+            });
+            release_tx.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Ok(()));
+            second.join().unwrap();
+        });
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn staging_drain_wait_error_retains_sources_and_destinations_until_retry() {
+        let source = Arc::new(());
+        let destination = Arc::new(());
+        let source_weak = Arc::downgrade(&source);
+        let destination_weak = Arc::downgrade(&destination);
+        let slot = Mutex::new(Some((source, destination)));
+        assert_eq!(
+            drain_staging_resource(&slot, |_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY), drop),
+            Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+        );
+        assert!(slot.lock().unwrap().is_some());
+        assert!(source_weak.upgrade().is_some());
+        assert!(destination_weak.upgrade().is_some());
+        assert_eq!(drain_staging_resource(&slot, |_| Ok(()), drop), Ok(()));
+        assert!(source_weak.upgrade().is_none());
+        assert!(destination_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn staging_drain_device_loss_cleans_up_but_remains_an_error() {
+        let resource = Arc::new(());
+        let weak = Arc::downgrade(&resource);
+        let slot = Mutex::new(Some(resource));
+        assert_eq!(
+            drain_staging_resource(&slot, |_| Err(vk::Result::ERROR_DEVICE_LOST), drop),
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        );
+        assert!(slot.lock().unwrap().is_none());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn staging_drain_poisoned_mutex_returns_error_without_cleanup_or_panic() {
+        let resource = Arc::new(());
+        let weak = Arc::downgrade(&resource);
+        let slot = Mutex::new(Some(resource));
+        std::thread::scope(|scope| {
+            assert!(scope
+                .spawn(|| {
+                    let _guard = slot.lock().unwrap();
+                    panic!("inject poisoned staging state");
+                })
+                .join()
+                .is_err());
+        });
+        assert_eq!(
+            drain_staging_resource(
+                &slot,
+                |_| panic!("poisoned state must not be trusted"),
+                |_| panic!("pending resource must be retained")
+            ),
+            Err(vk::Result::ERROR_UNKNOWN)
+        );
+        assert!(weak.upgrade().is_some());
+        assert!(slot.lock().unwrap_err().into_inner().is_some());
+    }
+
+    #[test]
     fn resident_bda_block_floor_grows_only_for_small_tensor_blocks() {
         const MIB: u64 = 1024 * 1024;
         let max = 4 * 1024 * MIB;
@@ -8473,6 +11396,383 @@ mod tests {
             128 * MIB,
             "large tensors do not advance the floor"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_roundtrip_and_finish() {
+        let be = VulkanBackend::new().unwrap();
+        let before = be.resident_weight_allocation_stats();
+        let sizes = [1000usize, 4096, 300_000];
+        assert!(be.resident_weight_allocations_supported(&sizes));
+        if let Ok(oversize) = usize::try_from(be.resident_weight_allocation_limit() + 1) {
+            assert!(!be.resident_weight_allocations_supported(&[oversize]));
+        }
+        let budget_before_query = be.shared.budget_used();
+        let planned_bytes = be.resident_weight_allocation_bytes(&sizes).unwrap();
+        assert_eq!(be.resident_weight_allocation_bytes(&[]).unwrap(), 0);
+        assert_eq!(
+            be.shared.budget_used(),
+            budget_before_query,
+            "planning must not allocate memory"
+        );
+        assert_eq!(be.resident_weight_allocation_stats(), before);
+        let mut batch = (&be as &dyn Backend)
+            .begin_weight_allocation_batch(&sizes)
+            .unwrap()
+            .unwrap();
+        assert!(be.begin_weight_allocation_batch(&[]).is_err());
+        let prepared = be.resident_weight_allocation_stats();
+        assert_eq!(
+            prepared.physical_allocation_bytes - before.physical_allocation_bytes,
+            planned_bytes
+        );
+        assert_eq!(prepared.block_count, before.block_count + 1);
+        assert_eq!(prepared.requested_bytes - before.requested_bytes, 305_096);
+        assert_eq!(
+            prepared.capacity_bytes - before.capacity_bytes,
+            prepared.padded_bytes - before.padded_bytes
+        );
+        assert!(
+            prepared.physical_allocation_bytes - before.physical_allocation_bytes
+                >= prepared.capacity_bytes - before.capacity_bytes
+        );
+        let mut buffers = Vec::new();
+        for (index, &size) in sizes.iter().enumerate() {
+            let buf = be.alloc(size, BufferUsage::Weights).unwrap();
+            let view = as_vk_buf(buf.as_ref()).unwrap();
+            assert_eq!(
+                view.sub_offset as u64 % be.shared.resident_weight_alignment,
+                0
+            );
+            assert_eq!(
+                buf.device_addr().unwrap(),
+                match &view.backing {
+                    Backing::BdaSub(block) => block.base_addr + view.sub_offset as u64,
+                    _ => panic!("expected packed BDA view"),
+                }
+            );
+            be.upload(buf.as_ref(), &vec![(index + 1) as u8; size])
+                .unwrap();
+            buffers.push(buf);
+        }
+        assert!(
+            be.alloc(1, BufferUsage::Weights).is_err(),
+            "exhaustion must not fallback"
+        );
+        batch.finish().unwrap();
+        batch.finish().unwrap();
+        assert_eq!(be.resident_weight_allocation_stats(), prepared);
+        // A finished guard can remain alive while another batch starts; dropping it is harmless.
+        let next = be.begin_weight_allocation_batch(&[]).unwrap().unwrap();
+        drop(batch);
+        assert!(be.alloc(1, BufferUsage::Weights).is_err());
+        drop(next);
+        for (index, buf) in buffers.iter().enumerate() {
+            let mut bytes = vec![0; sizes[index]];
+            be.download(buf.as_ref(), &mut bytes).unwrap();
+            assert_eq!(bytes, vec![(index + 1) as u8; sizes[index]]);
+        }
+        // Non-batched callers resume their normal allocation path after finish/drop.
+        be.alloc(128, BufferUsage::Weights).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_rollback_and_unexpected_allocation() {
+        let be = VulkanBackend::new().unwrap();
+        let old = be.alloc(64, BufferUsage::Weights).unwrap();
+        be.upload(old.as_ref(), &[17; 64]).unwrap();
+        let before = be.resident_weight_allocation_stats();
+        let physical_before = be.shared.budget_used();
+        // Early exit before consuming any view releases the complete reservation.
+        drop(be.begin_weight_allocation_batch(&[4096]).unwrap().unwrap());
+        assert_eq!(be.resident_weight_allocation_stats(), before);
+        assert_eq!(be.shared.budget_used(), physical_before);
+        let mut batch = be
+            .begin_weight_allocation_batch(&[1000, 2048])
+            .unwrap()
+            .unwrap();
+        let prepared = be.resident_weight_allocation_stats();
+        assert!(be.alloc(2048, BufferUsage::Weights).is_err());
+        assert!(batch.finish().is_err());
+        // Non-weight allocations do not consume or bypass the active weight sequence.
+        be.alloc(16, BufferUsage::Activations).unwrap();
+        let escaped = be.alloc(1000, BufferUsage::Weights).unwrap();
+        be.upload(escaped.as_ref(), &[53; 1000]).unwrap();
+        assert!(batch.finish().is_err());
+        assert_eq!(be.resident_weight_allocation_stats(), prepared);
+        drop(batch);
+        assert_eq!(be.resident_weight_allocation_stats(), before);
+        // The dropped batch's subview still owns its block. A later normal allocation must not
+        // reuse that range or invalidate old blocks, even if an old arena tail can satisfy it.
+        let ordinary = be.alloc(1000, BufferUsage::Weights).unwrap();
+        be.upload(ordinary.as_ref(), &[91; 1000]).unwrap();
+        let mut bytes = [0; 1000];
+        be.download(escaped.as_ref(), &mut bytes).unwrap();
+        assert_eq!(bytes, [53; 1000]);
+        let mut old_bytes = [0; 64];
+        be.download(old.as_ref(), &mut old_bytes).unwrap();
+        assert_eq!(old_bytes, [17; 64]);
+        // Mismatches leave the expected cursor unchanged, so a caller may recover and finish.
+        let mut retry = be.begin_weight_allocation_batch(&[32]).unwrap().unwrap();
+        assert!(be.alloc(64, BufferUsage::Weights).is_err());
+        be.alloc(32, BufferUsage::Weights).unwrap();
+        retry.finish().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_close_drains_uploads_before_progress_drop() {
+        for finish in [false, true] {
+            let be = VulkanBackend::new().unwrap();
+            let before = be.resident_weight_allocation_stats();
+            // Match loader declaration order: batch drops before buffers, progress drops last.
+            let progress = be.weight_progress(Some(8192));
+            let mut buffers = Vec::new();
+            let mut batch = be
+                .begin_weight_allocation_batch(&[4096, 4096])
+                .unwrap()
+                .unwrap();
+            let first = be.bda_weight_alloc(4096).unwrap();
+            let block = match &first.backing {
+                Backing::BdaSub(block) => Arc::downgrade(block),
+                _ => panic!("expected packed weight subview"),
+            };
+            // Call the async path directly so mapped/UMA devices exercise pending copies too.
+            be.upload_staged_ring(first.buffer, first.sub_offset as u64, &[41; 4096])
+                .unwrap();
+            buffers.push(first);
+            if finish {
+                let second = be.bda_weight_alloc(4096).unwrap();
+                be.upload_staged_ring(second.buffer, second.sub_offset as u64, &[83; 4096])
+                    .unwrap();
+                buffers.push(second);
+            }
+            assert!(be
+                .shared
+                .staging_ring
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|ring| ring.busy.iter().any(|&busy| busy)));
+            if finish {
+                batch.finish().unwrap();
+            }
+            drop(batch);
+            assert!(be.shared.staging_ring.lock().unwrap().is_none());
+            assert!(
+                be.shared.weight_pb.lock().unwrap().is_some(),
+                "progress still alive"
+            );
+            if !finish {
+                assert_eq!(be.resident_weight_allocation_stats(), before);
+            }
+            // The escaped view is safe to read and then free before progress finally drains.
+            let mut bytes = [0; 4096];
+            be.download(&buffers[0], &mut bytes).unwrap();
+            assert_eq!(bytes, [41; 4096]);
+            if finish {
+                be.download(&buffers[1], &mut bytes).unwrap();
+                assert_eq!(bytes, [83; 4096]);
+            }
+            drop(buffers);
+            assert_eq!(
+                block.upgrade().is_some(),
+                finish,
+                "only successful finish retains the arena's block reference"
+            );
+            drop(progress);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_descriptor_compute_uses_distinct_offsets() {
+        let be = VulkanBackend::new().unwrap();
+        let mut batch = be
+            .begin_weight_allocation_batch(&[16, 16, 16])
+            .unwrap()
+            .unwrap();
+        let a = be.alloc(16, BufferUsage::Weights).unwrap();
+        let b = be.alloc(16, BufferUsage::Weights).unwrap();
+        let y = be.alloc(16, BufferUsage::Weights).unwrap();
+        be.upload(a.as_ref(), bytemuck::cast_slice(&[1.0f32, 2.0, 3.0, 4.0]))
+            .unwrap();
+        be.upload(
+            b.as_ref(),
+            bytemuck::cast_slice(&[10.0f32, 20.0, 30.0, 40.0]),
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let recorder = Recorder::new(&be).unwrap();
+        recorder.add(a.as_ref(), b.as_ref(), y.as_ref(), 4);
+        recorder.finish().unwrap();
+        let mut values = [0.0f32; 4];
+        be.download(y.as_ref(), bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [11.0, 22.0, 33.0, 44.0]);
+        // Re-read both inputs after the output write in the same physical buffer.
+        be.download(a.as_ref(), bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0]);
+        be.download(b.as_ref(), bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[ignore = "requires a Vulkan GPU with roughly half its supported block cap free"]
+    fn packed_resident_weights_descriptor_compute_large_offsets() {
+        let be = VulkanBackend::new().unwrap();
+        let cap = be.shared.resident_weight_block_cap;
+        let alignment = be.shared.resident_weight_alignment;
+        // Exercise >1 GiB offsets on a 2 GiB-cap device, and >2 GiB on a 4 GiB-cap device.
+        // Honor the real device cap and reserve all three aligned payload spans in the same block.
+        let prefix_bytes =
+            ((cap / 2).next_multiple_of(alignment) + 256).next_multiple_of(alignment);
+        let payload_padded_bytes = 3 * 16u64.next_multiple_of(alignment);
+        let capacity_bytes = prefix_bytes + payload_padded_bytes;
+        assert!(
+            capacity_bytes <= cap,
+            "large-offset test must fit the supported block cap"
+        );
+        eprintln!(
+            "packed resident large offsets: supported_block_cap={cap} alignment={alignment} \
+             prefix_bytes={prefix_bytes} payload_padded_bytes={payload_padded_bytes} \
+             capacity_bytes={capacity_bytes}"
+        );
+        let prefix_size = usize::try_from(prefix_bytes).unwrap();
+        let before = be.resident_weight_allocation_stats();
+        let mut batch = be
+            .begin_weight_allocation_batch(&[prefix_size, 16, 16, 16])
+            .unwrap()
+            .unwrap();
+        // Deliberately use the raw uninitialized allocator for the prefix: Backend::alloc_uninit
+        // poisons the entire range in debug builds. Never fill/upload/read this large view.
+        let prefix = be.bda_weight_alloc(prefix_size).unwrap();
+        let a = be.bda_weight_alloc(16).unwrap();
+        let b = be.bda_weight_alloc(16).unwrap();
+        let y = be.bda_weight_alloc(16).unwrap();
+        assert_eq!(prefix.buffer, a.buffer);
+        assert_eq!(a.sub_offset as u64, prefix_bytes);
+        assert_eq!(a.buffer, b.buffer);
+        assert_eq!(b.buffer, y.buffer);
+        for view in [&a, &b, &y] {
+            assert!(view.sub_offset as u64 > cap / 2);
+            assert_eq!(
+                view.device_addr().unwrap(),
+                prefix.device_addr().unwrap() + view.sub_offset as u64
+            );
+        }
+        assert_eq!(
+            be.resident_weight_allocation_stats().block_count,
+            before.block_count + 1
+        );
+        be.upload(&a, bytemuck::cast_slice(&[1.0f32, 2.0, 3.0, 4.0]))
+            .unwrap();
+        be.upload(&b, bytemuck::cast_slice(&[10.0f32, 20.0, 30.0, 40.0]))
+            .unwrap();
+        batch.finish().unwrap();
+        // Recorder::add binds actual STORAGE_BUFFER descriptors with each view's large offset.
+        // The block base remains u64 for BDA; descriptor/copy offsets remain VkDeviceSize.
+        let recorder = Recorder::new(&be).unwrap();
+        recorder.add(&a, &b, &y, 4);
+        recorder.finish().unwrap();
+        let mut values = [0.0f32; 4];
+        be.download(&y, bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [11.0, 22.0, 33.0, 44.0]);
+        be.download(&a, bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0]);
+        be.download(&b, bytemuck::cast_slice_mut(&mut values))
+            .unwrap();
+        assert_eq!(values, [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_prepare_failure_is_transactional() {
+        const MIB: usize = 1024 * 1024;
+        let mut config = Config::default();
+        config.device.vram_budget = Some(infr_core::SizeSpec::Bytes((6 * MIB) as u64));
+        config.device.vram_reserve = Some(infr_core::SizeSpec::Bytes(0));
+        config.kernels.vulkan.no_vram_guard = false;
+        config.kernels.vulkan.gemv.id_grid_buffer = Some(false);
+        let mut be = VulkanBackend::new_with(Arc::new(config)).unwrap();
+        Arc::get_mut(&mut be.shared)
+            .expect("no live startup buffers")
+            .resident_weight_block_cap = (4 * MIB) as u64;
+        let before = be.resident_weight_allocation_stats();
+        let bytes_before = be.shared.budget_used();
+        let epoch_before = be.shared.resource_epoch.load(Ordering::Acquire);
+        // First physical block fits; the explicit budget rejects the second before allocation.
+        assert!(be
+            .begin_weight_allocation_batch(&[4 * MIB, 4 * MIB])
+            .is_err());
+        assert_eq!(be.resident_weight_allocation_stats(), before);
+        assert_eq!(be.shared.budget_used(), bytes_before);
+        assert!(
+            be.shared.resource_epoch.load(Ordering::Acquire) > epoch_before,
+            "a prepared first block must have been dropped on second-block failure"
+        );
+        assert!(
+            be.bda_weight_arena.lock().unwrap().is_none(),
+            "no partial plan published"
+        );
+        let mut retry = be.begin_weight_allocation_batch(&[16]).unwrap().unwrap();
+        be.bda_weight_alloc(16).unwrap();
+        retry.finish().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn packed_resident_weights_skip_unified_auxiliary_clients() {
+        let be = VulkanBackend::new().unwrap();
+        let unified = be.init_unified_vram(8 * 1024 * 1024).unwrap();
+        let vision = be.fork_vision_client().unwrap();
+        let embedding = be.fork_embedding_client().unwrap();
+        let mut auxiliary_weights = Vec::new();
+        for (index, client) in [&vision, &embedding].into_iter().enumerate() {
+            assert!(client
+                .begin_weight_allocation_batch(&[64])
+                .unwrap()
+                .is_none());
+            let buf = client.alloc(64, BufferUsage::Weights).unwrap();
+            assert!(matches!(
+                &as_vk_buf(buf.as_ref()).unwrap().backing,
+                Backing::UnifiedSub(_)
+            ));
+            assert_eq!(client.resident_weight_allocation_stats().block_count, 0);
+            client
+                .upload(buf.as_ref(), &[(index + 23) as u8; 64])
+                .unwrap();
+            auxiliary_weights.push(buf);
+        }
+        let unified_before = unified.stats();
+        let resident_before = be.resident_weight_allocation_stats();
+        let batch = be
+            .begin_weight_allocation_batch(&[1000, 4096])
+            .unwrap()
+            .unwrap();
+        let escaped = be.alloc(1000, BufferUsage::Weights).unwrap();
+        be.upload(escaped.as_ref(), &[77; 1000]).unwrap();
+        drop(batch); // Leave one allocation unconsumed and keep the other subview alive.
+        assert_eq!(unified.stats(), unified_before);
+        assert_eq!(be.resident_weight_allocation_stats(), resident_before);
+        for (index, client) in [&vision, &embedding].into_iter().enumerate() {
+            let mut bytes = [0; 64];
+            client
+                .download(auxiliary_weights[index].as_ref(), &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, [(index + 23) as u8; 64]);
+        }
+        let mut bytes = [0; 1000];
+        be.download(escaped.as_ref(), &mut bytes).unwrap();
+        assert_eq!(bytes, [77; 1000]);
+        assert_eq!(unified.stats(), unified_before);
     }
 
     /// Resident-BDA weight arena: sub-allocate three odd-sized weight buffers directly from
@@ -8598,9 +11898,373 @@ mod tests {
         assert_eq!(pool.stats().allocated_bytes, 0);
     }
 
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn auxiliary_workspaces_coexist_reuse_and_expire_on_gpu() {
+        use crate::unified::UnifiedVramClass as Class;
+        use infr_core::graph::{Graph, Op};
+        use infr_core::{DType, TensorDesc};
+
+        let primary = VulkanBackend::new().unwrap();
+        let pool = primary.init_unified_vram(8 * 1024 * 1024).unwrap();
+        let embedding = primary.fork_embedding_client().unwrap();
+        let vision = primary.fork_vision_client().unwrap();
+        let primary_scratch = primary.alloc_unified(4096, Class::LlmRuntime).unwrap();
+        primary
+            .runtime_phase
+            .lock()
+            .unwrap()
+            .install_test_workspace(primary_scratch);
+        let embedding_weights = embedding.alloc_uninit(4096, BufferUsage::Weights).unwrap();
+        let vision_weights = vision.alloc_uninit(4096, BufferUsage::Weights).unwrap();
+        let execute = |backend: &VulkanBackend, n: usize, seed: f32| {
+            let mut graph = Graph::new();
+            let desc = TensorDesc::new(vec![n], DType::F32);
+            let input = graph.input(desc.clone());
+            let scratch = graph.internal(desc.clone());
+            let output = graph.output(desc);
+            // Partial writes must clear stale high-water rows before every cached execute.
+            graph.push(Op::Copy {
+                src: input,
+                src_off: 0,
+                dst: scratch,
+                dst_off: 0,
+                n: (n / 2) as u32,
+            });
+            graph.push(Op::Scale {
+                x: scratch,
+                dst: output,
+                s: 2.0,
+                n: n as u32,
+            });
+            let input_buffer = backend.alloc(n * 4, BufferUsage::Staging).unwrap();
+            let output_buffer = backend.alloc(n * 4, BufferUsage::Readback).unwrap();
+            let values = vec![seed; n];
+            backend
+                .upload(input_buffer.as_ref(), bytemuck::cast_slice(&values))
+                .unwrap();
+            let plan = backend.compile(&graph).unwrap();
+            let mut bindings = Bindings::new();
+            bindings.bind(input, input_buffer.as_ref());
+            bindings.bind(output, output_buffer.as_ref());
+            backend.execute(plan.as_ref(), &bindings).unwrap();
+            let mut actual = vec![0f32; n];
+            backend
+                .download(
+                    output_buffer.as_ref(),
+                    bytemuck::cast_slice_mut(&mut actual),
+                )
+                .unwrap();
+            for (index, &value) in actual.iter().enumerate() {
+                assert_eq!(value, if index < n / 2 { seed * 2.0 } else { 0.0 });
+            }
+        };
+        for n in [65, 256, 64, 1024, 3, 1024] {
+            execute(&embedding, n, 1.25);
+            execute(&vision, n + 2, -0.75);
+            primary.with_unified_exclusive(|| ());
+            let stats = pool.stats();
+            assert!(stats.class_bytes(Class::EmbeddingRuntime) > 0);
+            assert!(stats.class_bytes(Class::VisionRuntime) > 0);
+            assert_eq!(stats.class_bytes(Class::LlmRuntime), 4096);
+        }
+        let retained = pool.stats();
+        let embedding_address = embedding
+            .runtime_phase
+            .lock()
+            .unwrap()
+            .scratch_test_address();
+        execute(&embedding, 1024, 3.0);
+        assert_eq!(
+            embedding
+                .runtime_phase
+                .lock()
+                .unwrap()
+                .scratch_test_address(),
+            embedding_address
+        );
+        assert_eq!(pool.stats().allocated_bytes, retained.allocated_bytes);
+        let deadline = Instant::now() + AUXILIARY_RUNTIME_IDLE + Duration::from_secs(2);
+        loop {
+            let stats = pool.stats();
+            if stats.class_bytes(Class::EmbeddingRuntime) == 0
+                && stats.class_bytes(Class::VisionRuntime) == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "auxiliary runtime did not expire: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(pool.stats().class_bytes(Class::EmbeddingWeights), 4096);
+        assert_eq!(pool.stats().class_bytes(Class::VisionWeights), 4096);
+        assert_eq!(pool.stats().class_bytes(Class::LlmRuntime), 4096);
+        execute(&vision, 65, 2.0);
+        vision.release_auxiliary_runtime().unwrap();
+        assert_eq!(pool.stats().class_bytes(Class::VisionRuntime), 0);
+        drop(embedding_weights);
+        drop(vision_weights);
+        primary.runtime_phase.lock().unwrap().release_phase();
+        assert_eq!(pool.stats().allocated_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn auxiliary_workspace_pressure_reclaims_real_unified_ranges() {
+        use crate::unified::UnifiedVramClass as Class;
+        let primary = VulkanBackend::new().unwrap();
+        let pool = primary.init_unified_vram(1024 * 1024).unwrap();
+        let embedding = primary.fork_embedding_client().unwrap();
+        let vision = primary.fork_vision_client().unwrap();
+        for (backend, class, bytes) in [
+            (&primary, Class::LlmRuntime, 200_000),
+            (&embedding, Class::EmbeddingRuntime, 200_000),
+            (&vision, Class::VisionRuntime, 250_000),
+        ] {
+            let scratch = backend.alloc_unified(bytes, class).unwrap();
+            backend
+                .runtime_phase
+                .lock()
+                .unwrap()
+                .install_test_workspace(scratch);
+        }
+        let weights = embedding
+            .alloc_uninit(600_000, BufferUsage::Weights)
+            .unwrap();
+        assert_eq!(pool.stats().class_bytes(Class::VisionRuntime), 0);
+        assert!(pool.stats().class_bytes(Class::LlmRuntime) > 0);
+        assert!(pool.stats().class_bytes(Class::EmbeddingRuntime) > 0);
+        assert!(embedding
+            .alloc_uninit(2 * 1024 * 1024, BufferUsage::Weights)
+            .is_err());
+        assert_eq!(pool.stats().class_bytes(Class::LlmRuntime), 0);
+        assert!(pool.stats().class_bytes(Class::EmbeddingRuntime) > 0);
+        drop(weights);
+        embedding.release_auxiliary_runtime().unwrap();
+        assert_eq!(pool.stats().allocated_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn staged_state_upload_waits_for_primary_recording_and_allows_nested_copies() {
+        use std::sync::mpsc;
+        let primary = VulkanBackend::new().unwrap();
+        primary.init_unified_vram(8 * 1024 * 1024).unwrap();
+        let auxiliary = primary.fork_vision_client().unwrap();
+        let destination = primary
+            .make_buf(4096, MemoryLocation::GpuOnly, "test-unmapped-state")
+            .unwrap();
+        assert!(destination.mapped_ptr().is_none());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            primary.with_unified_exclusive(|| {
+                let recorder = crate::recorder::Recorder::new(&primary).unwrap();
+                scope.spawn(|| {
+                    started_tx.send(()).unwrap();
+                    auxiliary.upload(&destination, &[19; 4096]).unwrap();
+                    finished_tx.send(()).unwrap();
+                });
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(finished_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err());
+                recorder.finish().unwrap();
+                // Graph lowering also invokes one-shot copies under the same lease.
+                primary.one_shot(|_| {}).unwrap();
+            });
+        });
+        finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut bytes = [0; 4096];
+        primary.download(&destination, &mut bytes).unwrap();
+        assert_eq!(bytes, [19; 4096]);
+    }
+
     /// Segmented KV keeps its graph-visible logical extent while committing only the requested
     /// physical segments from the elastic arena. Address-table entries are populated once and all
     /// KV-class bytes return to the arena with the virtual buffer.
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn kv_prefix_copy_preserves_planar_q8_scales_and_partial_segments() {
+        use infr_core::tensor::DType;
+        let be = VulkanBackend::new().expect("Vulkan GPU required");
+        be.init_unified_vram(8 * 1024 * 1024).unwrap();
+        let make = |segment_elements, max_segments| {
+            be.alloc_segmented_kv(SegmentedKvSpec {
+                logical_bytes: 1536 / 32 * 34,
+                segment_bytes: segment_elements / 32 * 34,
+                segment_elements,
+                max_segments,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let src = make(1024, 2);
+        let dst = make(512, 3);
+        be.ensure_segmented_kv(src.as_ref(), 2).unwrap();
+        be.ensure_segmented_kv(dst.as_ref(), 3).unwrap();
+        {
+            let segments = as_segmented_kv(src.as_ref())
+                .unwrap()
+                .segments
+                .lock()
+                .unwrap();
+            for (index, segment) in segments.iter().enumerate() {
+                let mut data = vec![0; 1088];
+                for (i, value) in data[..1024].iter_mut().enumerate() {
+                    *value = ((index * 1024 + i) % 127) as u8;
+                }
+                for scale in data[1024..].chunks_exact_mut(2) {
+                    scale.copy_from_slice(&[0, 60]);
+                }
+                be.upload(segment, &data).unwrap();
+            }
+        }
+        {
+            let segments = as_segmented_kv(dst.as_ref())
+                .unwrap()
+                .segments
+                .lock()
+                .unwrap();
+            for segment in segments.iter() {
+                be.upload(segment, &vec![0xa5; 544]).unwrap();
+            }
+        }
+        be.copy_kv_prefixes(&[(src.as_ref(), dst.as_ref(), DType::Q8_0, 1280)])
+            .unwrap();
+        {
+            let segments = as_segmented_kv(dst.as_ref())
+                .unwrap()
+                .segments
+                .lock()
+                .unwrap();
+            for (index, segment) in segments.iter().enumerate() {
+                let mut data = vec![0; 544];
+                be.download(segment, &mut data).unwrap();
+                for (i, &value) in data[..512].iter().enumerate() {
+                    let global = index * 512 + i;
+                    assert_eq!(
+                        value,
+                        if global < 1280 {
+                            (global % 127) as u8
+                        } else {
+                            0xa5
+                        }
+                    );
+                }
+                for (block, scale) in data[512..].chunks_exact(2).enumerate() {
+                    assert_eq!(
+                        scale,
+                        if index * 512 + block * 32 < 1280 {
+                            &[0, 60]
+                        } else {
+                            &[0xa5, 0xa5]
+                        }
+                    );
+                }
+            }
+        }
+        let flat = be.alloc(1632, BufferUsage::KvCache).unwrap();
+        be.copy_kv_prefixes(&[(src.as_ref(), flat.as_ref(), DType::Q8_0, 1280)])
+            .unwrap();
+        be.copy_kv_prefixes(&[(flat.as_ref(), dst.as_ref(), DType::Q8_0, 1280)])
+            .unwrap();
+        let mut scales = vec![0; 80];
+        be.download_range(flat.as_ref(), 1536, &mut scales).unwrap();
+        assert!(scales.chunks_exact(2).all(|scale| scale == [0, 60]));
+        assert!(be
+            .copy_kv_prefixes(&[(src.as_ref(), dst.as_ref(), DType::Q8_0, 1537)])
+            .is_err());
+        assert!(be
+            .copy_kv_prefixes(&[(src.as_ref(), dst.as_ref(), DType::Q8_0, 31)])
+            .is_err());
+        be.copy_kv_prefixes(&[(src.as_ref(), dst.as_ref(), DType::Q8_0, 0)])
+            .unwrap();
+        for (dtype, elements, bytes, capacity) in [
+            (DType::Q8_0, 32, 34, 36),
+            (DType::Q4_0, 32, 18, 72),
+            (DType::F16, 15, 30, 128),
+            (DType::F32, 7, 28, 128),
+        ] {
+            let source = be.alloc(capacity, BufferUsage::KvCache).unwrap();
+            let target = be.alloc(capacity, BufferUsage::KvCache).unwrap();
+            let payload: Vec<_> = (0..capacity).map(|i| i as u8).collect();
+            be.upload(source.as_ref(), &payload).unwrap();
+            be.upload(target.as_ref(), &vec![0xa5; capacity]).unwrap();
+            be.copy_kv_prefixes(&[(source.as_ref(), target.as_ref(), dtype, elements)])
+                .unwrap();
+            let mut actual = vec![0; capacity];
+            be.download(target.as_ref(), &mut actual).unwrap();
+            assert_eq!(&actual[..bytes], &payload[..bytes]);
+            assert!(actual[bytes..].iter().all(|&value| value == 0xa5));
+            be.copy_kv_prefixes(&[(target.as_ref(), target.as_ref(), dtype, elements)])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan-capable GPU"]
+    fn segmented_kv_device_copy_splits_both_endpoints() {
+        let be = VulkanBackend::new().expect("Vulkan GPU required");
+        const MIB: usize = 1024 * 1024;
+        be.init_unified_vram(8 * MIB).unwrap();
+        let make = |segment_bytes| {
+            be.alloc_segmented_kv(SegmentedKvSpec {
+                logical_bytes: 4 * segment_bytes,
+                segment_bytes,
+                segment_elements: segment_bytes / 2,
+                max_segments: 4,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let src = make(MIB);
+        let dst = make(MIB / 2);
+        be.ensure_segmented_kv_batch(&[src.as_ref(), dst.as_ref()], 2)
+            .unwrap();
+        let payload: Vec<_> = (0..100).map(|i| (i as u8).wrapping_mul(29)).collect();
+        be.upload_range(src.as_ref(), MIB - 32, &payload).unwrap();
+        be.copy_buffer_ranges(&[(src.as_ref(), MIB - 32, dst.as_ref(), MIB / 2 - 48, 100)])
+            .unwrap();
+        let mut restored = vec![0; 100];
+        be.download_range(dst.as_ref(), MIB / 2 - 48, &mut restored)
+            .unwrap();
+        assert_eq!(restored, payload);
+
+        let flat = be.alloc(100, BufferUsage::KvCache).unwrap();
+        be.copy_buffer_ranges(&[(dst.as_ref(), MIB / 2 - 48, flat.as_ref(), 0, 100)])
+            .unwrap();
+        be.copy_buffers(&[(flat.as_ref(), dst.as_ref(), 100)])
+            .unwrap();
+        be.copy_buffer(dst.as_ref(), flat.as_ref(), 100).unwrap();
+        be.download(flat.as_ref(), &mut restored).unwrap();
+        assert_eq!(restored, payload);
+        be.copy_buffer_ranges(&[(dst.as_ref(), 0, dst.as_ref(), 1024, 100)])
+            .unwrap();
+        be.download_range(dst.as_ref(), 1024, &mut restored)
+            .unwrap();
+        assert_eq!(restored, payload);
+
+        // Neither a logical tail nor an uncommitted segment may be used as backing storage.
+        assert!(be.copy_buffer(src.as_ref(), dst.as_ref(), 2 * MIB).is_err());
+        assert!(be
+            .copy_buffer_ranges(&[(src.as_ref(), usize::MAX, dst.as_ref(), 0, 4)])
+            .is_err());
+        assert!(be
+            .copy_buffer_ranges(&[(src.as_ref(), 0, dst.as_ref(), 4 * MIB, 4)])
+            .is_err());
+        be.copy_buffer_ranges(&[(dst.as_ref(), MIB, dst.as_ref(), MIB, 0)])
+            .unwrap();
+        be.download_range(dst.as_ref(), 1024, &mut restored)
+            .unwrap();
+        assert_eq!(
+            restored, payload,
+            "invalid copies must not partially execute"
+        );
+    }
+
     #[test]
     #[ignore = "requires a Vulkan-capable GPU"]
     fn segmented_kv_commits_and_releases_elastic_ranges() {
@@ -8682,6 +12346,20 @@ mod tests {
         be.download_range(virtual_kv.as_ref(), offset, &mut restored)
             .expect("download across a segment boundary");
         assert_eq!(restored, payload);
+
+        let first_address = addresses[0];
+        be.trim_segmented_kv(virtual_kv.as_ref(), 1).unwrap();
+        assert_eq!(segmented.committed(), 1);
+        assert_eq!(addresses[0], first_address);
+        assert_eq!(addresses[1], 0);
+        assert!(be.trim_segmented_kv(virtual_kv.as_ref(), 2).is_err());
+        let mut prefix = vec![0; 31];
+        be.download_range(virtual_kv.as_ref(), offset, &mut prefix)
+            .unwrap();
+        assert_eq!(prefix, payload[..31]);
+        be.ensure_segmented_kv(virtual_kv.as_ref(), 2).unwrap();
+        assert_eq!(addresses[0], first_address);
+        assert_ne!(addresses[1], 0);
 
         be.release_segmented_kv(virtual_kv.as_ref())
             .expect("release committed KV segments");

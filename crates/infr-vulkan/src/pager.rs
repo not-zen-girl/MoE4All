@@ -58,7 +58,7 @@ use crate::transfer::{
 };
 use crate::unified::{
     ExpertSlotId, UnifiedAllocationHandle, UnifiedClaimPlan, UnifiedRange, UnifiedVramClass,
-    UnifiedVramPool,
+    UnifiedVramPool, UnitAllocationRequest, UnitAllocationSpan,
 };
 
 const MIB_F64: f64 = (1u64 << 20) as f64;
@@ -1559,6 +1559,10 @@ pub struct PreparedHostPush {
 }
 
 impl PreparedHostPush {
+    pub(crate) fn background_compatible(&self) -> bool {
+        self.transfer.background_compatible()
+    }
+
     pub(crate) fn record(self, rec: &crate::Recorder<'_>) -> Result<usize> {
         self.transfer.record(rec)?;
         Ok(self.requested)
@@ -1638,15 +1642,76 @@ enum MoeArenaMode {
     PrefillLayer,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PrefillPlacement {
-    /// Index into the session-owned global-corridor lease table. Prefill kernels add their identity
-    /// expert id times the role's expert stride to this allocation's physical base address; Decode
-    /// pool numbering is deliberately bypassed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrefillBankSpan {
     allocation: usize,
+    first_expert: usize,
+    experts: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrefillBankPayload {
+    allocation: usize,
+    first_expert: usize,
+    experts: usize,
+    source_offset: usize,
+    bytes: usize,
+}
+
+/// Pack a layer's actual expert stride into the lane's capacity spans. A lane can alternate
+/// quantization formats; its reserved unit is the largest expert, not the current layer's stride.
+/// Each expert remains contiguous, and unused capacity is at the end of each span.
+fn prefill_bank_payloads(
+    spans: &[PrefillBankSpan],
+    stride: usize,
+    experts: usize,
+) -> Result<Vec<PrefillBankPayload>> {
+    if stride == 0 || experts == 0 {
+        return Err(be("Prefill bank needs a nonzero expert stride and count"));
+    }
+    let mut next = 0usize;
+    let mut payloads = Vec::with_capacity(spans.len());
+    for span in spans {
+        if next == experts {
+            break;
+        }
+        if span.first_expert != next || span.experts == 0 {
+            return Err(be(
+                "Prefill bank spans do not cover consecutive whole experts",
+            ));
+        }
+        let count = span.experts.min(experts - next);
+        let source_offset = next
+            .checked_mul(stride)
+            .ok_or_else(|| be("Prefill bank source offset overflow"))?;
+        let bytes = count
+            .checked_mul(stride)
+            .ok_or_else(|| be("Prefill bank payload size overflow"))?;
+        payloads.push(PrefillBankPayload {
+            allocation: span.allocation,
+            first_expert: next,
+            experts: count,
+            source_offset,
+            bytes,
+        });
+        next = next
+            .checked_add(count)
+            .ok_or_else(|| be("Prefill bank expert count overflow"))?;
+    }
+    if next != experts {
+        return Err(be("Prefill bank spans cannot hold every expert"));
+    }
+    Ok(payloads)
+}
+
+#[derive(Clone, Debug)]
+struct PrefillPlacement {
+    /// Whole-expert runs in the session's lease table. The existing paged kernels read each
+    /// expert's absolute address from the LUT, so a bank need not share one physical base.
+    spans: Arc<[PrefillBankSpan]>,
     /// Dynamic whole-layer streaming lane. Every Prefill layer is streamed; there is no resident
-    /// subset competing with the ring. Physical arenas may be discontiguous, but one lane is a
-    /// complete contiguous per-pool range and this index is global across all pools.
+    /// subset competing with the ring. A complete lane may use several shards; this index is
+    /// global across all pools.
     lane: usize,
     layer_base: u32,
 }
@@ -1664,21 +1729,35 @@ pub(crate) struct PrefillCopyJob {
     buf_id: usize,
     transfer_plan: Arc<SessionTransferPlan>,
     copies: Vec<PrefillCopy>,
+    /// Keep ownership, not only the physical buffer, until every upload has completed. A phase
+    /// transition must not recycle these ranges while a detached producer still writes them.
+    _allocations: Vec<Arc<UnifiedAllocationHandle>>,
 }
 
 enum PrefillCopy {
     Memory {
+        bank: usize,
         src: usize,
         len: usize,
         target: DeviceTransferTarget,
+        _owner: Arc<AlignedHostBuffer>,
     },
     Tiered {
+        bank: usize,
         host: Arc<InclusiveHostCache>,
         block_base: BlockId,
         n_blocks: usize,
         block_bytes: usize,
         target: DeviceTransferTarget,
     },
+}
+
+impl PrefillCopy {
+    fn bank(&self) -> usize {
+        match self {
+            Self::Memory { bank, .. } | Self::Tiered { bank, .. } => *bank,
+        }
+    }
 }
 
 impl PrefillCopyJob {
@@ -1700,7 +1779,13 @@ impl PrefillCopyJob {
         }
         for copy in self.copies {
             match copy {
-                PrefillCopy::Memory { src, len, target } => {
+                PrefillCopy::Memory {
+                    src,
+                    len,
+                    target,
+                    _owner,
+                    ..
+                } => {
                     let src = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
                     self.transfer_plan.copy_on_host_worker(src, &target)?;
                 }
@@ -1710,6 +1795,7 @@ impl PrefillCopyJob {
                     n_blocks,
                     block_bytes,
                     target,
+                    ..
                 } => {
                     let len = n_blocks
                         .checked_mul(block_bytes)
@@ -1726,19 +1812,26 @@ impl PrefillCopyJob {
         Ok(())
     }
 
-    pub(crate) fn execute<E: TransferExecutor>(self, executor: &E) -> Result<()> {
+    /// Use the existing session transfer plan on the transfer-only queue. Imported host ranges
+    /// become DMA copies, while sources outside those ranges keep the mapped-ReBAR CPU fallback
+    /// selected by `prepare_upload`. Tiered SSD/RAM materialization is likewise filled directly
+    /// because it has no stable imported source buffer.
+    pub(crate) fn execute_on_background(
+        self,
+        executor: &BackgroundTransferExecutor,
+    ) -> Result<Option<u64>> {
+        let mut prepared = PreparedTransfer::default();
+        self.prepare_memory_copies(executor, &self.copies, &mut prepared)?;
         for copy in self.copies {
             match copy {
-                PrefillCopy::Memory { src, len, target } => {
-                    let src = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
-                    self.transfer_plan.upload_now(executor, src, &target)?;
-                }
+                PrefillCopy::Memory { .. } => {}
                 PrefillCopy::Tiered {
                     host,
                     block_base,
                     n_blocks,
                     block_bytes,
                     target,
+                    ..
                 } => {
                     let len = n_blocks
                         .checked_mul(block_bytes)
@@ -1746,13 +1839,79 @@ impl PrefillCopyJob {
                     if len != target.len() {
                         return Err(be("moe pager: tiered Prefill target size mismatch"));
                     }
-                    self.transfer_plan.fill_now(executor, &target, |bytes| {
-                        host.materialize_stream(block_base, n_blocks, block_bytes, bytes)
-                    })?;
+                    self.transfer_plan.prepare_fill(
+                        executor,
+                        &target,
+                        |bytes| host.materialize_stream(block_base, n_blocks, block_bytes, bytes),
+                        &mut prepared,
+                    )?;
                 }
             }
         }
+        let value = prepared.submit_background(executor)?;
+        if let Some(value) = value {
+            executor.wait(value)?;
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn execute<E: TransferExecutor>(self, executor: &E) -> Result<()> {
+        // Nonmapped devices stage at most one logical bank, as before segmentation. All of
+        // that bank's spans share one completion; fragmentation never adds a wait per span.
+        for copies in self
+            .copies
+            .chunk_by(|left, right| left.bank() == right.bank())
+        {
+            let mut prepared = PreparedTransfer::default();
+            self.prepare_memory_copies(executor, copies, &mut prepared)?;
+            for copy in copies {
+                if let PrefillCopy::Tiered {
+                    host,
+                    block_base,
+                    n_blocks,
+                    block_bytes,
+                    target,
+                    ..
+                } = copy
+                {
+                    let len = n_blocks
+                        .checked_mul(*block_bytes)
+                        .ok_or_else(|| be("moe pager: tiered Prefill bank byte size overflow"))?;
+                    if len != target.len() {
+                        return Err(be("moe pager: tiered Prefill target size mismatch"));
+                    }
+                    self.transfer_plan.prepare_fill(
+                        executor,
+                        target,
+                        |bytes| {
+                            host.materialize_stream(*block_base, *n_blocks, *block_bytes, bytes)
+                        },
+                        &mut prepared,
+                    )?;
+                }
+            }
+            prepared.complete_now(executor)?;
+        }
         Ok(())
+    }
+
+    fn prepare_memory_copies<E: TransferExecutor>(
+        &self,
+        executor: &E,
+        copies: &[PrefillCopy],
+        prepared: &mut PreparedTransfer,
+    ) -> Result<()> {
+        let uploads = copies.iter().filter_map(|copy| match copy {
+            PrefillCopy::Memory {
+                src, len, target, ..
+            } => {
+                let bytes = unsafe { std::slice::from_raw_parts(*src as *const u8, *len) };
+                Some((bytes, target))
+            }
+            PrefillCopy::Tiered { .. } => None,
+        });
+        self.transfer_plan
+            .prepare_upload_batch(executor, uploads, prepared)
     }
 }
 
@@ -1768,6 +1927,22 @@ fn prefill_lane_bytes(lanes: &[Vec<usize>]) -> Option<u64> {
         .iter()
         .flatten()
         .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes as u64))
+}
+
+fn prefill_replacement_index(
+    current: usize,
+    layer_count: usize,
+    lanes: usize,
+    next_chunk: bool,
+) -> Option<usize> {
+    if lanes == 0 {
+        return None;
+    }
+    let next = current.checked_add(lanes)?;
+    if next < layer_count {
+        return Some(next);
+    }
+    next_chunk.then_some(current % lanes)
 }
 
 fn loan_preserves_pool_floor(enabled: usize, loaned: usize, floor: usize) -> bool {
@@ -1868,16 +2043,20 @@ pub struct MoePagerSession {
     /// view — the in-flight-LUT rule that a single mutable device LUT cannot satisfy once
     /// several layers record into one submission. The cursor is the adapter's (reset only after
     /// a full drain).
-    tape: Box<dyn Buffer>,
+    tape: Arc<dyn Buffer>,
     tape_words: usize,
     /// Physical Decode slots named by LUT windows in the current, not-yet-drained command stream.
     /// Unified runtime claims may retire other Expert filler, but moving one of these slots would
     /// leave the immutable tape address pointing at its former contents.
     frozen_lut_slots: HashSet<ExpertSlotId>,
+    resident_lut_cache: Option<ResidentLutCache>,
+    /// Authoritative Decode metadata survives command chunks and token boundaries. CPU cache
+    /// mutation requires an explicit drained handoff from this owner.
+    pub(crate) gpu_decode_owner: Option<Arc<GpuCopyBuffers>>,
     print_stats: bool,
     trace: Option<PagerTrace>,
-    /// Physical interpretation of every pool arena. Prefill owns slot 0..n_expert as one
-    /// contiguous layer bank; decode restores the ordinary expert-LRU interpretation.
+    /// Physical interpretation of every pool arena. Prefill owns complete layer banks addressed
+    /// by an expert LUT; Decode restores the ordinary expert-LRU interpretation.
     mode: MoeArenaMode,
     /// Complete layer currently occupying each dynamic Prefill lane. Layer-major Prefill invokes
     /// the same layer once per microbatch chunk; those later chunks reuse the first upload.
@@ -1894,9 +2073,24 @@ pub struct MoePagerSession {
     prefill_placement: HashMap<usize, PrefillPlacement>,
     prefill_layers: Vec<PrefillLayerPlacement>,
     prefill_loaded: HashSet<usize>,
-    /// Physical lane-bank leases in the frozen middle corridor. All registered layers assigned to
-    /// the same lane/bank share one entry; dropping this vector releases the whole Prefill phase.
+    /// Physical lane-bank span leases. All layers assigned to one lane/bank reuse its spans;
+    /// producer jobs retain the same leases until their uploads complete.
     prefill_allocations: Vec<Arc<UnifiedAllocationHandle>>,
+}
+
+#[path = "pager_gpu_copy.rs"]
+mod gpu_copy;
+#[path = "pager_gpu_owner.rs"]
+mod gpu_owner;
+#[cfg(test)]
+pub(crate) use gpu_copy::completed_copies;
+pub(crate) use gpu_copy::GpuCopyBuffers;
+pub(crate) use gpu_owner::seed as owned_seed;
+pub(crate) use gpu_owner::OwnedHostLease;
+
+struct ResidentLutCache {
+    addresses: Vec<Vec<u64>>,
+    frozen: Vec<Vec<u8>>,
 }
 
 /// One size pool's spec in [`MoePagerLayout`]: slot counts are INDEPENDENT per pool. Each pool's arena
@@ -1958,7 +2152,8 @@ pub struct MoePagerLayout {
     /// Model-topology target for the Prefill whole-layer streaming ring. Runtime construction
     /// caps it by the number of complete lanes that fit every physical pool.
     pub prefill_target_lanes: usize,
-    /// Maximum bytes the Prefill ring may retain from the shared Expert/runtime arena.
+    /// Maximum bytes the Prefill ring may retain below the fixed runtime corridor. Live KV claims
+    /// remain blockers, while uncommitted future segmented-KV coordinates are phase-loanable.
     pub prefill_cache_bytes: u64,
 }
 
@@ -1988,7 +2183,69 @@ fn ring_region_bytes(total: usize, slots: usize, min_slot_bytes: usize) -> usize
     aligned_share.max(aligned_min)
 }
 
+type PrefillSource = (u8, usize, usize, usize, Option<usize>, usize);
+type PackedBank = (usize, usize, usize, usize);
+type PrefillLayer = (u32, Vec<PackedBank>, usize);
+
+fn prefill_bank_sizes(layers: &[PrefillLayer], lanes: usize) -> Vec<Vec<usize>> {
+    let mut sizes = vec![Vec::new(); lanes];
+    for (index, (_, banks, _)) in layers.iter().enumerate() {
+        let lane = &mut sizes[index % lanes];
+        lane.resize(lane.len().max(banks.len()), 0);
+        for (bank, &(_, _, _, bytes)) in banks.iter().enumerate() {
+            lane[bank] = lane[bank].max(bytes);
+        }
+    }
+    sizes
+}
+
+fn select_prefill_candidate(candidates: &[(usize, usize, u64)]) -> Option<(usize, usize, u64)> {
+    let best = |minimum| {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&(_, lanes, _)| lanes >= minimum)
+            .max_by_key(|&(rows, lanes, _)| (rows, lanes))
+    };
+    let three = best(3);
+    let two = best(2);
+    match (three, two) {
+        (Some(three), Some(two)) if two.0 >= three.0.saturating_add(1024) => Some(two),
+        (Some(three), _) => Some(three),
+        (None, Some(two)) => Some(two),
+        _ => best(1),
+    }
+}
+
 impl MoePagerSession {
+    #[cfg(test)]
+    pub(crate) fn test_resident_lru_snapshot(&self) -> Result<Vec<(Vec<u32>, usize)>> {
+        self.pools
+            .iter()
+            .map(|pool| {
+                let snapshot = pool
+                    .pager
+                    .pager
+                    .snapshot_for_handoff()
+                    .map_err(|error| be(format!("test LRU snapshot: {error:?}")))?;
+                Ok((
+                    snapshot
+                        .resident_lru()
+                        .iter()
+                        .map(|&(block, _)| block)
+                        .collect(),
+                    snapshot.free().len(),
+                ))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_unimport_host_uploads(&mut self) {
+        assert!(self.gpu_decode_owner.is_none());
+        self.transfer_plan = Arc::new(SessionTransferPlan::default());
+    }
+
     pub fn new(vk: &VulkanBackend, layout: MoePagerLayout) -> Result<Self> {
         let load_reservation = vk.alloc_load_vram_reservation(layout.load_reserve_bytes)?;
         if layout.load_reserve_bytes > 0 {
@@ -2023,7 +2280,13 @@ impl MoePagerSession {
                 .ok_or_else(|| be("moe pager: host-store chunk range overflow"))?;
             host_store.push(HostStoreChunk {
                 base_offset: spec.base_offset,
-                bytes: AlignedHostBuffer::new(spec.bytes)?,
+                bytes: AlignedHostBuffer::new(spec.bytes).map_err(|error| {
+                    let allocated: usize = host_store.iter().map(HostStoreChunk::len).sum();
+                    be(format!(
+                        "MoE host-store chunk {} failed after {allocated} committed bytes: {error}",
+                        host_store.len(),
+                    ))
+                })?,
             });
             previous_end = end;
         }
@@ -2118,13 +2381,43 @@ impl MoePagerSession {
         // historical 64k floor for smaller models, while 512-expert models size to their actual
         // global role space instead of overflowing at the 129th window.
         let tape_words = moe_lut_tape_words(layout.n_blocks);
-        let tape = vk.alloc_uninit(tape_words * 8, BufferUsage::Staging)?;
+        let tape = if vk.cfg().kernels.vulkan.decode_gpu_resident
+            && vk.cfg().kernels.vulkan.decode_gpu_resident_mapped_metadata
+        {
+            match vk.alloc_mapped_arena_bda(tape_words * 8) {
+                Ok((buffer, _)) => buffer,
+                Err(error) => {
+                    tracing::warn!(%error, "resident LUT mapped VRAM unavailable; retaining host staging");
+                    vk.alloc_uninit(tape_words * 8, BufferUsage::Staging)?
+                }
+            }
+        } else {
+            vk.alloc_uninit(tape_words * 8, BufferUsage::Staging)?
+        };
         let transfer_plan = SessionTransferPlan::default();
         let prefill_host_worker_ready = pools.iter().try_fold(true, |ready, pool| {
             Ok::<_, infr_core::Error>(
                 ready && pool.pager.supports_prefill_host_worker(&transfer_plan)?,
             )
         })?;
+        let resident_lut_cache = if vk.cfg().kernels.vulkan.decode_gpu_resident_fast_lut {
+            Some(ResidentLutCache {
+                addresses: pools
+                    .iter()
+                    .map(|pool| {
+                        (0..pool.pager.n_slots())
+                            .map(|slot| pool.pager.slot_addr(slot as u32))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                frozen: pools
+                    .iter()
+                    .map(|pool| vec![0; pool.pager.n_slots()])
+                    .collect(),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             load_reservation,
             pools,
@@ -2138,9 +2431,11 @@ impl MoePagerSession {
             prefill_host_worker_ready,
             pending_transfer_sources: transfer_sources,
             sources: HashMap::new(),
-            tape,
+            tape: Arc::from(tape),
             tape_words,
             frozen_lut_slots: HashSet::new(),
+            resident_lut_cache,
+            gpu_decode_owner: None,
             print_stats: vk.cfg().paging.stats,
             trace: vk.cfg().paging.trace.clone().map(PagerTrace::new),
             mode: MoeArenaMode::DecodeLru,
@@ -2395,6 +2690,13 @@ impl MoePagerSession {
             return Vec::new();
         };
         let mut protected = self.frozen_lut_slots.clone();
+        if let Some(cache) = &self.resident_lut_cache {
+            for (pool, frozen) in cache.frozen.iter().enumerate() {
+                protected.extend(frozen.iter().enumerate().filter_map(|(slot, &used)| {
+                    (used != 0).then_some(ExpertSlotId { pool, slot })
+                }));
+            }
+        }
         protected.extend(
             self.pools
                 .iter()
@@ -2416,6 +2718,35 @@ impl MoePagerSession {
     /// LUT tape has drained. The adapter resets the tape cursor at the same boundary.
     pub(crate) fn clear_frozen_lut_slots(&mut self) {
         self.frozen_lut_slots.clear();
+        if let Some(cache) = self.resident_lut_cache.as_mut() {
+            for frozen in &mut cache.frozen {
+                frozen.fill(0);
+            }
+        }
+    }
+
+    /// Old chunks have retired; a queued masked miss FFN can still read only these triplets.
+    /// Resolve and replace protection under one pager lock, without an unprotected claim window.
+    pub(crate) fn clear_frozen_except_routed(
+        &mut self,
+        roles: &[usize],
+        ids: &[u32],
+    ) -> Result<()> {
+        let mut retained = HashSet::new();
+        for &buf_id in roles {
+            let (_, pool, source) = self
+                .sources
+                .get(&buf_id)
+                .ok_or_else(|| be("in-flight LUT protection on an unregistered bank"))?;
+            let slots = self.pools[*pool].pager.lut_words(
+                source.block_base as usize,
+                source.bank_bytes / source.stride_bytes,
+            );
+            protect_routed_lut_slots(&mut retained, *pool, slots, ids)?;
+        }
+        self.clear_frozen_lut_slots();
+        self.frozen_lut_slots = retained;
+        Ok(())
     }
 
     /// Retire exactly the Expert filler cells selected by the arena manager, then commit every
@@ -2426,6 +2757,7 @@ impl MoePagerSession {
         executor: &E,
         plan: UnifiedClaimPlan,
     ) -> Result<Vec<Arc<UnifiedAllocationHandle>>> {
+        executor.handoff_gpu_decode(self)?;
         let floor_suspended =
             plan.class() == UnifiedVramClass::Prefill || self.mode == MoeArenaMode::PrefillLayer;
         let floor_slots: Vec<Vec<usize>> = (0..self.pools.len())
@@ -2544,6 +2876,15 @@ impl MoePagerSession {
     }
 
     fn restore_unified_slots_if_changed(&mut self) -> usize {
+        // Decode owns a stable enabled-slot set. Freeing unrelated scratch must not silently
+        // restore a slot into the stale CPU pager while the GPU is its residency authority.
+        if self
+            .gpu_decode_owner
+            .as_ref()
+            .is_some_and(|owner| owner.owned_active())
+        {
+            return 0;
+        }
         if self.unified_pool.generation() == self.unified_generation {
             return 0;
         }
@@ -2627,6 +2968,7 @@ impl MoePagerSession {
     /// those ranges remains valid and hot. The borrowed slots are already on each pager's free
     /// list; Decode naturally repopulates only those misses.
     pub fn enter_decode(&mut self) -> bool {
+        self.unified_pool.reset_prefill_runtime_reserve();
         if self.mode == MoeArenaMode::DecodeLru {
             let restored = self.restore_unified_slots_if_changed();
             return restored != 0;
@@ -2643,17 +2985,7 @@ impl MoePagerSession {
         true
     }
 
-    fn build_prefill_layout<E: TransferExecutor>(&mut self, executor: &E) -> Result<()> {
-        if !self.prefill_placement.is_empty() {
-            return Ok(());
-        }
-        // Inclusive-cache promotions rotate the empty exchange identity through arbitrary slots.
-        // Anchor it back inside the permanent floor before Prefill borrows that whole corridor, so
-        // KV/runtime claims made during the phase can never strand the spare in elastic space.
-        self.park_exchange_spares_in_floor()?;
-        type PrefillSource = (u8, usize, usize, usize, Option<usize>, usize);
-        type PackedBank = (usize, usize, usize, usize);
-        type PrefillLayer = (u32, Vec<PackedBank>, usize);
+    fn packed_prefill_layers(&self) -> Result<Vec<PrefillLayer>> {
         let mut grouped: BTreeMap<u32, Vec<PrefillSource>> = BTreeMap::new();
         for (&buf_id, (role, pool, src)) in &self.sources {
             let role_order = match role {
@@ -2710,10 +3042,133 @@ impl MoePagerSession {
             }
             layers.push((layer_base, packed, prefill_align(offset)));
         }
+        Ok(layers)
+    }
 
-        // Prefill addresses every bank directly, so its ring uses the global middle corridor rather
-        // than pretending each Decode size class is a separate contiguous virtual arena. Each bank
-        // stays inside one physical Vulkan shard; Gate/Up/Down may occupy unrelated shards.
+    /// Price reusable lane banks in whole-expert capacity units. A smaller-stride layer packs
+    /// its payload at the start of each span; it never inherits another layer's element stride.
+    fn prefill_unit_requests(
+        &self,
+        layers: &[PrefillLayer],
+        lanes: usize,
+    ) -> Result<(Vec<UnitAllocationRequest>, Vec<Vec<usize>>)> {
+        let mut capacities: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lanes];
+        for (layer, (_, banks, _)) in layers.iter().enumerate() {
+            let lane = &mut capacities[layer % lanes];
+            lane.resize(lane.len().max(banks.len()), (0, 0));
+            for (bank, &(buf_id, _, _, _)) in banks.iter().enumerate() {
+                let source = &self
+                    .sources
+                    .get(&buf_id)
+                    .ok_or_else(|| be("Prefill capacity references an unregistered bank"))?
+                    .2;
+                if source.stride_bytes == 0
+                    || !source.bank_bytes.is_multiple_of(source.stride_bytes)
+                {
+                    return Err(be("Prefill bank is not a whole number of experts"));
+                }
+                lane[bank].0 = lane[bank].0.max(source.stride_bytes);
+                lane[bank].1 = lane[bank].1.max(source.bank_bytes / source.stride_bytes);
+            }
+        }
+        let mut requests = Vec::new();
+        let mut indices = Vec::with_capacity(lanes);
+        for lane in capacities {
+            let mut banks = Vec::with_capacity(lane.len());
+            for (unit_bytes, units) in lane {
+                if unit_bytes == 0 || units == 0 {
+                    return Err(be("Prefill lane contains an empty role bank"));
+                }
+                unit_bytes
+                    .checked_mul(units)
+                    .ok_or_else(|| be("Prefill lane capacity overflow"))?;
+                banks.push(requests.len());
+                requests.push(UnitAllocationRequest { unit_bytes, units });
+            }
+            indices.push(banks);
+        }
+        Ok((requests, indices))
+    }
+
+    pub(crate) fn plan_prefill(&mut self, candidates: &[(usize, u64)]) -> Result<usize> {
+        debug_assert!(candidates.windows(2).all(|pair| pair[0].0 >= pair[1].0));
+        self.enter_decode();
+        self.park_exchange_spares_in_floor()?;
+        let layers = self.packed_prefill_layers()?;
+        let mut feasible = Vec::new();
+        for &(rows, reserve) in candidates {
+            let Ok(reserve_bytes) = usize::try_from(reserve) else {
+                continue;
+            };
+            if self
+                .unified_pool
+                .set_prefill_runtime_reserve(reserve_bytes)
+                .is_err()
+            {
+                continue;
+            }
+            for lanes in (1..=self.prefill_target_lanes.min(layers.len()).max(1)).rev() {
+                let (requested, _) = self.prefill_unit_requests(&layers, lanes)?;
+                if self
+                    .unified_pool
+                    .plan_unit_owner_claim(&requested, UnifiedVramClass::Prefill, &[])
+                    .is_ok()
+                {
+                    feasible.push((rows, lanes, reserve));
+                    break;
+                }
+            }
+            // The first >=3-lane candidate is the tallest such chunk. All remaining candidates
+            // are smaller, so none can beat it or the already-observed taller two-lane option.
+            if feasible.last().is_some_and(|&(_, lanes, _)| lanes >= 3) {
+                break;
+            }
+        }
+        let Some((rows, lanes, reserve)) = select_prefill_candidate(&feasible) else {
+            let original = self
+                .unified_pool
+                .expert_layout()
+                .unwrap()
+                .runtime_corridor()
+                .len();
+            self.unified_pool.set_prefill_runtime_reserve(original)?;
+            return Err(be("no Prefill ubatch/lane combination fits the live arena"));
+        };
+        self.unified_pool
+            .set_prefill_runtime_reserve(reserve as usize)?;
+        tracing::info!(
+            ubatch = rows,
+            planned_lanes = lanes,
+            runtime_reserve_bytes = reserve,
+            "[moe-prefill] selected live-arena combination"
+        );
+        Ok(rows)
+    }
+
+    pub(crate) fn configure_prefill_runtime(&self, reserve: Option<u64>) -> Result<()> {
+        if let Some(reserve) = reserve {
+            self.unified_pool.set_prefill_runtime_reserve(
+                usize::try_from(reserve)
+                    .map_err(|_| be("Prefill runtime reserve exceeds usize"))?,
+            )
+        } else {
+            self.unified_pool.reset_prefill_runtime_reserve();
+            Ok(())
+        }
+    }
+
+    fn build_prefill_layout<E: TransferExecutor>(&mut self, executor: &E) -> Result<()> {
+        if !self.prefill_placement.is_empty() {
+            return Ok(());
+        }
+        self.park_exchange_spares_in_floor()?;
+        let layers = self.packed_prefill_layers()?;
+
+        // Prefill addresses every bank directly, so its ring uses every phase-loanable range below
+        // the runtime corridor rather than pretending each Decode size class is a separate
+        // contiguous virtual arena. Live KV remains a blocker, but uncommitted future segmented-KV
+        // coordinates are available until their next growth boundary. Prefer the established
+        // contiguous layout, then let each role bank span physical gaps at expert boundaries.
         let requested_lanes = self.prefill_target_lanes.min(layers.len()).max(1);
         let mut chosen_layout = None;
         let mut last_error = None;
@@ -2721,66 +3176,88 @@ impl MoePagerSession {
         // and the empty exchange cells. `enter_decode` restores both before paging resumes.
         let protected_experts = Vec::new();
         for candidate_lanes in (1..=requested_lanes).rev() {
-            let mut lane_bank_bytes = vec![Vec::<usize>::new(); candidate_lanes];
-            for (layer_idx, (_, banks, _)) in layers.iter().enumerate() {
-                let lane = layer_idx % candidate_lanes;
-                if lane_bank_bytes[lane].len() < banks.len() {
-                    lane_bank_bytes[lane].resize(banks.len(), 0);
-                }
-                for (bank, &(_, _, _, bytes)) in banks.iter().enumerate() {
-                    lane_bank_bytes[lane][bank] = lane_bank_bytes[lane][bank].max(bytes);
-                }
-            }
-            let candidate_bytes = prefill_lane_bytes(&lane_bank_bytes);
-            if candidate_bytes.is_none_or(|bytes| bytes > self.prefill_cache_bytes) {
+            let (requested, lane_bank_indices) =
+                self.prefill_unit_requests(&layers, candidate_lanes)?;
+            let candidate_bytes = requested.iter().try_fold(0u64, |sum, request| {
+                sum.checked_add(request.unit_bytes.checked_mul(request.units)? as u64)
+            });
+            if candidate_bytes
+                .is_none_or(|bytes| bytes > self.unified_pool.prefill_loan_bytes() as u64)
+            {
+                tracing::debug!(
+                    candidate_lanes,
+                    candidate_bytes = ?candidate_bytes,
+                    prefill_cache_bytes = self.unified_pool.prefill_loan_bytes(),
+                    startup_prefill_cache_bytes = self.prefill_cache_bytes,
+                    "[moe-prefill] candidate exceeds configured ring budget"
+                );
                 continue;
             }
 
-            let mut requested = Vec::new();
-            let mut coordinates = Vec::new();
-            for (lane, banks) in lane_bank_bytes.iter().enumerate() {
-                for (bank, &bytes) in banks.iter().enumerate() {
-                    requested.push(bytes);
-                    coordinates.push((lane, bank));
-                }
-            }
-            let plan = match self.unified_pool.plan_owner_claim(
+            let plan = match self.unified_pool.plan_unit_owner_claim(
                 &requested,
                 UnifiedVramClass::Prefill,
                 &protected_experts,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
+                    tracing::debug!(
+                        candidate_lanes,
+                        requested_bytes = ?candidate_bytes,
+                        requested_ranges = requested.len(),
+                        error = %error,
+                        "[moe-prefill] candidate unified claim failed"
+                    );
                     last_error = Some(error.to_string());
                     continue;
                 }
             };
-            let retired = plan.victims().len();
-            let allocations = match self.commit_unified_claim(executor, plan) {
+            let retired = plan.claim.victims().len();
+            let mut bank_spans = vec![Vec::new(); requested.len()];
+            for UnitAllocationSpan {
+                request,
+                first_unit,
+                units,
+                allocation,
+            } in plan.spans
+            {
+                bank_spans[request].push(PrefillBankSpan {
+                    allocation,
+                    first_expert: first_unit,
+                    experts: units,
+                });
+            }
+            let allocations = match self.commit_unified_claim(executor, plan.claim) {
                 Ok(allocations) => allocations,
                 Err(error) => {
+                    tracing::debug!(
+                        candidate_lanes,
+                        requested_bytes = ?candidate_bytes,
+                        requested_ranges = requested.len(),
+                        error = %error,
+                        "[moe-prefill] candidate physical allocation failed"
+                    );
                     last_error = Some(error.to_string());
                     continue;
                 }
             };
-            debug_assert_eq!(allocations.len(), coordinates.len());
-            let mut lane_bank_allocations: Vec<Vec<usize>> = lane_bank_bytes
-                .iter()
-                .map(|banks| vec![usize::MAX; banks.len()])
+            let bank_spans: Vec<Arc<[PrefillBankSpan]>> = bank_spans
+                .into_iter()
+                .map(|mut spans| {
+                    spans.sort_unstable_by_key(|span| span.first_expert);
+                    Arc::from(spans)
+                })
                 .collect();
-            for (allocation, (lane, bank)) in coordinates.into_iter().enumerate() {
-                lane_bank_allocations[lane][bank] = allocation;
-            }
             chosen_layout = Some((
                 candidate_lanes,
-                lane_bank_allocations,
-                lane_bank_bytes,
+                lane_bank_indices,
+                bank_spans,
                 allocations,
                 retired,
             ));
             break;
         }
-        let (actual_lanes, lane_bank_allocations, lane_bank_bytes, allocations, retired_slots) =
+        let (actual_lanes, lane_bank_indices, bank_spans, allocations, retired_slots) =
             chosen_layout.ok_or_else(|| {
                 be(format!(
                     "moe pager: no complete Prefill streaming lane fits the fixed corridor{}",
@@ -2795,16 +3272,13 @@ impl MoePagerSession {
         for (layer_idx, (layer_base, banks, _)) in layers.into_iter().enumerate() {
             let lane = layer_idx % actual_lanes;
             let mut bank_ids = Vec::with_capacity(banks.len());
-            for (bank, (buf_id, _source_pool, _host_bank_offset, bank_bytes)) in
+            for (bank, (buf_id, _source_pool, _host_bank_offset, _bank_bytes)) in
                 banks.into_iter().enumerate()
             {
-                if bank_bytes > lane_bank_bytes[lane][bank] {
-                    return Err(be("moe pager: Prefill bank exceeds its dynamic lane"));
-                }
                 self.prefill_placement.insert(
                     buf_id,
                     PrefillPlacement {
-                        allocation: lane_bank_allocations[lane][bank],
+                        spans: Arc::clone(&bank_spans[lane_bank_indices[lane][bank]]),
                         lane,
                         layer_base,
                     },
@@ -2824,9 +3298,11 @@ impl MoePagerSession {
                 per_shard_ring_bytes[range.shard].saturating_add(range.len);
         }
         let ring_bytes: usize = per_shard_ring_bytes.iter().sum();
+        let fragmented_banks = bank_spans.iter().filter(|spans| spans.len() > 1).count();
+        let ring_spans = allocations.len();
         self.prefill_allocations = allocations;
         tracing::info!(
-            "[moe-prefill] target_lanes={} actual_lanes={} resident_layers=0/{} streamed_layer_max={} ring_bytes={} retired_expert_slots={} per_shard_ring_bytes={:?}",
+            "[moe-prefill] target_lanes={} actual_lanes={} resident_layers=0/{} streamed_layer_max={} ring_bytes={} retired_expert_slots={} per_shard_ring_bytes={:?} fragmented_banks={} ring_spans={}",
             requested_lanes,
             actual_lanes,
             self.prefill_layers.len(),
@@ -2834,6 +3310,8 @@ impl MoePagerSession {
             ring_bytes,
             retired_slots,
             per_shard_ring_bytes,
+            fragmented_banks,
+            ring_spans,
         );
         Ok(())
     }
@@ -2841,6 +3319,7 @@ impl MoePagerSession {
     /// Select whole-layer interpretation for Prefill. The ring claims its frozen middle corridor;
     /// every Expert cell outside those exact physical ranges retains both residency and heat.
     pub(crate) fn enter_prefill_layer<E: TransferExecutor>(&mut self, executor: &E) -> Result<()> {
+        executor.handoff_gpu_decode(self)?;
         if self.mode != MoeArenaMode::PrefillLayer {
             // Decode/runtime allocations may have released ranges since the previous phase.
             self.restore_unified_slots_if_changed();
@@ -2883,10 +3362,11 @@ impl MoePagerSession {
         if self.layer_bank_current(buf_id)? || self.layer_bank_pending(buf_id)? {
             return Ok(None);
         }
-        let placement = *self
+        let placement = self
             .prefill_placement
             .get(&buf_id)
-            .ok_or_else(|| be("moe pager: no prefill placement for registered buffer"))?;
+            .ok_or_else(|| be("moe pager: no prefill placement for registered buffer"))?
+            .clone();
         let banks = self
             .prefill_layers
             .iter()
@@ -2894,8 +3374,9 @@ impl MoePagerSession {
             .map(|layer| layer.banks.clone())
             .ok_or_else(|| be("moe pager: async layer missing from prefill layout"))?;
         let mut copies = Vec::with_capacity(banks.len());
+        let mut retained = Vec::new();
         for bank_id in banks {
-            let bank_placement = *self
+            let bank_placement = self
                 .prefill_placement
                 .get(&bank_id)
                 .ok_or_else(|| be("moe pager: async layer bank has no Prefill placement"))?;
@@ -2903,43 +3384,63 @@ impl MoePagerSession {
                 .sources
                 .get(&bank_id)
                 .ok_or_else(|| be("moe pager: async layer bank source disappeared"))?;
-            let allocation = self
-                .prefill_allocations
-                .get(bank_placement.allocation)
-                .ok_or_else(|| be("moe pager: Prefill bank allocation disappeared"))?;
-            let range = allocation.range();
-            if source.bank_bytes > range.len {
-                return Err(be("moe pager: Prefill bank exceeds its corridor lease"));
-            }
-            let target = DeviceTransferTarget::new(
-                allocation.buffer_arc(),
-                range.offset,
-                source.bank_bytes,
+            let payloads = prefill_bank_payloads(
+                &bank_placement.spans,
+                source.stride_bytes,
+                source.bank_bytes / source.stride_bytes,
             )?;
-            if let Some(host_chunk) = source.host_chunk {
-                let src = self.host_store[host_chunk]
-                    .range(source.host_offset, source.bank_bytes)
-                    .ok_or_else(|| be("moe pager: async Prefill source range out of bounds"))?;
-                copies.push(PrefillCopy::Memory {
-                    src: src.as_ptr() as usize,
-                    len: src.len(),
-                    target,
-                });
-            } else {
-                // Prefill may pack this bank into a different GPU arena pool, but its block
-                // descriptors remain registered in the original size-class host pool.
-                let host = self.pools[*source_pool]
-                    .host
-                    .as_ref()
-                    .ok_or_else(|| be("moe pager: tiered Prefill bank has no host reader"))?;
-                let n_blocks = source.bank_bytes / source.stride_bytes;
-                copies.push(PrefillCopy::Tiered {
-                    host: Arc::clone(host),
-                    block_base: source.block_base,
-                    n_blocks,
-                    block_bytes: source.stride_bytes,
-                    target,
-                });
+            for payload in payloads {
+                let allocation = self
+                    .prefill_allocations
+                    .get(payload.allocation)
+                    .ok_or_else(|| be("moe pager: Prefill bank allocation disappeared"))?;
+                let range = allocation.range();
+                if payload.bytes > range.requested_len {
+                    return Err(be("moe pager: Prefill span exceeds its corridor lease"));
+                }
+                let target = DeviceTransferTarget::new(
+                    allocation.buffer_arc(),
+                    range.offset,
+                    payload.bytes,
+                )?;
+                retained.push(Arc::clone(allocation));
+                if let Some(host_chunk) = source.host_chunk {
+                    let offset = source
+                        .host_offset
+                        .checked_add(payload.source_offset)
+                        .ok_or_else(|| be("moe pager: Prefill host source offset overflow"))?;
+                    let src = self.host_store[host_chunk]
+                        .range(offset, payload.bytes)
+                        .ok_or_else(|| be("moe pager: async Prefill source range out of bounds"))?;
+                    copies.push(PrefillCopy::Memory {
+                        bank: bank_id,
+                        src: src.as_ptr() as usize,
+                        len: src.len(),
+                        target,
+                        _owner: Arc::clone(&self.host_store[host_chunk].bytes),
+                    });
+                } else {
+                    // Block ids stay in the source size-class store even when destination
+                    // spans live on unrelated shards or use a larger lane capacity stride.
+                    let host = self.pools[*source_pool]
+                        .host
+                        .as_ref()
+                        .ok_or_else(|| be("moe pager: tiered Prefill bank has no host reader"))?;
+                    let first = u32::try_from(payload.first_expert)
+                        .map_err(|_| be("moe pager: Prefill source expert id exceeds u32"))?;
+                    let block_base = source
+                        .block_base
+                        .checked_add(first)
+                        .ok_or_else(|| be("moe pager: Prefill source block id overflow"))?;
+                    copies.push(PrefillCopy::Tiered {
+                        bank: bank_id,
+                        host: Arc::clone(host),
+                        block_base,
+                        n_blocks: payload.experts,
+                        block_bytes: source.stride_bytes,
+                        target,
+                    });
+                }
             }
         }
 
@@ -2954,11 +3455,12 @@ impl MoePagerSession {
             buf_id,
             transfer_plan: Arc::clone(&self.transfer_plan),
             copies,
+            _allocations: retained,
         }))
     }
 
     pub(crate) fn complete_prefill_layer_cpu(&mut self, buf_id: usize) -> Result<()> {
-        let placement = *self
+        let placement = self
             .prefill_placement
             .get(&buf_id)
             .ok_or_else(|| be("moe pager: completed layer has no Prefill placement"))?;
@@ -2973,8 +3475,43 @@ impl MoePagerSession {
         self.mark_layer_bank_current(buf_id)
     }
 
+    /// A drained producer failed before publishing the complete layer. Keep its leases, but
+    /// remove the pending marker so a later attempt can upload the entire lane again.
+    pub(crate) fn abort_prefill_layer_cpu(&mut self, buf_id: usize) {
+        let Some(placement) = self.prefill_placement.get(&buf_id) else {
+            return;
+        };
+        let lane = placement.lane;
+        if self.prefill_lane_layer[lane] != Some(placement.layer_base) {
+            return;
+        }
+        self.prefill_lane_layer[lane] = None;
+        self.prefill_loaded.retain(|id| {
+            self.prefill_placement
+                .get(id)
+                .is_none_or(|other| other.lane != lane)
+        });
+    }
+
+    /// Call only after the uploader is joined. Resolve cancelled/unreported pending jobs without
+    /// discarding any completely uploaded lane or returning leases still held by compute.
+    pub(crate) fn abort_pending_prefill_layers_cpu(&mut self) {
+        let pending: Vec<_> = self
+            .prefill_placement
+            .iter()
+            .filter_map(|(&id, placement)| {
+                (self.prefill_lane_layer[placement.lane] == Some(placement.layer_base)
+                    && !self.prefill_loaded.contains(&id))
+                .then_some(id)
+            })
+            .collect();
+        for id in pending {
+            self.abort_prefill_layer_cpu(id);
+        }
+    }
+
     pub fn mark_layer_bank_current(&mut self, buf_id: usize) -> Result<()> {
-        let placement = *self
+        let placement = self
             .prefill_placement
             .get(&buf_id)
             .ok_or_else(|| be("moe pager: no prefill placement for registered buffer"))?;
@@ -3002,8 +3539,13 @@ impl MoePagerSession {
             .prefill_placement
             .get(&buf_id)
             .ok_or_else(|| be("moe pager: no prefill placement for registered buffer"))?;
+        if placement.spans.len() != 1 {
+            return Err(be(
+                "fragmented Prefill bank has no single byte offset; use its LUT",
+            ));
+        }
         self.prefill_allocations
-            .get(placement.allocation)
+            .get(placement.spans[0].allocation)
             .map(|allocation| allocation.range().offset)
             .ok_or_else(|| be("moe pager: Prefill allocation index is stale"))
     }
@@ -3011,7 +3553,11 @@ impl MoePagerSession {
     /// Initial free-lane fill plus the future layer that replaces the current layer's lane once
     /// its GPU segment signals completion. This is a producer/consumer ring: topology chooses the
     /// depth, but actual Attention/DeltaNet completion timing drives every refill.
-    pub fn prefill_successors(&self, buf_id: usize) -> Result<(Vec<usize>, Option<usize>)> {
+    pub fn prefill_successors(
+        &self,
+        buf_id: usize,
+        next_chunk: bool,
+    ) -> Result<(Vec<usize>, Option<usize>)> {
         let layer_base = self
             .prefill_placement
             .get(&buf_id)
@@ -3033,16 +3579,20 @@ impl MoePagerSession {
         } else {
             Vec::new()
         };
-        let replacement = self
-            .prefill_layers
-            .get(idx.saturating_add(lanes))
-            .and_then(|layer| layer.banks.first().copied());
+        let replacement =
+            prefill_replacement_index(idx, self.prefill_layers.len(), lanes, next_chunk)
+                .and_then(|next| self.prefill_layers.get(next))
+                .and_then(|layer| layer.banks.first().copied());
         Ok((initial, replacement))
     }
 
     /// The LUT tape buffer every windowed dispatch binds (see the `tape` field's doc).
     pub fn tape(&self) -> &dyn Buffer {
         self.tape.as_ref()
+    }
+
+    pub(crate) fn retained_tape(&self) -> Arc<dyn Buffer> {
+        Arc::clone(&self.tape)
     }
 
     /// Model-layer index encoded by a registered expert bank's global block range.
@@ -3077,21 +3627,20 @@ impl MoePagerSession {
         if ids.len() > u32::BITS as usize {
             return Err(be("moe pager: routed residency mask exceeds 32 slots"));
         }
-        let mut resolved = Vec::with_capacity(buf_ids.len());
+        let mut mask = if ids.len() == 32 {
+            u32::MAX
+        } else {
+            (1u32 << ids.len()) - 1
+        };
         for &buf_id in buf_ids {
             let (_, pool, src) = self
                 .sources
                 .get(&buf_id)
                 .ok_or_else(|| be("moe pager: residency mask queried an unregistered buffer"))?;
-            resolved.push((*pool, src.block_base));
-        }
-        let mut mask = 0u32;
-        for (slot, &expert) in ids.iter().enumerate() {
-            if resolved
-                .iter()
-                .all(|&(pool, block_base)| self.pools[pool].pager.is_resident(block_base + expert))
-            {
-                mask |= 1u32 << slot;
+            for (slot, &expert) in ids.iter().enumerate() {
+                if !self.pools[*pool].pager.is_resident(src.block_base + expert) {
+                    mask &= !(1u32 << slot);
+                }
             }
         }
         Ok(mask)
@@ -3227,6 +3776,73 @@ impl MoePagerSession {
         Ok(true)
     }
 
+    /// Demand-touch a known-resident routed set without building host-transfer plans.
+    /// The caller holds the pager lock across validation and all touches.
+    pub(crate) fn touch_routed_hits(&mut self, buf_ids: &[usize], ids: &[u32]) -> Result<()> {
+        for &buf_id in buf_ids {
+            let (_, pool, src) = self
+                .sources
+                .get(&buf_id)
+                .ok_or_else(|| be("moe pager: routed hit on an unregistered buffer"))?;
+            if src.stride_bytes == 0 || !src.bank_bytes.is_multiple_of(src.stride_bytes) {
+                return Err(be("moe pager: invalid routed hit bank geometry"));
+            }
+            let n_expert = src.bank_bytes / src.stride_bytes;
+            let slots = self.pools[*pool]
+                .pager
+                .lut_words(src.block_base as usize, n_expert);
+            if ids.iter().any(|&id| {
+                slots
+                    .get(id as usize)
+                    .is_none_or(|&slot| slot == NOT_RESIDENT)
+            }) {
+                return Err(be("moe pager: routed hit set contains a missing expert"));
+            }
+        }
+        let call = self.trace.as_mut().map(PagerTrace::begin_call);
+        for &buf_id in buf_ids {
+            let (role, pool, src) = &self.sources[&buf_id];
+            let n_expert = src.bank_bytes / src.stride_bytes;
+            for &expert in ids {
+                let id = src.block_base + expert;
+                let plan = self.pools[*pool].pager.plan_cpu_push(id, false)?;
+                debug_assert!(plan.is_none(), "validated resident set cannot be promoted");
+                if let (Some(trace), Some(call)) = (self.trace.as_mut(), call) {
+                    trace.records.push(PagerTraceRecord {
+                        call,
+                        pool: *pool as u32,
+                        layer: src.layer_base / n_expert as u32,
+                        expert,
+                        block_id: id,
+                        bytes: src.stride_bytes.min(u32::MAX as usize) as u32,
+                        evicted: TRACE_NO_EVICTION,
+                        role: *role,
+                        gpu_hit: true,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn down_overlap_supported(&self, gate: usize, up: usize, down: usize) -> bool {
+        let (Some(gate), Some(up), Some(down)) = (
+            self.sources.get(&gate),
+            self.sources.get(&up),
+            self.sources.get(&down),
+        ) else {
+            return false;
+        };
+        // Bounded host promotion may recycle an upload source; a shared GPU pool may evict
+        // an in-flight Gate/Up block. Keep the upload sources and physical pools independent.
+        self._host_tier.is_none()
+            && gate.2.host_chunk.is_some()
+            && up.2.host_chunk.is_some()
+            && down.2.host_chunk.is_some()
+            && down.1 != gate.1
+            && down.1 != up.1
+    }
+
     /// Open one epoch for several roles only when they share a logical size pool. This is the
     /// original combined-role path used by ordinary paging; cross-pool batching is reserved for
     /// the Decode hit-first schedule that explicitly protects every involved pool.
@@ -3250,9 +3866,108 @@ impl MoePagerSession {
         Ok(true)
     }
 
+    pub(crate) fn cpu_miss_source_supported(&self, roles: [usize; 3], push: bool) -> bool {
+        roles.into_iter().all(|role| {
+            let Some((_, pool, src)) = self.sources.get(&role) else {
+                return false;
+            };
+            let pager = &self.pools[*pool].pager;
+            let owner = src.host_chunk.and_then(|chunk| self.host_store.get(chunk));
+            self.pools[*pool].host.is_none()
+                && src.stride_bytes != 0
+                && owner.is_some_and(|owner| {
+                    src.host_offset
+                        .checked_add(src.bank_bytes)
+                        .is_some_and(|end| end <= owner.bytes.len())
+                })
+                && (!push
+                    || pager.unified.as_ref().map_or_else(
+                        || {
+                            pager.arenas.iter().all(|arena| {
+                                crate::as_vk_buf(arena.buffer.as_ref())
+                                    .ok()
+                                    .and_then(|buf| buf.mapped_ptr())
+                                    .is_some()
+                            })
+                        },
+                        |backing| backing.pool.cpu_miss_push_mapped(),
+                    ))
+        })
+    }
+
+    /// Borrow only permanent full-RAM sources; their owners outlive asynchronous CPU jobs.
+    pub(crate) fn cpu_miss_experts(
+        &self,
+        role_ids: [usize; 3],
+        ids: &[u32],
+        slots: &[usize],
+        push: bool,
+    ) -> Option<Vec<crate::cpu_miss::Expert>> {
+        if ids.len() != slots.len()
+            || !(1..=3).contains(&ids.len())
+            || !self.cpu_miss_source_supported(role_ids, push)
+        {
+            return None;
+        }
+        let mut experts = Vec::with_capacity(ids.len());
+        for (&id, &slot) in ids.iter().zip(slots) {
+            let [gate, up, down] = role_ids.map(|role| {
+                let (_, _, src) = self.sources.get(&role)?;
+                if id as usize >= src.bank_bytes / src.stride_bytes {
+                    return None;
+                }
+                let owner = Arc::clone(&self.host_store.get(src.host_chunk?)?.bytes);
+                let offset = src
+                    .host_offset
+                    .checked_add(id as usize * src.stride_bytes)?;
+                crate::cpu_miss::Weight::new(owner, offset, src.stride_bytes)
+            });
+            experts.push(crate::cpu_miss::Expert {
+                slot,
+                weights: [gate?, up?, down?],
+            });
+        }
+        Some(experts)
+    }
+
+    /// Same admission/LRU as ordinary promotion. The CPU worker copies the full packed payload
+    /// only after its computed result was submitted; all live GPU hits are epoch-protected.
+    pub(crate) fn prepare_cpu_miss_push(
+        &mut self,
+        role_ids: [usize; 3],
+        ids: &[u32],
+        experts: &mut [crate::cpu_miss::Expert],
+    ) -> Result<()> {
+        for (r, role_id) in role_ids.into_iter().enumerate() {
+            let (_, pool, src) = self.sources.get(&role_id).expect("CPU sources validated");
+            for (&id, expert) in ids.iter().zip(experts.iter_mut()) {
+                if let Some(plan) = self.pools[*pool]
+                    .pager
+                    .plan_cpu_push(src.block_base + id, false)?
+                {
+                    expert.weights[r].set_target(plan.target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_cpu_miss(&mut self, roles: [usize; 3], ids: &[u32]) {
+        for role in roles {
+            let (_, pool, src) = &self.sources[&role];
+            let pager = &mut self.pools[*pool].pager;
+            for &id in ids {
+                let block = src.block_base + id;
+                pager.pager.evict(block);
+                pager.lut_host[block as usize] = NOT_RESIDENT;
+                pager.lut_dirty = true;
+            }
+        }
+    }
+
     /// Runtime Decode upload path backed by the unique CPU expert store. Every miss targets its
-    /// final LRU slot and is submitted through the frozen session transfer plan. The caller must
-    /// have drained earlier arena readers first.
+    /// final LRU slot and is submitted through the frozen session transfer plan. Earlier readers
+    /// must be drained or protected by the current role epoch and immutable LUT windows.
     pub(crate) fn push_role_cpu<E: TransferExecutor>(
         &mut self,
         executor: &E,
@@ -3575,13 +4290,17 @@ impl MoePagerSession {
         let job = self
             .prepare_prefill_layer_cpu(executor, buf_id)?
             .ok_or_else(|| be("moe pager: failed to prepare synchronous Prefill layer"))?;
-        job.execute(executor)?;
+        if let Err(error) = job.execute(executor) {
+            self.abort_prefill_layer_cpu(buf_id);
+            return Err(error);
+        }
         self.complete_prefill_layer_cpu(buf_id)?;
         Ok(true)
     }
 
-    /// Freeze the identity mapping used by whole-layer prefill. The dispatch base address points
-    /// directly at this role bank, so local expert id is also its physical slot.
+    /// Freeze absolute expert addresses for whole-layer Prefill. Every expert is contiguous, but
+    /// successive experts may belong to different physical shards. The kernel LUT format stays
+    /// identical to Decode and to the original single-range Prefill path.
     pub fn layer_lut_window(
         &mut self,
         tape_cursor: &mut usize,
@@ -3602,21 +4321,33 @@ impl MoePagerSession {
             .prefill_placement
             .get(&buf_id)
             .ok_or_else(|| be("moe pager: layer LUT has no Prefill placement"))?;
-        let allocation = self
-            .prefill_allocations
-            .get(placement.allocation)
-            .ok_or_else(|| be("moe pager: layer LUT allocation disappeared"))?;
-        let range = allocation.range();
-        if source.bank_bytes > range.len {
-            return Err(be("moe pager: Prefill LUT bank exceeds its corridor lease"));
+        if n_expert != source.bank_bytes / source.stride_bytes {
+            return Err(be(
+                "moe pager: Prefill LUT expert count differs from its source",
+            ));
         }
-        let bank_addr = allocation.base_addr() + range.offset as u64;
+        let payloads = prefill_bank_payloads(&placement.spans, source.stride_bytes, n_expert)?;
         let mut addresses = Vec::with_capacity(n_expert);
-        for expert in 0..n_expert {
-            let offset = expert
-                .checked_mul(source.stride_bytes)
-                .ok_or_else(|| be("moe pager: Prefill expert address overflow"))?;
-            addresses.push(bank_addr + offset as u64);
+        for payload in payloads {
+            let allocation = self
+                .prefill_allocations
+                .get(payload.allocation)
+                .ok_or_else(|| be("moe pager: layer LUT allocation disappeared"))?;
+            let range = allocation.range();
+            if payload.bytes > range.requested_len {
+                return Err(be("moe pager: Prefill LUT span exceeds its corridor lease"));
+            }
+            let bank_addr = allocation.base_addr() + range.offset as u64;
+            for expert in 0..payload.experts {
+                let offset = expert
+                    .checked_mul(source.stride_bytes)
+                    .ok_or_else(|| be("moe pager: Prefill expert address overflow"))?;
+                addresses.push(
+                    bank_addr
+                        .checked_add(offset as u64)
+                        .ok_or_else(|| be("moe pager: Prefill device address overflow"))?,
+                );
+            }
         }
         let base = as_vk_buf(self.tape.as_ref())?
             .mapped_ptr()
@@ -3682,6 +4413,153 @@ impl MoePagerSession {
         Ok(w)
     }
 
+    /// Plan a resident LUT offset for recording without publishing addresses or protecting slots.
+    /// After ACK, publish the same window with `resident_lut_window` before submitting its reader.
+    pub(crate) fn resident_lut_coordinates(
+        &self,
+        tape_cursor: &mut usize,
+        buf_id: usize,
+        n_expert: usize,
+    ) -> Result<u32> {
+        let (_, _, source) = self
+            .sources
+            .get(&buf_id)
+            .ok_or_else(|| be("resident LUT on an unregistered bank"))?;
+        if n_expert == 0
+            || source.stride_bytes == 0
+            || source.stride_bytes.checked_mul(n_expert) != Some(source.bank_bytes)
+        {
+            return Err(be(
+                "resident LUT expert count does not match registered bank",
+            ));
+        }
+        let end = tape_cursor
+            .checked_add(n_expert)
+            .filter(|&end| end <= self.tape_words)
+            .ok_or_else(|| be("resident LUT tape overflow"))?;
+        let window =
+            u32::try_from(*tape_cursor).map_err(|_| be("resident LUT tape offset exceeds u32"))?;
+        *tape_cursor = end;
+        Ok(window)
+    }
+
+    /// GPU routing is not host-known yet. Freeze every present address until the chunk drains.
+    pub(crate) fn resident_lut_window(
+        &mut self,
+        tape_cursor: &mut usize,
+        buf_id: usize,
+        n_expert: usize,
+    ) -> Result<u32> {
+        let _span = infr_core::timeline::span("gpu_resident_lut_freeze");
+        if let Some(cache) = self.resident_lut_cache.as_mut() {
+            let (_, pool, source) = self
+                .sources
+                .get(&buf_id)
+                .ok_or_else(|| be("resident LUT on an unregistered bank"))?;
+            let end = tape_cursor
+                .checked_add(n_expert)
+                .filter(|&end| end <= self.tape_words)
+                .ok_or_else(|| be("resident LUT tape overflow"))?;
+            let slots = self.pools[*pool]
+                .pager
+                .lut_words(source.block_base as usize, n_expert);
+            let base = as_vk_buf(self.tape.as_ref())?
+                .mapped_ptr()
+                .ok_or_else(|| be("resident LUT tape is not mapped"))?;
+            // Physical coordinates are immutable across exact unified leases. Only payload/LRU
+            // ownership changes; freeze those coordinates until all readers have drained.
+            for (expert, &slot) in slots.iter().enumerate() {
+                let address = if slot == NOT_RESIDENT {
+                    0
+                } else {
+                    let address = *cache.addresses[*pool]
+                        .get(slot as usize)
+                        .ok_or_else(|| be("resident LUT contains an invalid physical slot"))?;
+                    cache.frozen[*pool][slot as usize] = 1;
+                    address
+                };
+                unsafe {
+                    base.add((*tape_cursor + expert) * 8)
+                        .cast::<u64>()
+                        .write(address);
+                }
+            }
+            let window = *tape_cursor as u32;
+            *tape_cursor = end;
+            return Ok(window);
+        }
+        let window = self.lut_window(tape_cursor, buf_id, n_expert)?;
+        let (_, pool, source) = self
+            .sources
+            .get(&buf_id)
+            .expect("lut_window validated source");
+        for &slot in self.pools[*pool]
+            .pager
+            .lut_words(source.block_base as usize, n_expert)
+        {
+            if slot != NOT_RESIDENT {
+                self.frozen_lut_slots.insert(ExpertSlotId {
+                    pool: *pool,
+                    slot: slot as usize,
+                });
+            }
+        }
+        Ok(window)
+    }
+
+    /// A masked Decode dispatch can only dereference these routed ids. Retain the ordinary
+    /// expert-indexed layout, but do not resolve/copy hundreds of unused addresses per role.
+    pub(crate) fn routed_lut_window(
+        &mut self,
+        tape_cursor: &mut usize,
+        buf_id: usize,
+        n_expert: usize,
+        ids: &[u32],
+    ) -> Result<u32> {
+        let (_, pool, source) = self
+            .sources
+            .get(&buf_id)
+            .ok_or_else(|| be("moe pager: routed LUT on an unregistered buffer"))?;
+        if tape_cursor
+            .checked_add(n_expert)
+            .is_none_or(|end| end > self.tape_words)
+        {
+            return Err(be("moe pager: routed LUT tape overflow"));
+        }
+        let pager = &self.pools[*pool].pager;
+        let slots = pager.lut_words(source.block_base as usize, n_expert);
+        // Validate before publishing or protecting anything; holes are never read by the mask.
+        for &id in ids {
+            if slots
+                .get(id as usize)
+                .is_none_or(|slot| *slot == NOT_RESIDENT)
+            {
+                return Err(be(
+                    "moe pager: routed LUT id is outside the bank or not resident",
+                ));
+            }
+        }
+        let base = as_vk_buf(self.tape.as_ref())?
+            .mapped_ptr()
+            .ok_or_else(|| be("pager LUT tape is not persistently mapped"))?;
+        for &id in ids {
+            let slot = slots[id as usize];
+            let address = pager.slot_addr(slot)?;
+            unsafe {
+                base.add((*tape_cursor + id as usize) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(address);
+            }
+            self.frozen_lut_slots.insert(ExpertSlotId {
+                pool: *pool,
+                slot: slot as usize,
+            });
+        }
+        let window = *tape_cursor as u32;
+        *tape_cursor += n_expert;
+        Ok(window)
+    }
+
     /// Protect only the resident slots that the dispatch's routed local ids can dereference from
     /// its frozen LUT window. Protecting the full window would pin the pool's entire cache even
     /// though zero-count experts are never read, leaving no filler available for later runtime
@@ -3706,8 +4584,8 @@ impl MoePagerSession {
         Ok(&self.pools[*pool])
     }
 
-    /// The arena buffer `buf_id`'s pool dispatches against (callers gate on [`Self::is_paged`]
-    /// first — this errors on an unregistered buffer).
+    /// Representative physical arena for compatibility with dispatch metadata. In Prefill it is
+    /// the first span's shard, not a contiguous view of the whole bank; actual reads use the LUT.
     pub fn arena(&self, buf_id: usize) -> Result<&dyn Buffer> {
         if self.mode == MoeArenaMode::PrefillLayer {
             let placement = self
@@ -3716,34 +4594,26 @@ impl MoePagerSession {
                 .ok_or_else(|| be("moe pager: no Prefill placement for arena buffer"))?;
             return self
                 .prefill_allocations
-                .get(placement.allocation)
+                .get(placement.spans[0].allocation)
                 .map(|allocation| allocation.buffer())
                 .ok_or_else(|| be("moe pager: Prefill arena allocation disappeared"));
         }
         Ok(self.pool_of(buf_id)?.pager.arena_buffer())
     }
 
-    /// `buf_id`'s pool arena's 64-bit `VkDeviceAddress` — the base the paged kernels scale the LUT
-    /// slot index onto (`arena_addr + slot * slot_bytes`). Passed to the shader as a push constant.
+    /// Representative arena address retained in the paged push-constant ABI. Expert weights are
+    /// addressed by absolute pointers in the LUT, including when a Prefill bank spans shards.
     pub fn arena_addr(&self, buf_id: usize) -> Result<u64> {
         if self.mode == MoeArenaMode::PrefillLayer {
             let placement = self
                 .prefill_placement
                 .get(&buf_id)
                 .ok_or_else(|| be("moe pager: no Prefill placement for arena address"))?;
-            let source = &self
-                .sources
-                .get(&buf_id)
-                .ok_or_else(|| be("moe pager: no Prefill source for arena address"))?
-                .2;
             let allocation = self
                 .prefill_allocations
-                .get(placement.allocation)
+                .get(placement.spans[0].allocation)
                 .ok_or_else(|| be("moe pager: Prefill arena allocation disappeared"))?;
             let range = allocation.range();
-            if source.bank_bytes > range.len {
-                return Err(be("moe pager: Prefill arena exceeds its corridor lease"));
-            }
             return Ok(allocation.base_addr() + range.offset as u64);
         }
         Ok(self.pool_of(buf_id)?.pager.arena_addr())
@@ -3764,6 +4634,28 @@ impl MoePagerSession {
     /// after generation finishes (see the CLI's bench/run/serve exit paths) — cheap enough to
     /// always compute, only printed when asked.
     pub fn print_stats_if_enabled(&self) {
+        self.print_stats_with_snapshot(None);
+    }
+
+    pub(crate) fn print_stats_with_owner(&self, backend: &VulkanBackend) {
+        let snapshot = if self.print_stats {
+            self.gpu_decode_owner
+                .as_ref()
+                .map(|owner| owner.owned_statistics(backend, self))
+                .transpose()
+        } else {
+            Ok(None)
+        };
+        match snapshot {
+            Ok(stats) => self.print_stats_with_snapshot(stats.flatten().as_deref()),
+            Err(error) => {
+                tracing::warn!(%error, "GPU-owned pager statistics unavailable; preserving residency authority");
+                self.print_stats_with_snapshot(None);
+            }
+        }
+    }
+
+    fn print_stats_with_snapshot(&self, gpu_stats: Option<&[PagerStats]>) {
         if let Some(trace) = &self.trace {
             match trace.flush() {
                 Ok(()) => tracing::info!(
@@ -3781,14 +4673,25 @@ impl MoePagerSession {
         if !self.print_stats {
             return;
         }
-        for p in &self.pools {
-            let s = p.pager.stats();
+        let gpu_owned = self
+            .gpu_decode_owner
+            .as_ref()
+            .is_some_and(|owner| owner.owned_active());
+        if gpu_owned && gpu_stats.is_none() {
             tracing::info!(
-                "[moe pager] shared/{:.1} MiB: {} slots={}",
-                p.slot_bytes as f64 / MIB_F64,
-                stats_suffix(&s),
-                p.pager.enabled_slots(),
+                "[moe pager] residency counters are GPU-owned; host LRU counters deferred until a layout handoff"
             );
+        }
+        for (index, p) in self.pools.iter().enumerate() {
+            if !gpu_owned || gpu_stats.is_some() {
+                let s = gpu_stats.map_or_else(|| p.pager.stats(), |stats| stats[index]);
+                tracing::info!(
+                    "[moe pager] shared/{:.1} MiB: {} slots={}",
+                    p.slot_bytes as f64 / MIB_F64,
+                    stats_suffix(&s),
+                    p.pager.enabled_slots(),
+                );
+            }
             if let Some(host) = &p.host {
                 let hs = host.stats();
                 tracing::info!(
@@ -4124,8 +5027,60 @@ impl DensePagerSession {
 pub type DensePagerCell = Mutex<Option<DensePagerSession>>;
 
 #[cfg(test)]
+#[path = "pager_prefill_fragmented_tests.rs"]
+mod prefill_fragmented_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_policy_prefers_three_until_two_gains_1024_rows() {
+        assert_eq!(
+            select_prefill_candidate(&[(4096, 3, 10), (4608, 2, 20)]),
+            Some((4096, 3, 10))
+        );
+        assert_eq!(
+            select_prefill_candidate(&[(4096, 3, 10), (5120, 2, 20)]),
+            Some((5120, 2, 20))
+        );
+        assert_eq!(
+            select_prefill_candidate(&[(3584, 4, 10), (4096, 3, 20)]),
+            Some((4096, 3, 20))
+        );
+        assert_eq!(
+            select_prefill_candidate(&[(4096, 3, 10), (4096, 4, 10)]),
+            Some((4096, 4, 10))
+        );
+    }
+
+    #[test]
+    fn prefill_policy_keeps_one_lane_only_as_capacity_fallback() {
+        assert_eq!(
+            select_prefill_candidate(&[(1024, 2, 10), (4096, 1, 20)]),
+            Some((1024, 2, 10))
+        );
+        assert_eq!(
+            select_prefill_candidate(&[(256, 1, 10), (512, 1, 20)]),
+            Some((512, 1, 20))
+        );
+        assert_eq!(select_prefill_candidate(&[]), None);
+        assert_eq!(select_prefill_candidate(&[(256, 0, 0)]), None);
+    }
+
+    #[test]
+    fn prefill_bank_sizes_price_each_modulo_lane_and_bank_independently() {
+        let layers = vec![
+            (0, vec![(1, 0, 0, 512), (2, 0, 512, 256)], 768),
+            (1, vec![(3, 0, 0, 256), (4, 0, 256, 1024)], 1280),
+            (2, vec![(5, 0, 0, 768), (6, 0, 768, 512)], 1280),
+        ];
+        assert_eq!(
+            prefill_bank_sizes(&layers, 2),
+            vec![vec![768, 512], vec![256, 1024]]
+        );
+        assert_eq!(prefill_bank_sizes(&layers, 1), vec![vec![768, 1024]]);
+    }
 
     struct PatternBlockIo;
 
@@ -4320,6 +5275,18 @@ mod tests {
         let three_lanes = &four_lanes[..3];
         assert_eq!(prefill_lane_bytes(three_lanes), Some(1800));
         assert!(prefill_lane_bytes(three_lanes).unwrap() <= 2000);
+    }
+
+    #[test]
+    fn prefill_replacement_wraps_to_the_same_lane_only_between_chunks() {
+        assert_eq!(prefill_replacement_index(43, 48, 4, true), Some(47));
+        assert_eq!(prefill_replacement_index(44, 48, 4, false), None);
+        assert_eq!(prefill_replacement_index(44, 48, 4, true), Some(0));
+        assert_eq!(prefill_replacement_index(47, 48, 4, true), Some(3));
+
+        assert_eq!(prefill_replacement_index(45, 48, 3, true), Some(0));
+        assert_eq!(prefill_replacement_index(47, 48, 3, true), Some(2));
+        assert_eq!(prefill_replacement_index(0, 48, 0, true), None);
     }
 
     #[test]

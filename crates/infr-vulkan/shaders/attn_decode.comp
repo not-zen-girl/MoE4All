@@ -40,14 +40,17 @@
 //   no planar-Q8 · no mainline-inline quant KV · chunk <= 512 (the `sc[]` score slab) ·
 //   hd exactly 4*DHD4.
 //
-// The grid (one workgroup per query head × chunk, g heads sharing a kv-head/chunk kept CONSECUTIVE),
-// the adaptive chunk policy, the pm/pl/pacc layout and pass 2 (`attn_combine` / `attn_combine_live`)
-// are all `attn_partial`'s unchanged — this is a drop-in for pass 1 only, and the `attn_live`
-// prologue that writes the indirect grid needs no change because the grid shape is the same.
+// The ordinary grid remains one workgroup per query head × chunk. GQA2/GQA4 builds instead own
+// two/four adjacent query heads per workgroup while preserving the same pm/pl/pacc layout and pass
+// 2 (`attn_combine` / `attn_combine_live`). Record-once replay therefore sends `nh/gqa` as the
+// prologue's work-head count for a fused build; every non-fused build still sends `nh`.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #ifdef KVQ8_D8
 #extension GL_KHR_shader_subgroup_clustered : require
+#endif
+#ifdef QK_I8
+#extension GL_EXT_integer_dot_product : require
 #endif
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -66,6 +69,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #error "DHD4 must be 32 (hd=128), 64 (hd=256) or 128 (hd=512)"
 #endif
 
+
 // EXACTLY `attn_partial.comp`'s `-DKV_BDA` push block (15 words = 60 B) so the recorder's existing
 // packing is reused verbatim and the two kernels are interchangeable at the dispatch site.
 // `rows` is the specialization's zero; `pos` is dead under USE_PARAMS, `window` outside -DSWA and
@@ -81,8 +85,21 @@ layout(push_constant) uniform PC {
 #include "kv_addr.glsl"
 
 layout(binding = 0) readonly buffer QB { f16vec4 q4[]; };    // [1, nh, hd] as vec4
+#ifdef KV_SEGMENTED
+#if !defined(KVQ8) || defined(QK_I8)
+#error "segmented decode currently requires planar Q8 and an unquantized query"
+#endif
+// Same ABI as attn_partial_seg_q8: cap carries log2(values per physical segment),
+// not whole-cache capacity. Each segment has its own codes followed by scales.
+layout(binding = 1) readonly buffer KB { uvec2 k_segments[]; };
+layout(binding = 2) readonly buffer VB { uvec2 v_segments[]; };
+#define SEGMENT_SHIFT (pc.cap & 31u)
+#define Q8_CAP (1u << SEGMENT_SHIFT)
+#else
 layout(binding = 1) readonly buffer KB { uint ku_inert[]; }; // INERT (hazard edge only, never read)
 layout(binding = 2) readonly buffer VB { uint vu_inert[]; }; // INERT
+#define Q8_CAP pc.cap
+#endif
 #ifdef USE_PARAMS
 // Record-once decode replay: kv_len comes from the host-updated params SSBO so the command buffer
 // replays across tokens. Outputs shift to 4/5/6 (params takes 3) to stay output-last — the same
@@ -144,7 +161,7 @@ shared vec4 vsh[64];
 vec4 q8read4(uint64_t addr, uint i4) {
     int cw = int(kv_word(addr, i4));
     uint bk = i4 >> 3u;
-    float d = unpackHalf2x16(kv_word(addr, (pc.cap >> 2u) + (bk >> 1u)))[bk & 1u];
+    float d = unpackHalf2x16(kv_word(addr, (Q8_CAP >> 2u) + (bk >> 1u)))[bk & 1u];
     return d * vec4(bitfieldExtract(cw, 0, 8), bitfieldExtract(cw, 8, 8),
                     bitfieldExtract(cw, 16, 8), bitfieldExtract(cw, 24, 8));
 }
@@ -152,15 +169,42 @@ vec4 q8read4(uint64_t addr, uint i4) {
 f16vec4 q8read4h(uint64_t addr, uint i4) {
     int cw = int(kv_word(addr, i4));
     uint bk = i4 >> 3u;
-    float16_t d = float16_t(unpackHalf2x16(kv_word(addr, (pc.cap >> 2u) + (bk >> 1u)))[bk & 1u]);
+    float16_t d = float16_t(unpackHalf2x16(kv_word(addr, (Q8_CAP >> 2u) + (bk >> 1u)))[bk & 1u]);
     return d * f16vec4(float16_t(bitfieldExtract(cw, 0, 8)),
                        float16_t(bitfieldExtract(cw, 8, 8)),
                        float16_t(bitfieldExtract(cw, 16, 8)),
                        float16_t(bitfieldExtract(cw, 24, 8)));
 }
 #endif
+#ifdef KV_SEGMENTED
+vec4 kread4(uint i4) {
+    uint elem = i4 << 2u;
+    return q8read4(kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+                   kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
+}
+vec4 vread4(uint i4) {
+    uint elem = i4 << 2u;
+    return q8read4(kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+                   kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
+}
+#if defined(QK_F16) || defined(PV_F16)
+f16vec4 kread4h(uint i4) {
+    uint elem = i4 << 2u;
+    return q8read4h(kv_segment_base(k_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+                    kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
+}
+f16vec4 vread4h(uint i4) {
+    uint elem = i4 << 2u;
+    return q8read4h(kv_segment_base(v_segments[kv_segment(elem, SEGMENT_SHIFT)]),
+                    kv_segment_local(elem, SEGMENT_SHIFT) >> 2u);
+}
+#endif
+#else
 vec4 kread4(uint i4) { return q8read4(k_addr, i4); }
 vec4 vread4(uint i4) { return q8read4(v_addr, i4); }
+#define kread4h(i4) q8read4h(k_addr, i4)
+#define vread4h(i4) q8read4h(v_addr, i4)
+#endif
 #else
 vec4 kread4(uint i4) {
     uvec2 w = KV2(k_addr, i4 << 1u);
@@ -187,8 +231,9 @@ void main() {
     // Record-once replay with a growing kv_len: chunk/n_chunks are baked at record, so derive the
     // SAME adaptive policy the `attn_live` prologue and `attn_partial`'s SELF_CHUNK arm use (~32
     // chunks/head, 64..512, floored by the baked minimum pc.chunk) from the LIVE kv_len. The
-    // prologue dispatches EXACTLY nh·live workgroups (indirect), so the workgroup → (head, chunk)
-    // decomposition must use the live count, NOT pc.n_chunks (only the pm/pl/pacc scratch stride).
+    // prologue dispatches EXACTLY work_heads·live workgroups (indirect), so the workgroup →
+    // (head group, chunk) decomposition must use the live count, NOT pc.n_chunks (only the
+    // pm/pl/pacc scratch stride).
     uint kv_len = p_kvlen;
     uint qpos1 = kv_len;
     // Sliding window: this row attends only keys j >= lo. The chunk grid is offset by `lo` and
@@ -199,10 +244,24 @@ void main() {
     uint lo = 0u;
 #endif
     uint span = kv_len - lo;
+#ifdef Q8_CHUNK1024
+    uint chunkv = max(pc.chunk, min(max(span / 32u, 64u), 1024u));
+#else
     uint chunkv = max(pc.chunk, min(max(span / 32u, 64u), 512u));
+#endif
     uint live = (span + chunkv - 1u) / chunkv;
+#if defined(GQA4)
+    uint gp = g >> 2u;
+    uint hh = (gl_WorkGroupID.x % gp) * 4u;
+    uint rest = gl_WorkGroupID.x / gp;
+#elif defined(GQA2)
+    uint gp = g >> 1u;
+    uint hh = (gl_WorkGroupID.x % gp) * 2u;
+    uint rest = gl_WorkGroupID.x / gp;
+#else
     uint hh = gl_WorkGroupID.x % g;
     uint rest = gl_WorkGroupID.x / g;
+#endif
     uint c = rest % live;
     uint kvh = rest / live;
     uint h = kvh * g + hh;
@@ -213,7 +272,7 @@ void main() {
     // end is pos+1. No canvas → `attn_partial`'s chunk-grid `base` and its mask floor `lo` are the
     // SAME expression at rows == 1 (both `pos+1-window`, or both 0 without a window), so one `lo`
     // serves for both and `max(base + c*chunk, lo)` folds to `lo + c*chunk`.
-#ifdef GQA4
+#if defined(GQA4)
     uint gp = g >> 2u;
     uint hh = (gl_WorkGroupID.x % gp) * 4u;
     uint rest = gl_WorkGroupID.x / gp;
@@ -238,7 +297,10 @@ void main() {
     uint j1 = min(j0 + pc.chunk, qpos1);
 #endif
 
-#ifdef RING
+#ifdef KV_SEGMENTED
+    uint rcap = ((pc.cap & 0x80000000u) != 0u) ? pc.window : 0u;
+#define RROW(j) ((rcap > 0u) ? ((j) % rcap) : (j))
+#elif defined(RING)
     // SWA ring cache: row capacity = cap / row width (cap = total cache ELEMENTS, always pushed).
     // Key/value POSITION j lives at row j % rcap — the ring only ever recycles rows whose positions
     // the sliding-window mask (lo/j0) already excludes, so this mapping is exact. Copied from
@@ -251,7 +313,7 @@ void main() {
 #endif
 
     // ── QK via subgroup reduction ────────────────────────────────────────────────────────────────
-#ifdef GQA4
+#if defined(GQA4)
     // Four query heads share one KV head. This is the bandwidth floor experiment for Qwen's
     // 4:1 GQA; all four softmax streams remain independent.
     uint sg = gl_SubgroupID;
@@ -290,7 +352,7 @@ void main() {
         bool ok = key < j1;
         uint rb = RROW(ok ? key : j0) * kb + kh;
         f16vec4 a[8];
-        for (uint i = 0u; i < 8u; ++i) { a[i] = q8read4h(k_addr, rb + 8u * i); }
+        for (uint i = 0u; i < 8u; ++i) { a[i] = kread4h(rb + 8u * i); }
         float part0 = 0.0;
         float part1 = 0.0;
         float part2 = 0.0;
@@ -386,8 +448,8 @@ void main() {
     vec4 acc3 = vec4(0.0);
     uint jv = j0 + quarter;
     for (; jv + 4u < j1; jv += 8u) {
-        vec4 v0 = vec4(q8read4h(v_addr, RROW(jv) * stride + vb));
-        vec4 v1 = vec4(q8read4h(v_addr, RROW(jv + 4u) * stride + vb));
+        vec4 v0 = vec4(vread4h(RROW(jv) * stride + vb));
+        vec4 v1 = vec4(vread4h(RROW(jv + 4u) * stride + vb));
         acc0 += sc_quad[0][jv - j0] * v0;
         acc0 += sc_quad[0][jv + 4u - j0] * v1;
         acc1 += sc_quad[1][jv - j0] * v0;
@@ -398,7 +460,7 @@ void main() {
         acc3 += sc_quad[3][jv + 4u - j0] * v1;
     }
     if (jv < j1) {
-        vec4 v = vec4(q8read4h(v_addr, RROW(jv) * stride + vb));
+        vec4 v = vec4(vread4h(RROW(jv) * stride + vb));
         acc0 += sc_quad[0][jv - j0] * v;
         acc1 += sc_quad[1][jv - j0] * v;
         acc2 += sc_quad[2][jv - j0] * v;
@@ -482,7 +544,7 @@ void main() {
         uint rb = RROW(ok ? key : j0) * kb + kh;
         f16vec4 a[8];
         for (uint i = 0u; i < 8u; ++i) {
-            a[i] = q8read4h(k_addr, rb + 8u * i);
+            a[i] = kread4h(rb + 8u * i);
         }
         float part0 = 0.0;
         float part1 = 0.0;
@@ -547,8 +609,8 @@ void main() {
     vec4 acc1 = vec4(0.0);
     uint jv = j0 + quarter;
     for (; jv + 4u < j1; jv += 8u) {
-        f16vec4 b0 = q8read4h(v_addr, RROW(jv) * stride + vb);
-        f16vec4 b1 = q8read4h(v_addr, RROW(jv + 4u) * stride + vb);
+        f16vec4 b0 = vread4h(RROW(jv) * stride + vb);
+        f16vec4 b1 = vread4h(RROW(jv + 4u) * stride + vb);
         vec4 v0 = vec4(b0);
         vec4 v1 = vec4(b1);
         acc0 += sc_pair[0][jv - j0] * v0;
@@ -557,7 +619,7 @@ void main() {
         acc1 += sc_pair[1][jv + 4u - j0] * v1;
     }
     if (jv < j1) {
-        vec4 v = vec4(q8read4h(v_addr, RROW(jv) * stride + vb));
+        vec4 v = vec4(vread4h(RROW(jv) * stride + vb));
         acc0 += sc_pair[0][jv - j0] * v;
         acc1 += sc_pair[1][jv - j0] * v;
     }
@@ -605,14 +667,28 @@ void main() {
     // cache's scale granularity.
     uint dl = lane & 7u;
     uint kl = lane >> 3u;
-#ifdef QK_F16
+#ifdef QK_I8
+    int qreg[8];
+    float qscale[8];
+#elif defined(QK_F16)
     f16vec4 qreg[8];
 #else
     vec4 qreg[8];
 #endif
     uint qbase = h * 64u;
     for (uint i = 0u; i < 8u; i++) {
-#ifdef QK_F16
+#ifdef QK_I8
+        vec4 qv = vec4(q4[qbase + dl + 8u * i]);
+        float amax = subgroupClusteredMax(
+            max(max(abs(qv.x), abs(qv.y)), max(abs(qv.z), abs(qv.w))),
+            8u
+        );
+        float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+        ivec4 qi = clamp(ivec4(round(qv * inv)), ivec4(-127), ivec4(127));
+        uvec4 qu = uvec4(qi) & uvec4(0xffu);
+        qreg[i] = int(qu.x | (qu.y << 8u) | (qu.z << 16u) | (qu.w << 24u));
+        qscale[i] = amax / 127.0;
+#elif defined(QK_F16)
         qreg[i] = q4[qbase + dl + 8u * i];
 #else
         qreg[i] = vec4(q4[qbase + dl + 8u * i]);
@@ -662,21 +738,32 @@ void main() {
         uint key = jb + kl;
         bool ok = key < j1;
         uint rb = RROW(ok ? key : j0) * kb + kh;
-#ifdef QK_F16
+#ifdef QK_I8
+        int a[8];
+#elif defined(QK_F16)
         f16vec4 a[8];
 #else
         vec4 a[8];
 #endif
         for (uint i = 0u; i < 8u; i++) {
-#ifdef QK_F16
-            a[i] = q8read4h(k_addr, rb + 8u * i);
+#ifdef QK_I8
+            a[i] = int(kv_word(k_addr, rb + 8u * i));
+#elif defined(QK_F16)
+            a[i] = kread4h(rb + 8u * i);
 #else
             a[i] = kread4(rb + 8u * i);
 #endif
         }
         float part = 0.0;
         for (uint i = 0u; i < 8u; i++) {
-#ifdef QK_F16
+#ifdef QK_I8
+            uint bi = (rb + 8u * i) >> 3u;
+            float kd = unpackHalf2x16(
+                kv_word(k_addr, (pc.cap >> 2u) + (bi >> 1u))
+            )[bi & 1u];
+            int ip = dotPacked4x8AccSatEXT(qreg[i], a[i], 0);
+            part += float(ip) * qscale[i] * kd;
+#elif defined(QK_F16)
             part += float(dot(qreg[i], a[i]));
 #else
             part += dot(qreg[i], a[i]);
@@ -844,8 +931,8 @@ void main() {
     uint jv = j0 + quarter;
     for (; jv + 4u < j1; jv += 8u) {
 #ifdef PV_F16
-        f16vec4 b0 = q8read4h(v_addr, RROW(jv) * stride + vb);
-        f16vec4 b1 = q8read4h(v_addr, RROW(jv + 4u) * stride + vb);
+        f16vec4 b0 = vread4h(RROW(jv) * stride + vb);
+        f16vec4 b1 = vread4h(RROW(jv + 4u) * stride + vb);
         acc += sc[jv - j0] * vec4(b0);
         acc += sc[jv + 4u - j0] * vec4(b1);
 #else
@@ -857,7 +944,7 @@ void main() {
     }
     if (jv < j1) {
 #ifdef PV_F16
-        acc += sc[jv - j0] * vec4(q8read4h(v_addr, RROW(jv) * stride + vb));
+        acc += sc[jv - j0] * vec4(vread4h(RROW(jv) * stride + vb));
 #else
         acc += sc[jv - j0] * vread4(RROW(jv) * stride + vb);
 #endif

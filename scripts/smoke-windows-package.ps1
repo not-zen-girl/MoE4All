@@ -2,7 +2,10 @@
 param(
     [Parameter(Mandatory = $true)][string]$PackageRoot,
     [string]$ExpectedVersion = '',
-    [switch]$SkipDependencyCheck
+    [ValidateSet('console', 'window', 'both')][string]$RelaunchEntry = 'both',
+    [string]$UpdateTestDirectory = '',
+    [switch]$SkipDependencyCheck,
+    [switch]$SkipInteractiveDeviceChecks
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +26,7 @@ $requiredPaths = @(
     $updateHelperPath
     $manifestPath
     $launcherPath
+    (Join-Path $PackageRoot 'MoE4All Engine.exe')
     (Join-Path $PackageRoot 'README.md')
     (Join-Path $PackageRoot 'README_EN.md')
     (Join-Path $PackageRoot 'LICENSE')
@@ -43,11 +47,29 @@ if ($ExpectedVersion -and [string]$manifest.version -ne $ExpectedVersion) {
 $requiredManagedPaths = @(
     'infr.exe'
     'Start-INFR-Wizard.cmd'
+    'MoE4All Engine.exe'
+    'scripts/moe4all.ico'
     'scripts/infr-wizard.ps1'
+    'scripts/infr-dashboard.ps1'
+    'scripts/infr-dashboard-state.ps1'
+    'scripts/wizard-console.cs'
+    'scripts/wizard-desktop.cs'
+    'scripts/wizard-theme.cs'
+    'scripts/wizard-prompts.cs'
+    'scripts/wizard-runtime.cs'
+    'scripts/wizard-downloads.cs'
+    'scripts/wizard-markdown.cs'
+    'scripts/wizard-workspaces.cs'
+    'scripts/wizard-api-status.cs'
+    'scripts/wizard-runtime-bridge.ps1'
     'scripts/moe4all-update-common.ps1'
     'scripts/apply-engine-update.ps1'
 )
 $managedPaths = @($manifest.files | ForEach-Object { [string]$_.path })
+if ('Start-INFR-Wizard.exe' -in $managedPaths -or
+    (Test-Path -LiteralPath (Join-Path $PackageRoot 'Start-INFR-Wizard.exe'))) {
+    throw 'New Windows packages must ship MoE4All Engine.exe as the sole window launcher.'
+}
 foreach ($requiredManagedPath in $requiredManagedPaths) {
     if ($requiredManagedPath -notin $managedPaths) {
         throw "Install manifest does not own required file: $requiredManagedPath"
@@ -90,7 +112,20 @@ if ($ExpectedVersion -and $versionOutput -notmatch [regex]::Escape("infr $Expect
     throw "Expected infr $ExpectedVersion, got: $($versionOutput.Trim())"
 }
 
-$updateTestRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("moe4all-update-smoke-" + [guid]::NewGuid().ToString('N'))
+$entriesToTest = if ($RelaunchEntry -eq 'both') { @('console', 'window') } else { @($RelaunchEntry) }
+if ([string]::IsNullOrWhiteSpace($UpdateTestDirectory)) {
+    $testId = [DateTime]::Now.ToString('yyyyMMdd-HHmmss') + '-package-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $workRoot = if ([string]::IsNullOrWhiteSpace($env:MOE4ALL_WORK_ROOT)) {
+        $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+        Join-Path $repoRoot 'local-work'
+    } else {
+        $env:MOE4ALL_WORK_ROOT
+    }
+    $UpdateTestDirectory = Join-Path (Join-Path $workRoot 'staging\moe4all') ($testId + '\ota')
+}
+$UpdateTestDirectory = [System.IO.Path]::GetFullPath($UpdateTestDirectory)
+foreach ($entryToTest in $entriesToTest) {
+$updateTestRoot = Join-Path $UpdateTestDirectory ($entryToTest + '-' + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path $updateTestRoot -Force | Out-Null
     $legacyPath = Join-Path $updateTestRoot 'legacy-managed.txt'
@@ -119,6 +154,10 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $updateTestRoot 'kv-sessions\keep.bin'), 'kv', [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText((Join-Path $updateTestRoot 'infr.toml'), 'custom = true', [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText((Join-Path $updateTestRoot 'custom-user-file.txt'), 'keep me', [System.Text.UTF8Encoding]::new($false))
+    $preservedHashes = @{}
+    foreach ($relative in @('gui-data\wizard-state.json', 'kv-sessions\keep.bin', 'infr.toml', 'custom-user-file.txt')) {
+        $preservedHashes[$relative] = (Get-FileHash -LiteralPath (Join-Path $updateTestRoot $relative) -Algorithm SHA256).Hash
+    }
 
     $targetVersion = [string]$manifest.version
     $nativeArgs = @(
@@ -133,7 +172,9 @@ try {
         $PackageRoot
         '-ExpectedVersion'
         $targetVersion
-        '-NoRelaunch'
+        '-RelaunchProbeOnly'
+        '-RelaunchEntry'
+        $entryToTest
     )
     $updateOutput = & powershell.exe @nativeArgs 2>&1 | Out-String
     $updateExitCode = $LASTEXITCODE
@@ -149,17 +190,31 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $updateTestRoot $preservedPath) -PathType Leaf)) {
             throw "Engine update did not preserve user-owned path: $preservedPath"
         }
+        if ((Get-FileHash -LiteralPath (Join-Path $updateTestRoot $preservedPath) -Algorithm SHA256).Hash -ne $preservedHashes[$preservedPath]) {
+            throw "Engine update changed user-owned content: $preservedPath"
+        }
     }
     if (Test-Path -LiteralPath $legacyPath) {
         throw 'Engine update did not remove a product-owned file absent from the new manifest.'
     }
     [void](Read-Moe4AllInstallManifest -ManifestPath (Join-Path $updateTestRoot 'install-manifest.json') -PackageRoot $updateTestRoot -VerifyFiles)
-    $backupLegacy = Get-ChildItem -LiteralPath (Join-Path $updateTestRoot '.update\backups') -Filter 'legacy-managed.txt' -File -Recurse | Select-Object -First 1
-    if ($null -eq $backupLegacy) { throw 'Engine update did not retain a rollback copy of the old managed file.' }
+    $updateResult = Get-Content -LiteralPath (Join-Path $updateTestRoot '.update\last-update-result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$updateResult.status -ne 'success' -or [string]$updateResult.version -ne $targetVersion) {
+        throw 'Engine update did not record a successful replacement and relaunch.'
+    }
+    $probeFiles = @(Get-ChildItem -LiteralPath (Join-Path $updateTestRoot '.update') -Filter 'relaunch-*.json' -File -ErrorAction SilentlyContinue)
+    if ($probeFiles.Count -ne 0) { throw 'Engine update left a relaunch probe behind.' }
+    $backupFiles = @(Get-ChildItem -LiteralPath (Join-Path $updateTestRoot '.update\backups') -File -Recurse -ErrorAction SilentlyContinue)
+    if ($backupFiles.Count -ne 0) { throw 'Engine update retained old-version files after the replacement and relaunch were verified.' }
 } finally {
     if (Test-Path -LiteralPath $updateTestRoot) {
+        $testPrefix = $UpdateTestDirectory.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+        if (-not ([System.IO.Path]::GetFullPath($updateTestRoot)).StartsWith($testPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing cleanup outside update test directory: $updateTestRoot"
+        }
         Remove-Item -LiteralPath $updateTestRoot -Recurse -Force
     }
+}
 }
 
 [void](Invoke-Infr @('--help'))
@@ -214,9 +269,7 @@ $embeddingDirectory = Join-Path $PackageRoot 'ci embedding model'
 $embeddingPath = Join-Path $embeddingDirectory 'ci embed.gguf'
 New-Item -ItemType Directory -Path $embeddingDirectory -Force | Out-Null
 [System.IO.File]::WriteAllBytes($embeddingPath, [byte[]]::new(0))
-$mtpPath = Join-Path $PackageRoot 'ci mtp.gguf'
 $visionPath = Join-Path $PackageRoot 'mmproj-ci.gguf'
-[System.IO.File]::WriteAllBytes($mtpPath, [byte[]]::new(0))
 [System.IO.File]::WriteAllBytes($visionPath, [byte[]]::new(0))
 $dataDirectory = Join-Path $PackageRoot 'gui-data'
 New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
@@ -230,19 +283,20 @@ function Invoke-WizardDryRun {
         [switch]$NoSavedModel,
         [switch]$ExpectRecommendations,
         [switch]$EnableEmbedding,
-        [switch]$EnableMtp,
-        [switch]$EnableVision
+        [switch]$EnableVision,
+        [switch]$ReuseSavedSettings
     )
 
     $state = [ordered]@{
         launch_mode = $Mode
         setup_mode = 'quick'
+        device = 'Vulkan0'
         model = $(if ($NoSavedModel) { '' } else { $modelPath })
         think_mode = 'default'
         max_new = ''
         configure_sampling = $false
         server_addr = '127.0.0.1:8080'
-        server_parallel = $(if ($EnableMtp) { '2' } else { '1' })
+        server_parallel = '1'
         server_session_cache = ($Mode -eq 'server')
         session_idle_secs = '120'
         session_cache_max = '5GiB'
@@ -253,9 +307,6 @@ function Invoke-WizardDryRun {
         server_embedding = [bool]$EnableEmbedding
         embedding_model = $(if ($EnableEmbedding) { $embeddingDirectory } else { '' })
         embedding_idle_timeout = '17'
-        mtp_enabled = [bool]$EnableMtp
-        mtp_model = $(if ($EnableMtp) { $mtpPath } else { '' })
-        mtp_verify_tokens = '4'
         bench_kind = 'decode'
         gen_tokens = '1'
         depth_mode = 'none'
@@ -285,6 +336,11 @@ function Invoke-WizardDryRun {
     $process = [System.Diagnostics.Process]::Start($processInfo)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
+    # GPU-free runners exercise the real CMD through saved-state reuse; device prompts
+    # are covered separately with fixtures, without changing the shipped wizard.
+    if (-not $NoSavedModel -and -not $PassModelArgument -and -not $ReuseSavedSettings) {
+        $process.StandardInput.WriteLine('n')
+    }
     # Keep the saved launch mode. Without a launcher argument, exercise the same Read-Host model
     # prompt used when a path is pasted into an already-open terminal.
     $process.StandardInput.WriteLine('')
@@ -324,10 +380,10 @@ function Invoke-WizardDryRun {
     if ($ExpectRecommendations) {
         foreach ($expectedText in @(
             'Official recommended models',
-            'https://huggingface.co/mudler/Qwen3.6-35B-A3B-APEX-GGUF/resolve/main/Qwen3.6-35B-A3B-APEX-I-Balanced.gguf?download=true',
+            'https://huggingface.co/mudler/Qwen3.6-35B-A3B-APEX-GGUF/blob/main/Qwen3.6-35B-A3B-APEX-I-Balanced.gguf',
             'https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF/tree/main/Qwen3.8-Flash-Next-AD-4.27bpw-Q4_K_M-M64',
-            'https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF/resolve/main/mmproj-Qwen3.8-Flash-Next-F16.gguf?download=true',
-            'https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf?download=true'
+            'https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF/blob/main/mmproj-Qwen3.8-Flash-Next-F16.gguf',
+            'https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/blob/main/Qwen3-Embedding-0.6B-Q8_0.gguf'
         )) {
             if ($stdout -notmatch [regex]::Escape($expectedText)) {
                 throw "Wizard $Mode did not display the expected recommendation '$expectedText'.`n$stdout"
@@ -348,31 +404,29 @@ function Invoke-WizardDryRun {
             throw "Wizard $Mode did not preserve the embedding idle timeout.`n$stdout"
         }
     }
-    if ($EnableMtp) {
-        foreach ($argument in @('--set spec.mtp=true', "--set 'spec.draft=$mtpPath'", '--set spec.k=4', '--parallel 2', '--temp 0')) {
-            if ($stdout -notmatch [regex]::Escape($argument)) {
-                throw "Wizard $Mode did not generate the opportunistic MTP argument '$argument'.`n$stdout"
-            }
-        }
-        if ($stdout -notmatch 'Two active decodes automatically use ordinary batched decode') {
-            throw "Wizard $Mode did not explain the opportunistic two-slot MTP policy.`n$stdout"
-        }
+    if ($Mode -ne 'benchmark' -and $stdout -notmatch [regex]::Escape('--set spec.mtp=false')) {
+        throw "Wizard $Mode did not keep MTP disabled after removing its interactive controls.`n$stdout"
     }
     if ($EnableVision -and $stdout -notmatch [regex]::Escape("--mmproj '$visionPath'")) {
-        throw "Wizard $Mode did not preserve the vision projector while MTP was enabled.`n$stdout"
+        throw "Wizard $Mode did not preserve the vision projector.`n$stdout"
     }
 }
 
 $quotedModelPath = '"' + $modelPath + '"'
 $powerShellDrop = "& '$modelPath'"
-Invoke-WizardDryRun -Mode 'chat' -ExpectedCommand 'run' -PassModelArgument
-Invoke-WizardDryRun -Mode 'server' -ExpectedCommand 'serve' -ModelSelection $powerShellDrop -NoSavedModel -ExpectRecommendations -EnableEmbedding -EnableMtp -EnableVision
-Invoke-WizardDryRun -Mode 'benchmark' -ExpectedCommand 'bench' -ModelSelection $quotedModelPath
-Invoke-WizardDryRun -Mode 'benchmark' -ExpectedCommand 'bench' -ModelSelection 'R' -ExpectRecommendations
+if ($SkipInteractiveDeviceChecks) {
+    Invoke-WizardDryRun -Mode 'chat' -ExpectedCommand 'run' -ReuseSavedSettings
+    Invoke-WizardDryRun -Mode 'server' -ExpectedCommand 'serve' -ReuseSavedSettings
+    Invoke-WizardDryRun -Mode 'benchmark' -ExpectedCommand 'bench' -ReuseSavedSettings
+} else {
+    Invoke-WizardDryRun -Mode 'chat' -ExpectedCommand 'run' -PassModelArgument
+    Invoke-WizardDryRun -Mode 'server' -ExpectedCommand 'serve' -ModelSelection $powerShellDrop -NoSavedModel -ExpectRecommendations -EnableEmbedding -EnableVision
+    Invoke-WizardDryRun -Mode 'benchmark' -ExpectedCommand 'bench' -ModelSelection $quotedModelPath
+    Invoke-WizardDryRun -Mode 'benchmark' -ExpectedCommand 'bench' -ModelSelection 'R' -ExpectRecommendations
+}
 
 Remove-Item -LiteralPath $modelPath -Force
 Remove-Item -LiteralPath $embeddingDirectory -Recurse -Force
-Remove-Item -LiteralPath $mtpPath -Force
 Remove-Item -LiteralPath $visionPath -Force
 Remove-Item -LiteralPath $dataDirectory -Recurse -Force
 Write-Host "Windows package smoke test passed: $PackageRoot"

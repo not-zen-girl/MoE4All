@@ -3,7 +3,16 @@
 
 use clap::{Parser, Subcommand};
 use infr_core::config::{Config, ConfigOverrides, PartialConfig};
+use std::io::Write as _;
 use std::sync::Arc;
+
+mod benchmark_artifact;
+mod benchmark_hardware;
+mod diagnostics;
+mod speech;
+mod submission;
+mod submission_validation;
+mod transcription;
 
 #[derive(Parser)]
 #[command(
@@ -58,6 +67,107 @@ enum CompletionShell {
     Powershell,
     Elvish,
     Nushell,
+}
+
+#[derive(Subcommand)]
+enum SubmissionCommand {
+    /// Pack one benchmark JSON object into the public text submission format.
+    PackBenchmark {
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+        /// Native manual bench JSON whose engine metadata is retained in the report.
+        #[arg(long, value_name = "PATH")]
+        raw_benchmark: Option<PathBuf>,
+        #[arg(long, value_name = "DIR", default_value = "benchmark-database")]
+        result_dir: PathBuf,
+    },
+    /// Merge engine metadata and raw samples into a local manual benchmark JSON.
+    PrepareManualBenchmark {
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        raw_benchmark: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
+    /// Replace a benchmark submission with an updated JSON payload while preserving its identity.
+    RepackBenchmark {
+        #[arg(long, value_name = "PATH")]
+        source: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+    },
+    /// Verify the envelope, checksum, generated summary and decoded schema.
+    Verify { path: PathBuf },
+    /// Decode the compressed payload as readable JSON.
+    Decode {
+        path: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+}
+
+/// End-user benchmark suites. The low-level llama-bench-compatible flags remain available when
+/// this is absent; launch wizards use these profiles for repeatable, uploadable measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BenchSuite {
+    Quick,
+    Standard,
+    Full,
+}
+
+impl BenchSuite {
+    fn context_tokens(self) -> &'static [usize] {
+        match self {
+            Self::Quick => &[6 * 1024],
+            Self::Standard => &[6 * 1024, 30 * 1024],
+            Self::Full => &[6 * 1024, 30 * 1024, 150 * 1024],
+        }
+    }
+
+    fn max_context_tokens(self) -> usize {
+        self.context_tokens().last().copied().unwrap_or(0)
+    }
+
+    fn decode_tokens(self) -> usize {
+        1024
+    }
+
+    fn decode_warmup_tokens(self) -> usize {
+        512
+    }
+
+    fn required_context_tokens(self) -> usize {
+        self.max_context_tokens() + self.decode_warmup_tokens() + self.decode_tokens() + 256
+    }
+
+    fn prefill_warmup_tokens(self) -> usize {
+        256
+    }
+
+    fn decode_reps(self) -> usize {
+        match self {
+            Self::Quick => 1,
+            Self::Standard => 1,
+            Self::Full => 1,
+        }
+    }
+
+    fn default_parallel(self) -> usize {
+        match self {
+            Self::Quick => 1,
+            Self::Standard => 2,
+            Self::Full => 4,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
 }
 
 impl CompletionShell {
@@ -303,7 +413,8 @@ struct SamplingOpts {
     /// Force reasoning ON, overriding an inherited INFR_NO_THINK (`sampling.no_think = false`).
     #[arg(long)]
     think: bool,
-    /// Native reasoning level (Qwen3.8: low, medium, xhigh). Unset uses the model template default.
+    /// Reasoning level (Qwen3.8: low/medium/xhigh; Qwen3.5/3.6: prompt-mapped low through max).
+    /// Unset uses the model template default.
     #[arg(long, value_name = "LEVEL")]
     reasoning_effort: Option<infr_core::config::ReasoningEffort>,
 }
@@ -342,6 +453,9 @@ impl SamplingOpts {
     }
 }
 
+// Parsed once at startup: keep clap's flattened options inline rather than allocating
+// boxes solely to shrink this bounded enum. It is not copied in the inference loop.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Download + cache a model (`org/repo[:quant]` from HuggingFace, or a path to a `.gguf`).
@@ -355,6 +469,22 @@ enum Cmd {
     Resources {
         #[command(flatten)]
         device: DeviceOpts,
+    },
+    /// Capture or finish a compact diagnostic report. Run this in another terminal while a service
+    /// remains active, or pass --source to add the user's description to an automatic fatal report.
+    Report {
+        #[arg(long, value_name = "PATH")]
+        source: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        description_file: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        diagnostics_dir: Option<PathBuf>,
+    },
+    /// Encode, verify or decode MoE4All text submissions.
+    #[command(hide = true)]
+    Submission {
+        #[command(subcommand)]
+        action: SubmissionCommand,
     },
     /// Render a chat history with the model tokenizer and fill it to a precise token depth.
     #[command(name = "__test-plan-prompt", hide = true)]
@@ -395,23 +525,32 @@ enum Cmd {
         #[command(flatten)]
         sampling: SamplingOpts,
     },
-    /// Start the OpenAI-compatible HTTP API (auto-pulls if missing).
+    /// Serve any non-empty combination of chat, embedding and transcription models.
+    #[command(group(clap::ArgGroup::new("modules")
+        .args(["model", "embedding_model", "transcription_model", "speech_model"])
+        .required(true)
+        .multiple(true)))]
     Serve {
-        model: String,
+        /// Optional chat model; omit to serve embedding and/or transcription independently.
+        model: Option<String>,
+        #[command(flatten)]
+        transcription: transcription::ServeOptions,
+        #[command(flatten)]
+        speech: speech::ServeOptions,
         /// Optional Qwen3.8 vision projector GGUF. Image parts are accepted through the OpenAI
         /// chat API as data URIs or base64 strings; projector weights are request-scoped.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", requires = "model")]
         mmproj: Option<PathBuf>,
         /// Optional GGUF embedding model hosted natively at /v1/embeddings.
         #[arg(long, value_name = "MODEL")]
         embedding_model: Option<String>,
-        /// Seconds an idle native embedding model remains in unified VRAM. Its first request loads
+        /// Seconds an idle native embedding model remains in RAM/VRAM. Its first request loads
         /// weights from GGUF/SSD; later requests reuse them until this deadline. 0 keeps them
-        /// resident until server shutdown. Applies only to the shared Vulkan embedding backend.
+        /// resident until server shutdown. Applies to native CPU and Vulkan embedding backends.
         #[arg(long, value_name = "SECONDS", default_value_t = 300)]
         embedding_idle_timeout: u64,
         /// Use a llama-server compatibility worker instead of native embedding execution.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", requires = "embedding_model")]
         embedding_runner: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
@@ -442,9 +581,24 @@ enum Cmd {
         #[command(flatten)]
         sampling: SamplingOpts,
     },
+    /// Transcribe a WAV file with a native GGUF audio model on CPU.
+    Transcribe {
+        model: String,
+        #[command(flatten)]
+        options: transcription::FileOptions,
+    },
+    /// Synthesize a clip with native Melo GGUF and an external lexicon (tts feature).
+    Speak {
+        model: String,
+        #[command(flatten)]
+        options: speech::FileOptions,
+    },
     /// Start a native embedding-only OpenAI-compatible HTTP API (GGUF, CPU or Vulkan).
     ServeEmbedding {
         model: String,
+        /// Seconds before idle native embedding weights unload; 0 keeps them resident.
+        #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+        embedding_idle_timeout: u64,
         /// Use a llama-server compatibility worker instead of native embedding execution.
         #[arg(long, value_name = "PATH")]
         embedding_runner: Option<PathBuf>,
@@ -499,6 +653,21 @@ enum Cmd {
     /// so the two are directly comparable. Prefill (pp) when -n 0; decode (tg) when -p 0.
     Bench {
         model: String,
+        /// Run an automatic benchmark suite with one real Prefill and x1..xN Decode cases.
+        #[arg(long, value_enum)]
+        suite: Option<BenchSuite>,
+        /// Highest Decode concurrency for an automatic suite (1-4). Every lower level is included.
+        #[arg(long, value_name = "N", requires = "suite")]
+        parallel: Option<usize>,
+        /// Directory for the unique, upload-ready benchmark text submission. Defaults to
+        /// ./benchmark-database.
+        #[arg(long, value_name = "DIR", requires = "suite")]
+        result_dir: Option<PathBuf>,
+        /// Resolve the selected model, hardware and automatic-memory policy, then exit without
+        /// loading weights or running the GPU. With --suite, prints one estimate; without
+        /// --suite, prints the launcher's 3-suite x 4-concurrency minute matrix.
+        #[arg(long)]
+        estimate_only: bool,
         /// Prompt tokens to process (prefill). pp throughput = n_prompt / time.
         #[arg(short = 'p', long = "n-prompt", default_value_t = 512)]
         n_prompt: usize,
@@ -687,7 +856,246 @@ fn exit_if_signalled() {
     std::process::exit(128 + signo);
 }
 
-fn main() -> anyhow::Result<()> {
+struct CombinedLogWriter {
+    terminal: infr_server::TerminalLogWriter,
+    diagnostic: diagnostics::LogWriter,
+}
+
+impl std::io::Write for CombinedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.terminal.write_all(buf)?;
+        self.diagnostic.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.terminal.flush()?;
+        self.diagnostic.flush()
+    }
+}
+
+fn combined_log_writer() -> CombinedLogWriter {
+    CombinedLogWriter {
+        terminal: infr_server::terminal_log_writer(),
+        diagnostic: diagnostics::log_writer(),
+    }
+}
+
+fn command_model(cmd: &Cmd) -> Option<&str> {
+    match cmd {
+        Cmd::Run { model, .. }
+        | Cmd::Transcribe { model, .. }
+        | Cmd::Speak { model, .. }
+        | Cmd::ServeEmbedding { model, .. }
+        | Cmd::Bench { model, .. } => Some(model),
+        Cmd::Serve { model, .. } => model.as_deref(),
+        _ => None,
+    }
+}
+
+fn command_name(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::Pull { .. } => "pull",
+        Cmd::Devices => "devices",
+        Cmd::Resources { .. } => "resources",
+        Cmd::Report { .. } => "report",
+        Cmd::Submission { .. } => "submission",
+        Cmd::TestPlanPrompt { .. } => "test-plan-prompt",
+        Cmd::Run { .. } => "run",
+        Cmd::Serve { .. } => "serve",
+        Cmd::Transcribe { .. } => "transcribe",
+        Cmd::Speak { .. } => "speak",
+        Cmd::ServeEmbedding { .. } => "serve-embedding",
+        Cmd::Multi { .. } => "multi",
+        Cmd::Bench { .. } => "bench",
+        Cmd::Compare { .. } => "compare",
+    }
+}
+
+fn command_message(cmd: &Cmd) -> Option<&str> {
+    match cmd {
+        Cmd::Run { message, .. } => message.as_deref(),
+        _ => None,
+    }
+}
+
+fn sanitize_launch_arguments(
+    arguments: impl IntoIterator<Item = String>,
+    model: Option<&str>,
+    message: Option<&str>,
+) -> Vec<String> {
+    let model = model.map(str::to_string);
+    let message = message.map(str::to_string);
+    let mut redact_next = false;
+    arguments
+        .into_iter()
+        .map(|argument| {
+            if redact_next {
+                redact_next = false;
+                return "<redacted>".into();
+            }
+            let lower = argument.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "--api-key"
+                    | "--token"
+                    | "--password"
+                    | "--secret"
+                    | "--prompt"
+                    | "--message"
+                    | "--system-prompt"
+            ) {
+                redact_next = true;
+                return argument;
+            }
+            if lower.contains("api_key=")
+                || lower.contains("api-key=")
+                || lower.contains("token=")
+                || lower.contains("password=")
+                || lower.contains("secret=")
+                || lower.starts_with("--prompt=")
+                || lower.starts_with("--message=")
+                || lower.contains("system_prompt=")
+                || lower.contains("system-prompt=")
+            {
+                return "<redacted-setting>".into();
+            }
+            if message.as_deref() == Some(argument.as_str()) {
+                return "<redacted-message>".into();
+            }
+            if model.as_deref() == Some(argument.as_str())
+                || ((argument.contains('\\') || argument.contains('/'))
+                    && Path::new(&argument).exists())
+            {
+                let normalized = argument.replace('\\', "/");
+                return Path::new(&normalized)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("<local-path>")
+                    .to_string();
+            }
+            argument
+        })
+        .collect()
+}
+
+fn sanitized_launch_args(model: Option<&str>, message: Option<&str>) -> Vec<String> {
+    sanitize_launch_arguments(std::env::args().skip(1), model, message)
+}
+
+fn diagnostic_metadata(cmd: &Cmd) -> (serde_json::Value, Vec<String>) {
+    let model = command_model(cmd);
+    let model_path = model.map(Path::new);
+    let mut redactions = Vec::new();
+    for variable in ["USERPROFILE", "HOME"] {
+        if let Some(value) = std::env::var_os(variable).and_then(|value| value.into_string().ok()) {
+            if !value.is_empty() {
+                redactions.push(value);
+            }
+        }
+    }
+    if let Ok(path) = std::env::current_dir() {
+        redactions.push(path.display().to_string());
+    }
+    if let Some(parent) = model_path.and_then(Path::parent) {
+        redactions.push(parent.display().to_string());
+    }
+    let model_name = model_path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .or(model)
+        .unwrap_or("unknown");
+    let model_bytes = model_path
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|metadata| metadata.len());
+    let metadata = serde_json::json!({
+        "engine": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("INFR_GIT_COMMIT"),
+        },
+        "hardware": {
+            "os": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "cpu": {
+                "name": benchmark_cpu_name(),
+                "logical_threads": std::thread::available_parallelism().ok().map(|value| value.get()),
+            },
+            "ram": {"total_bytes": infr_core::hostmem::total_bytes()},
+            "gpu": serde_json::Value::Null,
+        },
+        "model": {"name": model_name, "storage_bytes": model_bytes},
+        "launch": {
+            "command": command_name(cmd),
+            "arguments": sanitized_launch_args(model, command_message(cmd)),
+            "process_id": std::process::id(),
+        },
+        "private_redactions": redactions.clone(),
+    });
+    (metadata, redactions)
+}
+
+fn should_record_diagnostics(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Run { .. }
+            | Cmd::Serve { .. }
+            | Cmd::ServeEmbedding { .. }
+            | Cmd::Multi { .. }
+            | Cmd::Bench {
+                estimate_only: false,
+                ..
+            }
+    )
+}
+
+fn install_panic_report_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(files) = diagnostics::current_files() {
+            diagnostics::flush();
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("Rust panic");
+            let message = if let Some(location) = info.location() {
+                format!(
+                    "{payload} at {}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            } else {
+                payload.to_string()
+            };
+            if let Ok(path) = diagnostics::create_report(files, "panic", "", &[message]) {
+                // print-ok: CLI panic report location, independent of logger availability.
+                eprintln!("Diagnostic report: {}", path.display());
+                // print-ok: machine-readable panic report path for launchers.
+                eprintln!("MOE4ALL_ERROR_REPORT={}", path.display());
+            }
+        }
+        previous(info);
+    }));
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let diagnostics = cli.cmd.as_ref().and_then(|cmd| {
+        if !should_record_diagnostics(cmd) {
+            return None;
+        }
+        let (metadata, redactions) = diagnostic_metadata(cmd);
+        match diagnostics::initialize(&diagnostics::default_root(), metadata, redactions) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                // print-ok: bootstrap failure before the tracing subscriber exists.
+                eprintln!("warning: diagnostic recorder is unavailable: {error:#}");
+                None
+            }
+        }
+    });
     // DIAGNOSTICS GO TO STDERR, never stdout. `tracing_subscriber::fmt()` defaults to stdout, and
     // once `refactor: route library diagnostics through tracing` (a6e9131) moved the device-probe
     // and placement lines off `eprintln!` onto `tracing`, that default interleaved them with
@@ -700,38 +1108,98 @@ fn main() -> anyhow::Result<()> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     infr_server::configure_terminal_output(stderr_is_terminal);
     tracing_subscriber::fmt()
-        .with_writer(infr_server::terminal_log_writer)
+        .with_writer(combined_log_writer)
         .with_ansi(stderr_is_terminal)
         .with_timer(tracing_subscriber::fmt::time::ChronoLocal::rfc_3339())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    install_panic_report_hook();
     install_signal_handlers();
 
-    let cli = Cli::parse();
+    let result = run(cli);
+    if let Err(error) = &result {
+        if !infr_core::shutdown::shutdown_requested() {
+            if let Some(guard) = diagnostics.as_ref() {
+                guard.flush();
+                let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
+                match diagnostics::create_report(guard.files(), "fatal", "", &chain) {
+                    Ok(path) => {
+                        // print-ok: CLI fatal report location, visible even with filtered logs.
+                        eprintln!("Diagnostic report: {}", path.display());
+                        // print-ok: machine-readable fatal report path for launchers.
+                        eprintln!("MOE4ALL_ERROR_REPORT={}", path.display());
+                    }
+                    Err(report_error) => {
+                        // print-ok: CLI report-writing failure, visible even with filtered logs.
+                        eprintln!("warning: could not write diagnostic report: {report_error:#}");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(guard) = diagnostics {
+        guard.finish();
+    }
+    if let Err(error) = result {
+        // print-ok: CLI final error after the diagnostic writer has stopped.
+        eprintln!("Error: {error:#}");
+        std::process::exit(1);
+    }
+}
 
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let Cli {
+        cmd,
+        config,
+        set,
+        test_resource_profile,
+        completions,
+        man,
+    } = cli;
     // Packaging helpers (hidden): emit completions / man page and exit. The man page includes
     // every subcommand and flag straight from the clap definitions, so it can't drift.
-    if let Some(shell) = cli.completions {
+    if let Some(shell) = completions {
         use clap::CommandFactory;
         shell.generate(&mut Cli::command());
         return Ok(());
     }
-    if cli.man {
+    if man {
         use clap::CommandFactory;
         clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
         return Ok(());
     }
 
-    let Some(cmd) = cli.cmd else {
+    let Some(cmd) = cmd else {
         // arg_required_else_help covers the bare invocation; a flag-only call lands here.
         use clap::CommandFactory;
         Cli::command().print_help()?;
         return Ok(());
     };
 
-    if let Some(path) = cli.test_resource_profile.as_deref() {
+    match cmd {
+        Cmd::Submission { action } => cmd_submission(action),
+        Cmd::Report {
+            source,
+            description_file,
+            diagnostics_dir,
+        } => cmd_report(
+            source.as_deref(),
+            description_file.as_deref(),
+            diagnostics_dir.as_deref(),
+        ),
+        cmd => run_engine_command(cmd, config, set, test_resource_profile),
+    }
+}
+
+fn run_engine_command(
+    cmd: Cmd,
+    config_path: Option<PathBuf>,
+    sets: Vec<String>,
+    test_resource_profile: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(path) = test_resource_profile.as_deref() {
         install_test_resource_profile(path)?;
     }
 
@@ -739,12 +1207,12 @@ fn main() -> anyhow::Result<()> {
     // (docs/config-plan.md §2). It is a VALUE, threaded into the commands as an `Arc` — there is
     // deliberately no global (R4).
     let overrides = ConfigOverrides {
-        config_path: cli.config.clone(),
-        sets: cli.set.clone(),
+        config_path,
+        sets,
         flags: cli_flag_layer(&cmd)?,
     };
     let mut cfg = Config::load(&overrides)?;
-    if let Some(frozen) = infr_core::hostmem::freeze_automatic_ram_budget(&mut cfg) {
+    if let Some(frozen) = freeze_llm_ram_budget(&cmd, &mut cfg) {
         tracing::info!(
             auto_profile = %frozen.profile,
             startup_available_host_bytes = ?frozen.startup_available_bytes,
@@ -758,6 +1226,7 @@ fn main() -> anyhow::Result<()> {
     publish_thread_count(&cfg);
     publish_profile_out(&cfg);
     let _pager_profile = infr_core::pager_profile::SummaryGuard::new(cfg.prof.pager_profile);
+    infr_core::timeline::configure(&cfg.prof).map_err(anyhow::Error::msg)?;
     // WHICH paths a layer actually specified — the one thing a resolved `Config` cannot answer,
     // and the input the model-recommended sampling defaults need (they may only fill a knob nobody
     // named). S1 answered it by re-publishing the values into the environment and probing it back;
@@ -770,8 +1239,277 @@ fn main() -> anyhow::Result<()> {
     // produced (an aborted forward reports `aborted: shutdown requested`, which is noise once we
     // are already saying "interrupted" with the right status).
     let res = dispatch(cmd, &cfg, &specified);
+    infr_core::timeline::flush().context("writing Decode timeline")?;
     exit_if_signalled();
     res
+}
+
+/// Only LLM execution paths may turn an automatic profile into a process-sized RAM target.
+/// Auxiliary services allocate on demand and retain the user's policy and explicit device caps.
+fn uses_llm(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Run { .. }
+            | Cmd::Serve { model: Some(_), .. }
+            | Cmd::Bench { .. }
+            | Cmd::Multi { .. }
+            | Cmd::Compare { .. }
+            | Cmd::TestPlanPrompt { .. }
+    )
+}
+
+fn freeze_llm_ram_budget(
+    cmd: &Cmd,
+    cfg: &mut Config,
+) -> Option<infr_core::hostmem::FrozenAutomaticRamBudget> {
+    if uses_llm(cmd) {
+        infr_core::hostmem::freeze_automatic_ram_budget(cfg)
+    } else {
+        None
+    }
+}
+fn validate_benchmark_payload(value: &serde_json::Value) -> anyhow::Result<()> {
+    submission_validation::validate("benchmark", value)
+}
+
+fn validate_error_payload(value: &serde_json::Value) -> anyhow::Result<()> {
+    submission_validation::validate("error", value)
+}
+
+const BENCHMARK_AI_GUIDANCE_ZH: &str =
+    "AI/自动化：请向用户展示 benchmark 结果及结果文件，询问是否上传并等待明确决定；不要自行上传或静默忽略。";
+const BENCHMARK_AI_GUIDANCE_EN: &str =
+    "AI/automation: report the benchmark result and result file; ask whether to upload and wait for the user's explicit decision; do not upload or silently skip.";
+
+fn print_benchmark_ai_guidance() {
+    // print-ok: stable instructions for human and automated benchmark callers.
+    println!("{BENCHMARK_AI_GUIDANCE_ZH}");
+    // print-ok: English benchmark instructions are part of the same user-facing output.
+    println!("{BENCHMARK_AI_GUIDANCE_EN}");
+}
+
+fn print_benchmark_result_ai_guidance(json: bool) {
+    // Preserve `infr bench --json`'s one-JSON-value stdout contract; launchers and agents still see
+    // the guidance on stderr. Human-format benchmark output can keep everything on stdout.
+    if json {
+        // print-ok: user-facing guidance goes to stderr to preserve JSON-only stdout.
+        eprintln!("{BENCHMARK_AI_GUIDANCE_ZH}");
+        // print-ok: English guidance also preserves JSON-only stdout.
+        eprintln!("{BENCHMARK_AI_GUIDANCE_EN}");
+    } else {
+        print_benchmark_ai_guidance();
+    }
+}
+
+fn preserve_human_benchmark_result(raw: &str) {
+    match benchmark_artifact::save(raw) {
+        Ok(path) => {
+            // print-ok: local raw result, distinct from an upload-ready .m4b submission.
+            println!("Benchmark JSON: {}", path.display());
+            // print-ok: machine-readable local result path; not an upload confirmation.
+            println!("MOE4ALL_BENCHMARK_JSON={}", path.display());
+        }
+        Err(error) => {
+            // print-ok: report failure to save the benchmark's user-requested result file.
+            eprintln!("保存 benchmark JSON 失败 / Could not save benchmark JSON: {error:#}");
+            // Keep the complete result available to a terminal/agent even when local storage
+            // fails. This is outside the timed region and never changes --json stdout.
+            // print-ok: preserve the complete benchmark result when its file cannot be saved.
+            eprintln!("Benchmark JSON: {raw}");
+        }
+    }
+}
+
+fn enrich_manual_from_raw(
+    report: &mut serde_json::Value,
+    raw: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let rows = raw
+        .as_array()
+        .context("manual benchmark output is not an array")?;
+    anyhow::ensure!(
+        rows.len() == 1,
+        "manual benchmark output must contain one row"
+    );
+    let row = &rows[0];
+    if let Some(metadata) = row.get("benchmark_metadata") {
+        benchmark_hardware::enrich_manual(report, metadata);
+    }
+    let manual = report
+        .pointer_mut("/contexts/0/manual_result")
+        .context("manual benchmark result is missing")?;
+    manual["raw"] = row.clone();
+    Ok(())
+}
+
+fn read_prepared_manual_benchmark(
+    input: &Path,
+    raw_benchmark: &Path,
+) -> anyhow::Result<serde_json::Value> {
+    let bytes =
+        std::fs::read(input).with_context(|| format!("read benchmark JSON {}", input.display()))?;
+    let mut value = submission_validation::parse_json(&bytes).context("parse benchmark JSON")?;
+    let raw = submission_validation::parse_json(&std::fs::read(raw_benchmark)?)?;
+    enrich_manual_from_raw(&mut value, &raw)?;
+    Ok(value)
+}
+
+fn print_submission_summary(decoded: &submission::Decoded) {
+    // print-ok: submission verification output consumed by users and launchers.
+    println!("{}", submission::ARMOR_VERSION);
+    // print-ok: submission verification kind.
+    println!("kind: {}", decoded.kind.as_str());
+    // print-ok: submission verification schema.
+    println!("schema: {}", decoded.schema);
+    // print-ok: submission verification identity.
+    println!("id: {}", decoded.id);
+    // print-ok: submission verification timestamp.
+    println!("created-at: {}", decoded.created_at);
+    for line in submission::summary(decoded.kind, &decoded.payload) {
+        // print-ok: user-visible verification summary, not diagnostic logging.
+        println!("{line}");
+    }
+}
+
+fn cmd_submission(action: SubmissionCommand) -> anyhow::Result<()> {
+    match action {
+        SubmissionCommand::PackBenchmark {
+            input,
+            raw_benchmark,
+            result_dir,
+        } => {
+            let value = if let Some(raw_path) = raw_benchmark {
+                read_prepared_manual_benchmark(&input, &raw_path)?
+            } else {
+                let bytes = std::fs::read(&input)
+                    .with_context(|| format!("read benchmark JSON {}", input.display()))?;
+                submission_validation::parse_json(&bytes).context("parse benchmark JSON")?
+            };
+            validate_benchmark_payload(&value)?;
+            let created = value
+                .get("created_at_utc")
+                .and_then(serde_json::Value::as_str)
+                .context("benchmark created_at_utc is missing")?;
+            let created = chrono::DateTime::parse_from_rfc3339(created)
+                .context("benchmark created_at_utc is invalid")?;
+            let directory = result_dir
+                .join("v1")
+                .join(created.format("%Y-%m").to_string());
+            let path = submission::write_new(&directory, submission::Kind::Benchmark, &value)?;
+            // print-ok: CLI benchmark export location.
+            println!("Benchmark submission: {}", path.display());
+            // print-ok: machine-readable export path for launchers.
+            println!("MOE4ALL_SUBMISSION_PATH={}", path.display());
+            print_benchmark_ai_guidance();
+            Ok(())
+        }
+        SubmissionCommand::PrepareManualBenchmark {
+            input,
+            raw_benchmark,
+            output,
+        } => {
+            let value = read_prepared_manual_benchmark(&input, &raw_benchmark)?;
+            let json = serde_json::to_string_pretty(&value)? + "\n";
+            std::fs::write(&output, json)
+                .with_context(|| format!("write manual benchmark JSON {}", output.display()))?;
+            // print-ok: requested local manual benchmark export location.
+            println!("Manual benchmark JSON: {}", output.display());
+            Ok(())
+        }
+        SubmissionCommand::RepackBenchmark { source, input } => {
+            let original = submission::read(&source)?;
+            anyhow::ensure!(
+                original.kind == submission::Kind::Benchmark,
+                "{} is not a benchmark submission",
+                source.display()
+            );
+            let bytes = std::fs::read(&input)
+                .with_context(|| format!("read benchmark JSON {}", input.display()))?;
+            let value =
+                submission_validation::parse_json(&bytes).context("parse benchmark JSON")?;
+            validate_benchmark_payload(&value)?;
+            anyhow::ensure!(
+                value.get("id").and_then(serde_json::Value::as_str) == Some(original.id.as_str()),
+                "updated benchmark id does not match the source submission"
+            );
+            anyhow::ensure!(
+                value
+                    .get("created_at_utc")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(original.created_at.as_str()),
+                "updated benchmark timestamp does not match the source submission"
+            );
+            let text = submission::encode(submission::Kind::Benchmark, &value)?;
+            std::fs::write(&source, text)
+                .with_context(|| format!("replace benchmark submission {}", source.display()))?;
+            // print-ok: CLI benchmark re-export location.
+            println!("Benchmark submission: {}", source.display());
+            // print-ok: machine-readable re-export path for launchers.
+            println!("MOE4ALL_SUBMISSION_PATH={}", source.display());
+            print_benchmark_ai_guidance();
+            Ok(())
+        }
+        SubmissionCommand::Verify { path } => {
+            let decoded = submission::read(&path)?;
+            match decoded.kind {
+                submission::Kind::Benchmark => validate_benchmark_payload(&decoded.payload)?,
+                submission::Kind::Error => validate_error_payload(&decoded.payload)?,
+            }
+            print_submission_summary(&decoded);
+            Ok(())
+        }
+        SubmissionCommand::Decode { path, output } => {
+            let decoded = submission::read(&path)?;
+            let json = serde_json::to_string_pretty(&decoded.payload)? + "\n";
+            if let Some(output) = output {
+                std::fs::write(&output, json)
+                    .with_context(|| format!("write decoded JSON {}", output.display()))?;
+            } else {
+                // print-ok: requested decoded JSON on stdout, usable in pipes.
+                print!("{json}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_report(
+    source: Option<&Path>,
+    description_file: Option<&Path>,
+    diagnostics_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let description = description_file
+        .map(std::fs::read_to_string)
+        .transpose()
+        .with_context(|| {
+            format!(
+                "read problem description {}",
+                description_file.unwrap().display()
+            )
+        })?
+        .unwrap_or_default();
+    anyhow::ensure!(
+        description.chars().count() <= 4096,
+        "problem description must not exceed 4096 Unicode code points"
+    );
+    let path = if let Some(source) = source {
+        diagnostics::describe_report(source, description.trim())?
+    } else {
+        let root = diagnostics_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(diagnostics::default_root);
+        let files = diagnostics::find_latest_session(&root)?;
+        diagnostics::create_report(&files, "runtime", description.trim(), &[])?
+    };
+    // print-ok: CLI error report export location.
+    println!("Error report: {}", path.display());
+    // print-ok: machine-readable error export path for launchers.
+    println!("MOE4ALL_SUBMISSION_PATH={}", path.display());
+    // print-ok: mandatory upload-consent guidance for human and automated callers.
+    println!("AI/自动化：请向用户展示报告摘要并等待其明确决定是否上传；不得自动上传。");
+    // print-ok: English upload-consent guidance paired with the Chinese instruction.
+    println!("AI/automation: show the report summary and wait for explicit upload consent; never upload automatically.");
+    Ok(())
 }
 
 /// The CLI layer's BESPOKE half: what this invocation's dedicated flags specify (`--set` is folded
@@ -799,15 +1537,18 @@ fn cli_flag_layer(cmd: &Cmd) -> anyhow::Result<PartialConfig> {
         }
         Cmd::Bench { device, .. } => {
             device.overrides(&mut layer)?;
-            // Benchmarks decode a FIXED, deterministic token count (llama-bench semantics): greedy
-            // sampling with a fixed seed, and never stop at EOS. The four-prompt Vulkan harness
-            // relies on every A/B process taking the same generated-token path for each prompt.
+            // Fixed-workload suites use reproducible greedy sampling and ignore EOS so a short
+            // answer cannot truncate the measurement.
             layer.sampling.ignore_eos = Some(true);
             layer.sampling.temp = Some(0.0);
             layer.sampling.seed = Some(Some(0x1_6e37));
         }
         Cmd::Pull { .. }
+        | Cmd::Transcribe { .. }
+        | Cmd::Speak { .. }
         | Cmd::Devices
+        | Cmd::Report { .. }
+        | Cmd::Submission { .. }
         | Cmd::TestPlanPrompt { .. }
         | Cmd::Multi { .. }
         | Cmd::Compare { .. } => {}
@@ -842,6 +1583,8 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
         ),
         Cmd::Serve {
             model,
+            transcription,
+            speech,
             mmproj,
             embedding_model,
             embedding_idle_timeout,
@@ -850,7 +1593,9 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
             parallel,
             ..
         } => cmd_serve(
-            &model,
+            model.as_deref(),
+            &transcription,
+            &speech,
             mmproj.as_deref(),
             embedding_model.as_deref(),
             embedding_idle_timeout,
@@ -860,13 +1605,23 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
             cfg,
             specified,
         ),
+        Cmd::Transcribe { model, options } => transcription::transcribe(&model, options, cfg),
+        Cmd::Speak { model, options } => speech::speak(&model, options, cfg),
         Cmd::ServeEmbedding {
             model,
+            embedding_idle_timeout,
             embedding_runner,
             addr,
             parallel,
             ..
-        } => cmd_serve_embedding(&model, embedding_runner.as_deref(), &addr, parallel, cfg),
+        } => cmd_serve_embedding(
+            &model,
+            embedding_runner.as_deref(),
+            embedding_idle_timeout,
+            &addr,
+            parallel,
+            cfg,
+        ),
         Cmd::Multi {
             models,
             addr,
@@ -875,6 +1630,10 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
         } => cmd_multi(&models, &addr, parallel, ctx.as_deref(), cfg, specified),
         Cmd::Bench {
             model,
+            suite,
+            parallel,
+            result_dir,
+            estimate_only,
             n_prompt,
             n_gen,
             depth,
@@ -884,18 +1643,38 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
             ngl,
             json,
             ..
-        } => cmd_bench(
-            &model,
-            n_prompt,
-            n_gen,
-            depth,
-            synthetic_depth,
-            pg,
-            reps,
-            ngl,
-            json,
-            cfg,
-        ),
+        } => {
+            if let Some(suite) = suite {
+                cmd_bench_suite(
+                    &model,
+                    suite,
+                    parallel.unwrap_or_else(|| suite.default_parallel()),
+                    result_dir.as_deref(),
+                    estimate_only,
+                    ngl,
+                    cfg,
+                )
+            } else if estimate_only {
+                cmd_bench_estimate_matrix(&model, ngl, cfg)
+            } else {
+                let result = cmd_bench(
+                    &model,
+                    n_prompt,
+                    n_gen,
+                    depth,
+                    synthetic_depth,
+                    pg,
+                    reps,
+                    ngl,
+                    json,
+                    cfg,
+                );
+                if result.is_ok() {
+                    print_benchmark_result_ai_guidance(json);
+                }
+                result
+            }
+        }
         Cmd::Compare {
             models,
             sweep,
@@ -944,6 +1723,9 @@ fn dispatch(cmd: Cmd, cfg: &Arc<Config>, specified: &PartialConfig) -> anyhow::R
                 )
             }
         }
+        Cmd::Report { .. } | Cmd::Submission { .. } => {
+            unreachable!("report and submission commands are handled before config resolution")
+        }
     }
 }
 
@@ -964,7 +1746,8 @@ fn profile_size_field(
         .as_str()
         .ok_or_else(|| anyhow!("test resource profile `{name}` must be a byte count or size"))?;
     match infr_core::parse_size(raw) {
-        Some(infr_core::SizeSpec::Bytes(bytes)) => Ok(bytes),
+        Some(infr_core::SizeSpec::Bytes(bytes))
+        | Some(infr_core::SizeSpec::FrozenAutomaticBytes(bytes)) => Ok(bytes),
         Some(infr_core::SizeSpec::Percent(_)) => {
             anyhow::bail!("test resource profile `{name}` cannot be a percentage")
         }
@@ -1594,6 +2377,7 @@ fn cmd_run(
         let cfg = apply_model_sampling_defaults(cfg, specified, &gguf);
         let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg)?;
         let rendered = loaded.render_chat(msg)?;
+        diagnostics::mark_runtime();
         let out = loaded.generate_dense_vulkan_pipeline(&devices, &rendered, max_new)?;
         // print-ok: program OUTPUT — the one-shot generated text, the point of the command.
         println!("{out}");
@@ -1618,6 +2402,7 @@ fn cmd_run(
         let cfg = apply_model_sampling_defaults(cfg, specified, &gguf);
         let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg)?;
         let rendered = loaded.render_chat(msg)?;
+        diagnostics::mark_runtime();
         let out = loaded.generate_dense_vulkan_tp(&devices, &rendered, max_new)?;
         // print-ok: program OUTPUT — the one-shot generated text, the point of the command.
         println!("{out}");
@@ -1643,6 +2428,7 @@ fn cmd_run(
         let cfg = apply_model_sampling_defaults(cfg, specified, &gguf);
         let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg)?;
         let rendered = loaded.render_chat(msg)?;
+        diagnostics::mark_runtime();
         let out = loaded.generate_moe_vulkan_ep(&devices, &rendered, max_new)?;
         // print-ok: program OUTPUT — the one-shot generated text, the point of the command.
         println!("{out}");
@@ -1661,6 +2447,7 @@ fn cmd_run(
     // first turn's reported prefill rate measures prefill, not one-time pipeline builds — a cold
     // diffusion-gemma prefill measured 26 t/s vs 1424 t/s warm, all compile.
     model.warmup()?;
+    diagnostics::mark_runtime();
     let mut chat = infr_llama::chat::Chat::new(model);
     // Live denoise canvas view (diffusion-gemma only — see `DiffusionVisual`'s doc); `None` when
     // unset/not-DG/not-a-tty leaves `run_chat_turn` on the exact pre-existing `chat.turn` path.
@@ -1851,7 +2638,7 @@ const DG_VISUAL_ROWS: usize = 16;
 /// other instead of overwriting cleanly).
 const DG_VISUAL_COLS: usize = 120;
 
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 
 /// `INFR_DIFFUSION_VISUAL` live denoise canvas view for `infr run` (diffusion-gemma only — see
 /// `docs/diffusion-gemma.md`, ports the UX idea of the oracle's `--diffusion-visual` without
@@ -2136,6 +2923,7 @@ struct SeamGenerator {
     model: std::sync::Mutex<Box<dyn infr_llama::chat::ChatModel + Send>>,
     renderer: infr_llama::chat::OaiRenderer,
     watch: infr_llama::WeightWatch,
+    default_presence_penalty: f32,
 }
 
 impl SeamGenerator {
@@ -2148,6 +2936,7 @@ impl SeamGenerator {
             model: std::sync::Mutex::new(model),
             renderer: infr_llama::chat::OaiRenderer::open(gguf_path, cfg)?,
             watch: infr_llama::WeightWatch::open(gguf_path)?,
+            default_presence_penalty: model_default_presence_penalty(gguf_path),
         })
     }
 }
@@ -2159,6 +2948,7 @@ struct ParallelGenerator {
     vision: Option<Arc<infr_vision::NativeVisionEngine>>,
     renderer: infr_llama::chat::OaiRenderer,
     watch: infr_llama::WeightWatch,
+    default_presence_penalty: f32,
 }
 
 struct EmbeddingGeneratorAdapter {
@@ -2187,6 +2977,7 @@ impl ParallelGenerator {
             vision,
             renderer: infr_llama::chat::OaiRenderer::open(gguf_path, cfg)?,
             watch: infr_llama::WeightWatch::open(gguf_path)?,
+            default_presence_penalty: model_default_presence_penalty(gguf_path),
         })
     }
 }
@@ -2210,6 +3001,10 @@ trait GenBackend: Send + Sync {
     fn max_new_default(&self) -> usize {
         self.renderer().engine_cfg().sampling.max_new
     }
+
+    /// Model-family default for an omitted OpenAI `presence_penalty`. An explicit request value,
+    /// including zero, always wins.
+    fn default_presence_penalty(&self) -> f32;
 
     /// This sequence's own state: sampling config, abort latch, and (when the engine is
     /// multi-slot) its turn on the GPU baton.
@@ -2256,6 +3051,10 @@ impl GenBackend for SeamGenerator {
         &self.watch
     }
 
+    fn default_presence_penalty(&self) -> f32 {
+        self.default_presence_penalty
+    }
+
     fn request_ctx(
         &self,
         sampling: infr_llama::sampling::RequestSampling,
@@ -2300,6 +3099,10 @@ impl GenBackend for ParallelGenerator {
 
     fn weights(&self) -> &infr_llama::WeightWatch {
         &self.watch
+    }
+
+    fn default_presence_penalty(&self) -> f32 {
+        self.default_presence_penalty
     }
 
     fn request_ctx(
@@ -2366,16 +3169,20 @@ impl GenBackend for ParallelGenerator {
     }
 }
 
-/// Map the validated request params onto the seam's per-request sampling scope. An ABSENT request
-/// field stays `None`/neutral, so the decode loop keeps inheriting the CLI's `INFR_TEMP` /
-/// `INFR_TOP_K` / `INFR_TOP_P` defaults for it — only an EXPLICIT field overrides.
-fn request_sampling(p: &infr_server::GenParams) -> infr_llama::sampling::RequestSampling {
+/// Map the validated request params onto the seam's per-request sampling scope. Temperature/top-k/
+/// top-p stay `None` when absent and inherit the CLI defaults. Penalties use neutral defaults except
+/// for a model-family recommendation supplied by the backend; an EXPLICIT request value always
+/// overrides, including an explicit zero.
+fn request_sampling(
+    p: &infr_server::GenParams,
+    default_presence_penalty: f32,
+) -> infr_llama::sampling::RequestSampling {
     infr_llama::sampling::RequestSampling {
         temp: p.temperature,
         top_k: p.top_k,
         top_p: p.top_p,
         seed: p.seed,
-        presence_penalty: p.presence_penalty.unwrap_or(0.0),
+        presence_penalty: p.presence_penalty.unwrap_or(default_presence_penalty),
         frequency_penalty: p.frequency_penalty.unwrap_or(0.0),
         repeat_penalty: p.repeat_penalty.unwrap_or(1.0),
         ..Default::default()
@@ -2500,6 +3307,7 @@ fn run_chat(
         let checkpoint_prefixes = infr_llama::seam::TurnCheckpointPrefixes {
             agent: reusable_prefix.as_deref(),
             edit: edit_prefix.as_deref().or(Some(stable_prefix.as_str())),
+            ..Default::default()
         };
         if let Some(prefix) = reusable_prefix.as_deref() {
             tracing::debug!(
@@ -2517,7 +3325,7 @@ fn run_chat(
         // turn. Owned by this call — not installed anywhere ambient — so it cannot be observed by,
         // or leak into, any other in-flight request.
         let req = be
-            .request_ctx(request_sampling(params))
+            .request_ctx(request_sampling(params, be.default_presence_penalty()))
             .with_external_abort(cancel.clone())
             .with_progress(progress);
         // Forced tool_choice ("required"/named): grammar-constrain the call body (the same
@@ -2668,6 +3476,1421 @@ fn run_chat(
 /// `llama-bench`, so `infr bench` and `llama-bench` are directly comparable. Vulkan uses four
 /// stable math-prompt streams so exact-shape warmup does not preheat the identical MoE route;
 /// `prefill_chunk` policy remains the engine's real path.
+#[derive(Debug, serde::Serialize)]
+struct SuiteRate {
+    tokens: usize,
+    seconds: f64,
+    tokens_per_second: f64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteDecodeRep {
+    sections: [SuiteRate; 3],
+    overall: SuiteRate,
+    lane_tokens_per_second: [Vec<f64>; 3],
+    #[serde(skip)]
+    start_tokens: Vec<usize>,
+    #[serde(skip)]
+    end_tokens: Vec<usize>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteDecodeCase {
+    parallel: usize,
+    repetitions: Vec<SuiteDecodeRep>,
+    section_mean_tokens_per_second: [f64; 3],
+    overall_tokens_per_second: f64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteFailure {
+    stage: &'static str,
+    parallel: Option<usize>,
+    repetition: Option<usize>,
+    error: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuitePrefill {
+    requested_context_tokens: usize,
+    actual_prompt_tokens: usize,
+    evaluated_tokens: usize,
+    seconds: f64,
+    tokens_per_second: f64,
+    setup_slots: usize,
+    setup_seconds: f64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteContextResult {
+    requested_context_tokens: usize,
+    actual_prompt_tokens: Vec<usize>,
+    decode_measurement_start_tokens: Vec<usize>,
+    decode_measurement_end_tokens: Vec<usize>,
+    prefill: Option<SuitePrefill>,
+    decode: Vec<SuiteDecodeCase>,
+    failures: Vec<SuiteFailure>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteEstimate {
+    lower_seconds: f64,
+    central_seconds: f64,
+    upper_seconds: f64,
+    display_minutes: u64,
+    assumed_h2d_gib_per_second: f64,
+    startup_seconds: f64,
+    prefill_seconds: f64,
+    decode_seconds: f64,
+    estimated_ram_budget_bytes: u64,
+    estimated_vram_budget_bytes: u64,
+    architecture_class: &'static str,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SuiteResult {
+    schema_version: u32,
+    id: String,
+    created_at_utc: String,
+    engine_version: &'static str,
+    engine_commit: Option<&'static str>,
+    profile: &'static str,
+    model: serde_json::Value,
+    hardware: serde_json::Value,
+    configuration: serde_json::Value,
+    estimate: SuiteEstimate,
+    startup: serde_json::Value,
+    contexts: Vec<SuiteContextResult>,
+    failures: Vec<SuiteFailure>,
+}
+
+fn selected_benchmark_device(cfg: &Config) -> anyhow::Result<infr_vulkan::DeviceInfo> {
+    let devices = infr_vulkan::VulkanBackend::enumerate_devices(cfg)?;
+    let selected_index = match selected_backend(cfg)? {
+        Backend::Vulkan(Some(spec)) => {
+            let lower = spec.trim().to_ascii_lowercase();
+            let suffix = lower.strip_prefix("vulkan").unwrap_or_default();
+            if suffix.is_empty() {
+                None
+            } else {
+                Some(
+                    suffix
+                        .parse::<usize>()
+                        .with_context(|| format!("invalid Vulkan device `{spec}`"))?,
+                )
+            }
+        }
+        Backend::Vulkan(None) => None,
+        Backend::Metal | Backend::Cpu => None,
+    };
+    let selected = if let Some(index) = selected_index {
+        devices
+            .iter()
+            .find(|device| device.index == index)
+            .cloned()
+            .with_context(|| {
+                format!("Vulkan{index} is not available for the automatic benchmark")
+            })?
+    } else {
+        devices
+            .iter()
+            .find(|device| device.is_default_pick)
+            .or_else(|| devices.first())
+            .cloned()
+            .context("no Vulkan device is available for the automatic benchmark")?
+    };
+    Ok(selected)
+}
+
+fn model_storage_bytes(path: &Path) -> u64 {
+    let own = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return own;
+    };
+    let Some((prefix, tail)) = name.split_once("-00001-of-") else {
+        return own;
+    };
+    let Some(total) = tail.strip_suffix(".gguf") else {
+        return own;
+    };
+    let Some(parent) = path.parent() else {
+        return own;
+    };
+    let ending = format!("-of-{total}.gguf");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return own;
+    };
+    let total = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_str()?;
+            (file_name.starts_with(&format!("{prefix}-")) && file_name.ends_with(&ending))
+                .then(|| entry.metadata().ok().map(|meta| meta.len()))
+                .flatten()
+        })
+        .sum::<u64>();
+    if total == 0 {
+        own
+    } else {
+        total
+    }
+}
+
+fn benchmark_cpu_name() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("PROCESSOR_IDENTIFIER")
+            .ok()
+            .filter(|name| !name.trim().is_empty())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("model name")
+                        .and_then(|line| line.split_once(':'))
+                        .map(|(_, name)| name.trim().to_string())
+                })
+            })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suite_estimate(
+    suite: BenchSuite,
+    parallel: usize,
+    model_bytes: u64,
+    architecture: Option<&str>,
+    ram_total_bytes: u64,
+    ram_available_bytes: Option<u64>,
+    device: &infr_vulkan::DeviceInfo,
+    cfg: &Config,
+) -> SuiteEstimate {
+    const GIB_U64: u64 = 1 << 30;
+    const VULKAN_GUARD_BYTES: u64 = 256 << 20;
+    let gib = GIB_U64 as f64;
+    let model_gib = (model_bytes as f64 / gib).max(1.0);
+    let ram_budget_bytes = cfg
+        .device
+        .ram_budget
+        .map(|spec| spec.resolve(ram_total_bytes))
+        .unwrap_or_else(|| match cfg.device.auto_profile {
+            infr_core::config::AutoProfile::Conservative => ram_available_bytes
+                .unwrap_or(ram_total_bytes)
+                .saturating_sub(3 * GIB_U64),
+            infr_core::config::AutoProfile::Aggressive => {
+                ram_total_bytes.saturating_sub(13 * GIB_U64)
+            }
+        });
+    let guarded_available = device
+        .vram_available_bytes
+        .saturating_sub(VULKAN_GUARD_BYTES);
+    let mut vram_budget_bytes = infr_core::budget::unified_vram_room_for_profile(
+        device.vram_total_bytes,
+        guarded_available,
+        0,
+        cfg.device.vram_budget,
+        cfg.device.vram_reserve,
+        cfg.device.auto_profile,
+    );
+    if device.integrated {
+        // UMA device allocations and the host cache consume the same physical process budget.
+        vram_budget_bytes = vram_budget_bytes.min(ram_budget_bytes);
+    }
+    let ram_budget_gib = ram_budget_bytes as f64 / gib;
+    let vram_budget_gib = vram_budget_bytes as f64 / gib;
+
+    // This is intentionally a topology-class assumption: portable Vulkan does not expose a
+    // reliable negotiated PCIe link rate. The measured result records effective model-startup
+    // bandwidth, so uploaded submissions can refine these classes without changing the suite.
+    let h2d_gib_per_second: f64 = if device.integrated {
+        24.0
+    } else if device.vram_total_bytes >= 20 * GIB_U64 {
+        12.0
+    } else if device.vram_total_bytes >= 10 * GIB_U64 {
+        8.0
+    } else {
+        5.0
+    };
+    let host_factor = (0.55 + 0.45 * (ram_budget_gib / model_gib).clamp(0.0, 1.0)).clamp(0.45, 1.0);
+    let device_factor = (vram_budget_gib / 23.0).sqrt().clamp(0.25, 1.8);
+    let resource_factor = host_factor * device_factor;
+    let sparse_qsa = matches!(architecture, Some("qwen4exp"));
+    let architecture_class = if sparse_qsa {
+        "sparse-qsa"
+    } else {
+        "full-attention"
+    };
+
+    // Calibrated against the repository's 35B and FlashNext 30K/150K release measurements and
+    // the current 35B 6K suite. The architecture factor is necessary: model bytes alone cannot
+    // describe FlashNext's heavier HC path or its much flatter sparse-attention context curve.
+    let prefill_base = 3800.0
+        * (23.9 / model_gib).powf(0.55)
+        * resource_factor
+        * if sparse_qsa { 0.60 } else { 1.0 };
+    let decode_base = 129.0
+        * (23.9 / model_gib).powf(0.45)
+        * resource_factor
+        * if sparse_qsa { 0.60 } else { 1.0 };
+    let context_factor = |context_tokens: usize, prefill: bool| {
+        let relative = context_tokens as f64 / (30.0 * 1024.0);
+        if sparse_qsa {
+            let coefficient = if prefill { 0.03 } else { 0.08 };
+            (1.0 + coefficient * relative.powf(if prefill { 0.35 } else { 0.50 })).recip()
+        } else {
+            (1.0 + 0.45 * relative.powf(0.90)).recip()
+        }
+    };
+    let concurrency_gain = |lanes: usize, context_tokens: usize| {
+        if lanes <= 1 {
+            return 1.0;
+        }
+        let depth = context_tokens as f64 / 1024.0;
+        let (gain, scale_k) = match lanes {
+            2 => (0.32, if sparse_qsa { 70.0 } else { 150.0 }),
+            3 => (0.47, if sparse_qsa { 70.0 } else { 100.0 }),
+            _ => (0.58, if sparse_qsa { 60.0 } else { 80.0 }),
+        };
+        1.0 + gain / (1.0 + depth / scale_k)
+    };
+
+    // Startup has two visible costs: host materialisation/import and the resident H2D portion.
+    // A warm OS file cache can make the first term faster, hence it remains inside the final range.
+    let host_materialise_gib_per_second = (0.85 + 0.025 * h2d_gib_per_second).clamp(0.8, 1.3);
+    let resident_gib = model_gib.min(vram_budget_gib);
+    let startup = 4.0
+        + model_gib / host_materialise_gib_per_second
+        + if device.integrated {
+            0.0
+        } else {
+            resident_gib / h2d_gib_per_second
+        };
+
+    let warmup_prefill_tps =
+        (prefill_base * context_factor(suite.prefill_warmup_tokens(), true) * 0.60)
+            .clamp(20.0, 10_000.0);
+    let prefill_warmup = suite.prefill_warmup_tokens() as f64 / warmup_prefill_tps;
+    let (prefill, decode) = suite.context_tokens().iter().fold(
+        (0.0, 0.0),
+        |(prefill_total, decode_total), &context_tokens| {
+            let prefill_tps =
+                (prefill_base * context_factor(context_tokens, true)).clamp(20.0, 10_000.0);
+            let one_decode_tps =
+                (decode_base * context_factor(context_tokens, false)).clamp(1.0, 500.0);
+            let context_decode = (1..=parallel)
+                .map(|lanes| {
+                    let aggregate = one_decode_tps * concurrency_gain(lanes, context_tokens);
+                    suite.decode_reps() as f64
+                        * (suite.decode_warmup_tokens() + suite.decode_tokens()) as f64
+                        * lanes as f64
+                        / aggregate
+                })
+                .sum::<f64>();
+            (
+                // One real background per length, then short independent lane questions.
+                prefill_total + (context_tokens + parallel * 256) as f64 / prefill_tps,
+                decode_total + context_decode,
+            )
+        },
+    );
+    let prefill_total = prefill_warmup + prefill;
+    let central = startup + prefill_total + decode;
+    let display_minutes = ((central * 1.30) / 60.0).ceil().max(1.0) as u64;
+    let uncertainty = if device.integrated {
+        (0.60, 1.75)
+    } else {
+        (0.75, 1.45)
+    };
+    SuiteEstimate {
+        lower_seconds: central * uncertainty.0,
+        central_seconds: central,
+        upper_seconds: central * uncertainty.1,
+        display_minutes,
+        assumed_h2d_gib_per_second: h2d_gib_per_second,
+        startup_seconds: startup,
+        prefill_seconds: prefill_total,
+        decode_seconds: decode,
+        estimated_ram_budget_bytes: ram_budget_bytes,
+        estimated_vram_budget_bytes: vram_budget_bytes,
+        architecture_class,
+    }
+}
+
+fn make_suite_prompts_from_corpus(
+    model: &infr_llama::SeamModel,
+    target: usize,
+    lanes: usize,
+    corpus: &str,
+    request_label: &str,
+) -> anyhow::Result<(Vec<String>, Vec<usize>)> {
+    let reserve = 48usize.min(target.saturating_sub(1));
+    let common_target = target.saturating_sub(reserve).max(1);
+    let mut source = corpus.repeat(common_target.div_ceil(32).max(2));
+    let mut ids = model.encode(&source)?;
+    while ids.len() < common_target {
+        source.push_str(corpus);
+        ids = model.encode(&source)?;
+    }
+    ids.truncate(common_target);
+    let stable_prefix = model.decode(&ids)?;
+    let mut prompts = Vec::with_capacity(lanes);
+    let mut lengths = Vec::with_capacity(lanes);
+    for lane in 0..lanes {
+        let mut prompt = format!(
+            "{stable_prefix}\n{request_label} lane {} has an independent final request. Analyze the code and continue with a deterministic technical answer.",
+            lane + 1
+        );
+        let mut len = model.encode(&prompt)?.len();
+        while len < target {
+            prompt.push_str(" evidence");
+            len = model.encode(&prompt)?.len();
+        }
+        prompts.push(prompt);
+        lengths.push(len);
+    }
+    Ok((prompts, lengths))
+}
+
+fn make_suite_prompts(
+    model: &infr_llama::SeamModel,
+    target: usize,
+    lanes: usize,
+) -> anyhow::Result<(Vec<String>, Vec<usize>)> {
+    const CORPUS: &str = "A benchmark should preserve exact evidence, compare the same workload, and explain every performance result with enough context to reproduce it. The following code review checks memory ownership, scheduling, cache reuse, numerical correctness, and stable error handling. ";
+    make_suite_prompts_from_corpus(model, target, lanes, CORPUS, "Benchmark")
+}
+
+fn make_suite_shared_prompts(
+    model: &infr_llama::SeamModel,
+    target: usize,
+    lanes: usize,
+) -> anyhow::Result<(String, Vec<String>, Vec<usize>)> {
+    const QUESTIONS: [&str; 4] = [
+        "Design a crash-safe storage engine with a write-ahead log, concurrent readers, compaction and recovery. Compare alternative designs, explain invariants, give pseudocode, and work through failure cases in detail.",
+        "Review a distributed job scheduler with retries, leases, cancellation and idempotency. Derive a state machine, identify race conditions, propose tests, and explain a robust implementation in detail.",
+        "Design an incremental parser and dependency graph for a large codebase. Discuss invalidation, parallel updates, memory ownership and cyclic dependencies, with algorithms and worked examples.",
+        "Analyze a bounded GPU memory allocator serving concurrent inference requests. Explain fragmentation, resource lifetimes, admission control, fairness and failure recovery, with detailed algorithms and tests.",
+    ];
+    anyhow::ensure!(
+        (1..=QUESTIONS.len()).contains(&lanes),
+        "invalid benchmark lane count"
+    );
+    let (mut backgrounds, _) = make_suite_prompts(model, target, 1)?;
+    let background = backgrounds.remove(0);
+    let prompts = QUESTIONS[..lanes]
+        .iter()
+        .map(|question| format!("{background}\n\nQuestion: {question}\nAnswer:"))
+        .collect::<Vec<_>>();
+    let lengths = prompts
+        .iter()
+        .map(|prompt| model.encode(prompt).map(|ids| ids.len()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok((background, prompts, lengths))
+}
+
+fn make_suite_warmup_prompt(
+    model: &infr_llama::SeamModel,
+    target: usize,
+) -> anyhow::Result<(Vec<String>, Vec<usize>)> {
+    const WARMUP_CORPUS: &str = "A separate warmup workload surveys storage engines, network protocols, parser invariants, transactional recovery, and numerical algorithms. It intentionally differs from the scored benchmark while exercising the same runtime shape and memory paths. ";
+    make_suite_prompts_from_corpus(model, target, 1, WARMUP_CORPUS, "Warmup")
+}
+
+/// Fixed token work, observed without stopping or restarting generation at section boundaries.
+struct TokenDecodeSampler {
+    warmup_tokens: usize,
+    section_tokens: [usize; 3],
+    last_tokens: Vec<usize>,
+    boundaries: Vec<[Option<std::time::Duration>; 4]>,
+}
+
+impl TokenDecodeSampler {
+    fn new(lanes: usize, warmup_tokens: usize, tokens: usize) -> Self {
+        let first = tokens / 3;
+        Self {
+            warmup_tokens,
+            section_tokens: [first, first, tokens - 2 * first],
+            last_tokens: vec![0; lanes],
+            boundaries: vec![[None; 4]; lanes],
+        }
+    }
+
+    fn target(&self) -> usize {
+        self.warmup_tokens + self.section_tokens.iter().sum::<usize>()
+    }
+
+    fn observe(&mut self, lane: usize, tokens: u64, elapsed: std::time::Duration) {
+        let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
+        let previous = self.last_tokens[lane];
+        if tokens <= previous {
+            return;
+        }
+        self.last_tokens[lane] = tokens;
+        let mut threshold = self.warmup_tokens;
+        for boundary in 0..4 {
+            if boundary > 0 {
+                threshold += self.section_tokens[boundary - 1];
+            }
+            if self.boundaries[lane][boundary].is_none() && tokens >= threshold {
+                self.boundaries[lane][boundary] = Some(if threshold == 0 {
+                    std::time::Duration::ZERO
+                } else {
+                    elapsed
+                });
+            }
+        }
+    }
+
+    fn lane_finished(&self, lane: usize) -> bool {
+        self.last_tokens[lane] >= self.target()
+    }
+
+    fn summarize(&self) -> anyhow::Result<SuiteDecodeRep> {
+        anyhow::ensure!(!self.boundaries.is_empty(), "Decode benchmark has no lanes");
+        let mut starts = Vec::with_capacity(self.boundaries.len());
+        let mut ends = [0.0f64; 3];
+        let mut lane_rates: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+        for (lane, boundaries) in self.boundaries.iter().enumerate() {
+            anyhow::ensure!(
+                self.lane_finished(lane),
+                "Decode lane {} generated fewer than {} tokens",
+                lane + 1,
+                self.target()
+            );
+            let start = boundaries[0]
+                .context("Decode warmup boundary missing")?
+                .as_secs_f64();
+            starts.push(start);
+            let mut previous = start;
+            for section in 0..3 {
+                let end = boundaries[section + 1]
+                    .context("Decode section boundary missing")?
+                    .as_secs_f64();
+                anyhow::ensure!(
+                    end > previous,
+                    "Decode lane {} section boundaries are not strictly increasing",
+                    lane + 1
+                );
+                lane_rates[section].push(self.section_tokens[section] as f64 / (end - previous));
+                ends[section] = ends[section].max(end);
+                previous = end;
+            }
+        }
+        // Start at the EARLIEST measured lane, not the last warmup completion: otherwise
+        // tokens already generated by a faster lane are counted without their elapsed time.
+        let start = starts.into_iter().fold(f64::INFINITY, f64::min);
+        let mut previous = start;
+        let sections = std::array::from_fn(|section| {
+            let seconds = ends[section] - previous;
+            previous = ends[section];
+            let tokens = self.section_tokens[section] * self.boundaries.len();
+            SuiteRate {
+                tokens,
+                seconds,
+                tokens_per_second: tokens as f64 / seconds,
+            }
+        });
+        let overall_tokens = self.section_tokens.iter().sum::<usize>() * self.boundaries.len();
+        let overall_seconds = ends[2] - start;
+        Ok(SuiteDecodeRep {
+            sections,
+            overall: SuiteRate {
+                tokens: overall_tokens,
+                seconds: overall_seconds,
+                tokens_per_second: overall_tokens as f64 / overall_seconds,
+            },
+            lane_tokens_per_second: lane_rates,
+            start_tokens: vec![self.warmup_tokens; self.boundaries.len()],
+            end_tokens: vec![self.target(); self.boundaries.len()],
+        })
+    }
+}
+
+fn run_suite_decode_rep(
+    engine: &infr_llama::parallel::ParallelSeam,
+    prompts: &[String],
+    warmup_tokens: usize,
+    tokens: usize,
+    case_parallel: usize,
+) -> anyhow::Result<SuiteDecodeRep> {
+    anyhow::ensure!(
+        prompts.len() == case_parallel,
+        "Decode prompt count does not match lanes"
+    );
+    let target = warmup_tokens
+        .checked_add(tokens)
+        .context("Decode token count overflow")?;
+    for prompt in prompts {
+        let length = engine.model().encode(prompt)?.len();
+        anyhow::ensure!(
+            engine.max_ctx().saturating_sub(length) >= target,
+            "no Decode headroom after the prompt"
+        );
+    }
+    run_token_decode_rep(
+        warmup_tokens,
+        tokens,
+        case_parallel,
+        |lane, stop, callback| {
+            let req = engine
+                .request_ctx(infr_llama::sampling::RequestSampling::default())
+                .with_external_abort(stop)
+                .with_progress(Some(callback));
+            let stats = engine.generate_benchmark_turn(&prompts[lane], target, &req)?;
+            anyhow::ensure!(
+                stats.n_gen == target,
+                "Decode generated {} of {target} requested tokens",
+                stats.n_gen
+            );
+            Ok(())
+        },
+    )
+}
+
+fn run_token_decode_rep(
+    warmup_tokens: usize,
+    tokens: usize,
+    case_parallel: usize,
+    run: impl Fn(
+            usize,
+            Arc<std::sync::atomic::AtomicBool>,
+            infr_core::GenerationProgressCallback,
+        ) -> anyhow::Result<()>
+        + Sync,
+) -> anyhow::Result<SuiteDecodeRep> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Barrier, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    anyhow::ensure!(
+        case_parallel > 0 && tokens >= 3 && warmup_tokens.checked_add(tokens).is_some(),
+        "invalid fixed-token Decode shape"
+    );
+    let sampler = Arc::new(Mutex::new(TokenDecodeSampler::new(
+        case_parallel,
+        warmup_tokens,
+        tokens,
+    )));
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(OnceLock::<Instant>::new());
+    let ready = Arc::new(Barrier::new(case_parallel + 1));
+    let go = Arc::new(Barrier::new(case_parallel + 1));
+    let (tx, rx) = mpsc::channel();
+
+    let outcome = std::thread::scope(|scope| -> anyhow::Result<()> {
+        for lane in 0..case_parallel {
+            let tx = tx.clone();
+            let ready = Arc::clone(&ready);
+            let go = Arc::clone(&go);
+            let sampler = Arc::clone(&sampler);
+            let started = Arc::clone(&started);
+            let stop = Arc::clone(&stop);
+            let run = &run;
+            scope.spawn(move || {
+                let callback: infr_core::GenerationProgressCallback = Arc::new(move |snapshot| {
+                    if snapshot.phase == infr_core::GenerationPhase::Decode {
+                        if let Some(clock) = started.get() {
+                            sampler.lock().expect("benchmark sampler poisoned").observe(
+                                lane,
+                                snapshot.completion_tokens,
+                                clock.elapsed(),
+                            );
+                        }
+                    }
+                });
+                ready.wait();
+                go.wait();
+                let result = run(lane, stop, callback).map_err(|error| error.to_string());
+                let _ = tx.send((lane, result));
+            });
+        }
+        drop(tx);
+        ready.wait();
+        started
+            .set(Instant::now())
+            .map_err(|_| anyhow::anyhow!("Decode clock already initialized"))?;
+        go.wait();
+        let clock = *started.get().context("Decode clock not initialized")?;
+        let mut received = 0;
+        let mut failure = None;
+        let mut last_print = Instant::now();
+        while received < case_parallel {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((lane, result)) => {
+                    received += 1;
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                        stop.store(true, Ordering::Relaxed);
+                    } else if !sampler
+                        .lock()
+                        .expect("benchmark sampler poisoned")
+                        .lane_finished(lane)
+                    {
+                        failure.get_or_insert_with(|| {
+                            format!(
+                                "Decode lane {} ended before the requested token count",
+                                lane + 1
+                            )
+                        });
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    failure.get_or_insert_with(|| "Decode workers disconnected".to_string());
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            if last_print.elapsed() >= Duration::from_secs(1) {
+                let (warmup_done, measured, first_start) = {
+                    let state = sampler.lock().expect("benchmark sampler poisoned");
+                    let warmup_done = state
+                        .last_tokens
+                        .iter()
+                        .map(|&n| n.min(warmup_tokens))
+                        .sum::<usize>();
+                    let measured = state
+                        .last_tokens
+                        .iter()
+                        .map(|&n| n.saturating_sub(warmup_tokens).min(tokens))
+                        .sum::<usize>();
+                    let first_start = state.boundaries.iter().filter_map(|row| row[0]).min();
+                    (warmup_done, measured, first_start)
+                };
+                if warmup_done < warmup_tokens * case_parallel {
+                    // print-ok: user-requested benchmark warmup progress, outside the sampler lock.
+                    eprint!(
+                        "\rDecode x{case_parallel} warmup: {warmup_done}/{} tokens",
+                        warmup_tokens * case_parallel
+                    );
+                } else {
+                    let seconds = first_start
+                        .map(|start| clock.elapsed().saturating_sub(start).as_secs_f64())
+                        .unwrap_or(0.0);
+                    if seconds < 0.5 || measured < 64 * case_parallel {
+                        // print-ok: user-requested benchmark progress before a stable speed is available.
+                        eprint!(
+                            "\rDecode x{case_parallel}: {measured}/{} tokens, measuring...",
+                            tokens * case_parallel
+                        );
+                    } else {
+                        // print-ok: user-requested benchmark speed, outside the sampler lock, once per second.
+                        eprint!(
+                            "\rDecode x{case_parallel}: {measured}/{} tokens, {:.1} tok/s",
+                            tokens * case_parallel,
+                            measured as f64 / seconds
+                        );
+                    }
+                }
+                let _ = std::io::stderr().flush();
+                last_print = Instant::now();
+            }
+        }
+        if let Some(error) = failure {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    });
+    // print-ok: terminate the progress line before the stable result.
+    eprintln!();
+    outcome?;
+    let result = sampler
+        .lock()
+        .expect("benchmark sampler poisoned")
+        .summarize();
+    result
+}
+
+fn run_suite_context(
+    engine: &infr_llama::parallel::ParallelSeam,
+    suite: BenchSuite,
+    context_tokens: usize,
+    parallel: usize,
+) -> SuiteContextResult {
+    let mut result = SuiteContextResult {
+        requested_context_tokens: context_tokens,
+        actual_prompt_tokens: Vec::new(),
+        decode_measurement_start_tokens: Vec::new(),
+        decode_measurement_end_tokens: Vec::new(),
+        prefill: None,
+        decode: Vec::new(),
+        failures: Vec::new(),
+    };
+    if let Err(error) = engine.clear_benchmark_slots() {
+        result.failures.push(SuiteFailure {
+            stage: "slot_reset",
+            parallel: None,
+            repetition: None,
+            error: format!("{error:#}"),
+        });
+        return result;
+    }
+    let (background, base_prompts, prompt_lengths) =
+        match make_suite_shared_prompts(engine.model(), context_tokens, parallel) {
+            Ok(prompts) => prompts,
+            Err(error) => {
+                result.failures.push(SuiteFailure {
+                    stage: "prompt_build",
+                    parallel: None,
+                    repetition: None,
+                    error: format!("{error:#}"),
+                });
+                return result;
+            }
+        };
+    result.actual_prompt_tokens = prompt_lengths.clone();
+    result.decode_measurement_start_tokens = vec![0; parallel];
+    result.decode_measurement_end_tokens = vec![0; parallel];
+    // print-ok: benchmark preparation progress requested by the user.
+    println!(
+        "Prefill {context_tokens} once, copy the shared KV to {parallel} slot(s), then prepare independent questions..."
+    );
+    let setup_started = std::time::Instant::now();
+    let prefill_counts = Arc::new(
+        (0..parallel)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Vec<_>>(),
+    );
+    let prefill_last_print = Arc::new(std::sync::Mutex::new(setup_started));
+    let prefill_target = engine
+        .model()
+        .encode(&background)
+        .map(|ids| ids.len())
+        .unwrap_or(context_tokens);
+    let prefill_progress = (0..parallel)
+        .map(|lane| {
+            let counts = Arc::clone(&prefill_counts);
+            let last_print = Arc::clone(&prefill_last_print);
+            Arc::new(move |snapshot: infr_core::GenerationProgress| {
+                use std::sync::atomic::Ordering;
+                if snapshot.phase != infr_core::GenerationPhase::Prefill {
+                    return;
+                }
+                counts[lane].store(snapshot.prefill_tokens, Ordering::Relaxed);
+                let mut last = last_print.lock().expect("benchmark progress poisoned");
+                if last.elapsed() >= std::time::Duration::from_secs(1) {
+                    let done = counts
+                        .iter()
+                        .map(|tokens| tokens.load(Ordering::Relaxed))
+                        .sum::<u64>();
+                    let live = done as f64 / setup_started.elapsed().as_secs_f64().max(1e-9);
+                    // print-ok: automatic benchmark Prefill progress, throttled to once per second.
+                    eprint!(
+                        "\rPreparing {context_tokens}-token contexts: {done}/{prefill_target} tokens, {live:.1} tok/s"
+                    );
+                    let _ = std::io::stderr().flush();
+                    *last = std::time::Instant::now();
+                }
+            }) as infr_core::GenerationProgressCallback
+        })
+        .collect::<Vec<_>>();
+    let prefill_stats = match engine.prepare_benchmark_shared_slots(
+        &background,
+        &base_prompts,
+        Some(&prefill_progress),
+    ) {
+        Ok(stats) => stats,
+        Err(error) => {
+            // print-ok: end the CLI progress line before reporting the case failure.
+            eprintln!();
+            let error = format!("{error:#}");
+            // print-ok: immediate benchmark failure feedback, also retained in the final result.
+            eprintln!("Prefill {context_tokens} failed; continuing: {error}");
+            result.failures.push(SuiteFailure {
+                stage: "prefill",
+                parallel: None,
+                repetition: None,
+                error,
+            });
+            return result;
+        }
+    };
+    // print-ok: terminate the CLI Prefill progress line.
+    eprintln!();
+    let setup_seconds = setup_started.elapsed().as_secs_f64();
+    let Some(mut scored) = prefill_stats.first().copied() else {
+        result.failures.push(SuiteFailure {
+            stage: "prefill",
+            parallel: None,
+            repetition: None,
+            error: "automatic benchmark produced no Prefill result".to_string(),
+        });
+        return result;
+    };
+    // max_new=0 leaves the final prompt token unfed; don't count it as timed Prefill work.
+    scored.n_prompt = scored.n_prompt.saturating_sub(1);
+    let prefill_tps = scored.n_prompt as f64 / scored.prompt_secs.max(1e-9);
+    // print-ok: completed Prefill benchmark score.
+    println!(
+        "Prefill {context_tokens}: {} evaluated tokens in {:.3}s = {:.1} tok/s. Context slots ready in {:.1}s.",
+        scored.n_prompt, scored.prompt_secs, prefill_tps, setup_seconds
+    );
+    result.prefill = Some(SuitePrefill {
+        requested_context_tokens: context_tokens,
+        actual_prompt_tokens: prefill_target,
+        evaluated_tokens: scored.n_prompt,
+        seconds: scored.prompt_secs,
+        tokens_per_second: prefill_tps,
+        setup_slots: parallel,
+        setup_seconds,
+    });
+
+    for active in 1..=parallel {
+        let mut repetitions = Vec::with_capacity(suite.decode_reps());
+        for rep in 0..suite.decode_reps() {
+            // print-ok: user-requested Decode benchmark repetition progress.
+            println!(
+                "Decode {context_tokens} x{active} rep {}/{}...",
+                rep + 1,
+                suite.decode_reps()
+            );
+            match run_suite_decode_rep(
+                engine,
+                &base_prompts[..active],
+                suite.decode_warmup_tokens(),
+                suite.decode_tokens(),
+                active,
+            ) {
+                Ok(measurement) => {
+                    for (lane, &prompt_length) in prompt_lengths.iter().enumerate().take(active) {
+                        let start = prompt_length + measurement.start_tokens[lane];
+                        let end = prompt_length + measurement.end_tokens[lane];
+                        if result.decode_measurement_start_tokens[lane] == 0 {
+                            result.decode_measurement_start_tokens[lane] = start;
+                        } else {
+                            result.decode_measurement_start_tokens[lane] =
+                                result.decode_measurement_start_tokens[lane].min(start);
+                        }
+                        result.decode_measurement_end_tokens[lane] =
+                            result.decode_measurement_end_tokens[lane].max(end);
+                    }
+                    // print-ok: completed Decode benchmark repetition score.
+                    println!(
+                        "Decode {context_tokens} x{active} rep {}/{}: first {:.1}, middle {:.1}, last {:.1}, overall {:.1} tok/s",
+                        rep + 1,
+                        suite.decode_reps(),
+                        measurement.sections[0].tokens_per_second,
+                        measurement.sections[1].tokens_per_second,
+                        measurement.sections[2].tokens_per_second,
+                        measurement.overall.tokens_per_second,
+                    );
+                    repetitions.push(measurement);
+                }
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    // print-ok: immediate case failure, also retained in the final result.
+                    eprintln!(
+                        "Decode {context_tokens} x{active} rep {}/{} failed; continuing: {error}",
+                        rep + 1,
+                        suite.decode_reps()
+                    );
+                    result.failures.push(SuiteFailure {
+                        stage: "decode",
+                        parallel: Some(active),
+                        repetition: Some(rep + 1),
+                        error,
+                    });
+                }
+            }
+        }
+        if repetitions.is_empty() {
+            continue;
+        }
+        let mean = |section: usize| {
+            repetitions
+                .iter()
+                .map(|rep| rep.sections[section].tokens_per_second)
+                .sum::<f64>()
+                / repetitions.len() as f64
+        };
+        let overall = repetitions
+            .iter()
+            .map(|rep| rep.overall.tokens_per_second)
+            .sum::<f64>()
+            / repetitions.len() as f64;
+        result.decode.push(SuiteDecodeCase {
+            parallel: active,
+            section_mean_tokens_per_second: [mean(0), mean(1), mean(2)],
+            overall_tokens_per_second: overall,
+            repetitions,
+        });
+    }
+    result
+}
+
+fn write_suite_result(root: &Path, mut result: SuiteResult) -> anyhow::Result<PathBuf> {
+    use std::fs::OpenOptions;
+    let now = chrono::Utc::now();
+    let directory = root.join("v1").join(now.format("%Y-%m").to_string());
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("create benchmark result directory {}", directory.display()))?;
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).context("obtain OS entropy for benchmark result ID")?;
+    let random_id = entropy
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    for attempt in 0..1024u32 {
+        let id = format!(
+            "{}-{}-{:03x}",
+            now.format("%Y%m%dT%H%M%S%.3fZ"),
+            random_id,
+            attempt
+        );
+        let path = directory.join(format!("{id}.m4b"));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path);
+        let Ok(mut file) = file else {
+            continue;
+        };
+        result.id = id;
+        let payload = serde_json::to_value(&result)?;
+        validate_benchmark_payload(&payload)?;
+        let armor = submission::encode(submission::Kind::Benchmark, &payload)?;
+        file.write_all(armor.as_bytes())?;
+        file.flush()?;
+        return Ok(path);
+    }
+    anyhow::bail!("could not allocate a unique benchmark submission filename")
+}
+
+fn cmd_bench_suite(
+    model: &str,
+    suite: BenchSuite,
+    parallel: usize,
+    result_dir: Option<&Path>,
+    estimate_only: bool,
+    ngl: usize,
+    cfg: &Arc<Config>,
+) -> anyhow::Result<()> {
+    if cfg.spec.mtp {
+        // print-ok: the suite contract is ordinary Decode, independent of saved chat settings.
+        println!("Automatic benchmark suites disable MTP for this run.");
+    }
+    let cfg = if cfg.spec.mtp {
+        let mut ordinary = (**cfg).clone();
+        ordinary.spec.mtp = false;
+        ordinary.spec.draft = None;
+        Arc::new(ordinary)
+    } else {
+        Arc::clone(cfg)
+    };
+    anyhow::ensure!(
+        ngl != 0,
+        "automatic benchmark suites currently require a Vulkan GPU"
+    );
+    anyhow::ensure!(
+        matches!(selected_backend(&cfg)?, Backend::Vulkan(_)),
+        "automatic benchmark suites currently require a Vulkan GPU"
+    );
+    anyhow::ensure!(
+        (1..=4).contains(&parallel),
+        "automatic benchmark --parallel must be in 1..=4"
+    );
+    let (gguf, tok) = resolve(model, &cfg)?;
+    let model_bytes = model_storage_bytes(&gguf);
+    let device = selected_benchmark_device(&cfg)?;
+    let ram_total = infr_core::hostmem::total_bytes().unwrap_or(0);
+    let ram_available_before = infr_core::hostmem::available_bytes();
+    let vram_available_before = device.vram_available_bytes;
+    let architecture = infr_llama::arch::arch_of(&gguf);
+    let estimate = suite_estimate(
+        suite,
+        parallel,
+        model_bytes,
+        architecture.as_deref(),
+        ram_total,
+        ram_available_before,
+        &device,
+        &cfg,
+    );
+    if estimate_only {
+        // Stable, dependency-free launcher protocol. Human diagnostics stay on stderr.
+        // print-ok: machine-readable benchmark estimate for the launch wizard.
+        println!(
+            "BENCH_ESTIMATE_V1|{:.0}|{:.0}|{:.0}|{:.2}|{}|{}|{}",
+            estimate.lower_seconds,
+            estimate.central_seconds,
+            estimate.upper_seconds,
+            estimate.assumed_h2d_gib_per_second,
+            estimate.estimated_ram_budget_bytes,
+            estimate.estimated_vram_budget_bytes,
+            estimate.display_minutes,
+        );
+        return Ok(());
+    }
+    let watch = infr_llama::WeightWatch::open(&gguf)?;
+    let context_plan = suite
+        .context_tokens()
+        .iter()
+        .map(|tokens| tokens.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    // print-ok: user-facing automatic benchmark plan.
+    println!(
+        "Automatic {} benchmark: untimed {}-token Prefill warmup, then one real Prefill per length and {} measured Decode tokens per lane after a {}-token Decode warmup at context [{}], {} rep(s) each, x1..x{}. Shared KV, independent questions.",
+        suite.as_str(),
+        suite.prefill_warmup_tokens(),
+        suite.decode_tokens(),
+        suite.decode_warmup_tokens(),
+        context_plan,
+        suite.decode_reps(),
+        parallel,
+    );
+
+    let loaded = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
+    let required_ctx = suite.required_context_tokens();
+    let want_ctx = cfg
+        .device
+        .ctx
+        .or(Some(infr_core::SizeSpec::Bytes(required_ctx as u64)));
+    if let Some(
+        infr_core::SizeSpec::Bytes(tokens) | infr_core::SizeSpec::FrozenAutomaticBytes(tokens),
+    ) = want_ctx
+    {
+        anyhow::ensure!(
+            tokens as usize >= required_ctx,
+            "automatic {} benchmark needs at least {required_ctx} context tokens; configured --ctx is {tokens}",
+            suite.as_str()
+        );
+    }
+    let load_started = std::time::Instant::now();
+    let engine = infr_llama::parallel::ParallelSeam::new(loaded, parallel, want_ctx)?;
+    let startup_seconds = load_started.elapsed().as_secs_f64();
+    let footprint = engine.weight_footprint()?;
+    // The initialized device supplies the PCI identity; probing finishes before suite warmup.
+    let initialized = engine.benchmark_configuration();
+    let collected_hardware = benchmark_hardware::collect(
+        &gguf,
+        "Vulkan",
+        Some(benchmark_hardware::GpuIdentity {
+            name: &device.name,
+            pci_address: initialized["driver"]["pci_bdf"].as_str(),
+            vendor_id: device.vendor_id,
+            device_id: device.device_id,
+            vulkan_index: device.index,
+        }),
+    );
+    anyhow::ensure!(
+        engine.max_ctx() >= required_ctx,
+        "automatic benchmark needs {required_ctx} tokens per slot, but placement provided {}",
+        engine.max_ctx()
+    );
+    diagnostics::mark_runtime();
+    let mut failures = Vec::new();
+    let prefill_warmup =
+        match make_suite_warmup_prompt(engine.model(), suite.prefill_warmup_tokens()).and_then(
+            |(prompts, _)| {
+                let wall_started = std::time::Instant::now();
+                let stats = engine.prepare_benchmark_slots(&prompts, None)?;
+                let mut scored = stats
+                    .first()
+                    .copied()
+                    .context("Prefill warmup produced no result")?;
+                scored.n_prompt = scored.n_prompt.saturating_sub(1);
+                Ok((scored, wall_started.elapsed().as_secs_f64()))
+            },
+        ) {
+            Ok((stats, wall_seconds)) => {
+                let tokens_per_second = stats.n_prompt as f64 / stats.prompt_secs.max(1e-9);
+                // print-ok: untimed benchmark warmup result requested by the user.
+                println!(
+                    "Prefill warmup: {} tokens in {:.3}s = {:.1} tok/s (not scored).",
+                    stats.n_prompt, stats.prompt_secs, tokens_per_second
+                );
+                Some(serde_json::json!({
+                    "tokens": stats.n_prompt,
+                    "seconds": stats.prompt_secs,
+                    "wall_seconds": wall_seconds,
+                    "tokens_per_second": tokens_per_second,
+                    "scored": false,
+                }))
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                // print-ok: immediate warmup failure feedback before continuing the suite.
+                eprintln!("Prefill warmup failed; continuing with scored cases: {error}");
+                failures.push(SuiteFailure {
+                    stage: "prefill_warmup",
+                    parallel: None,
+                    repetition: None,
+                    error,
+                });
+                None
+            }
+        };
+    if let Err(error) = engine.clear_benchmark_slots() {
+        let error = format!("{error:#}");
+        // print-ok: immediate benchmark reset failure, also retained in the final result.
+        eprintln!("Clearing the Prefill warmup slot failed; continuing: {error}");
+        failures.push(SuiteFailure {
+            stage: "prefill_warmup_reset",
+            parallel: None,
+            repetition: None,
+            error,
+        });
+    }
+    let mut contexts = Vec::with_capacity(suite.context_tokens().len());
+    for &context_tokens in suite.context_tokens() {
+        contexts.push(run_suite_context(&engine, suite, context_tokens, parallel));
+    }
+    if let Err(error) = watch.check() {
+        let error = format!("{error:#}");
+        // print-ok: benchmark integrity failure, also retained in the final result.
+        eprintln!("Weight integrity check failed after the benchmark: {error}");
+        failures.push(SuiteFailure {
+            stage: "weight_integrity",
+            parallel: None,
+            repetition: None,
+            error,
+        });
+    }
+
+    let vram_after = engine.vram_info();
+    let process_resident = infr_core::hostmem::process_resident_bytes();
+    let ram_available_after = infr_core::hostmem::available_bytes();
+    // print-ok: final table remains visible after the process exits.
+    println!("\n结果 / Results");
+    // print-ok: define token sections without changing the existing result table layout.
+    println!(
+        "Decode: First 341 | Middle 341 | Last 342 tokens/lane; 512 warmup tokens/lane excluded."
+    );
+    // print-ok: benchmark result table border.
+    println!("+----------+------------+----------+----------+----------+----------+");
+    // print-ok: benchmark result table heading.
+    println!("| Context  | Workload   | First    | Middle   | Last     | Overall  |");
+    // print-ok: benchmark result table border.
+    println!("+----------+------------+----------+----------+----------+----------+");
+    for context in &contexts {
+        let context_label = if context.requested_context_tokens % 1024 == 0 {
+            format!("{}K", context.requested_context_tokens / 1024)
+        } else {
+            context.requested_context_tokens.to_string()
+        };
+        if let Some(prefill) = &context.prefill {
+            // print-ok: final Prefill benchmark table row.
+            println!(
+                "| {context_label:<8} | {:<10} | {:>8} | {:>8} | {:>8} | {:>8.1} |",
+                "Prefill", "-", "-", "-", prefill.tokens_per_second,
+            );
+        }
+        for case in &context.decode {
+            // print-ok: final Decode benchmark table row.
+            println!(
+                "| {context_label:<8} | {:<10} | {:>8.1} | {:>8.1} | {:>8.1} | {:>8.1} |",
+                format!("Decode x{}", case.parallel),
+                case.section_mean_tokens_per_second[0],
+                case.section_mean_tokens_per_second[1],
+                case.section_mean_tokens_per_second[2],
+                case.overall_tokens_per_second,
+            );
+        }
+    }
+    // print-ok: benchmark result table border.
+    println!("+----------+------------+----------+----------+----------+----------+");
+    // print-ok: benchmark result units.
+    println!("All speeds are aggregate tok/s. / 速度均为聚合 tok/s。");
+    for context in &contexts {
+        for failure in &context.failures {
+            // print-ok: final benchmark failure summary requested by the user.
+            println!(
+                "失败 / FAILED context={} {}{}{}: {}",
+                context.requested_context_tokens,
+                failure.stage,
+                failure
+                    .parallel
+                    .map(|parallel| format!(" x{parallel}"))
+                    .unwrap_or_default(),
+                failure
+                    .repetition
+                    .map(|repetition| format!(" rep {repetition}"))
+                    .unwrap_or_default(),
+                failure.error
+            );
+        }
+    }
+    for failure in &failures {
+        // print-ok: final benchmark-wide failure summary.
+        println!("失败 / FAILED {}: {}", failure.stage, failure.error);
+    }
+    let mut model_report = benchmark_hardware::model(
+        engine.model().gguf(),
+        gguf.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model"),
+        model_bytes,
+    );
+    model_report["resident_weight_bytes"] = footprint.total().into();
+    model_report["dense_weight_bytes"] = footprint.dense.into();
+    model_report["expert_weight_bytes"] = footprint.expert.into();
+    let actual_configuration = engine.benchmark_configuration();
+    let result = SuiteResult {
+        schema_version: 1,
+        id: String::new(),
+        created_at_utc: chrono::Utc::now().to_rfc3339(),
+        engine_version: env!("CARGO_PKG_VERSION"),
+        engine_commit: option_env!("INFR_GIT_COMMIT"),
+        profile: suite.as_str(),
+        model: model_report,
+        hardware: {
+            let mut hardware = serde_json::json!({
+            "os": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "cpu": {
+                "name": benchmark_cpu_name(),
+                "logical_threads": std::thread::available_parallelism().ok().map(|value| value.get()),
+            },
+            "ram": {
+                "total_bytes": ram_total,
+                "available_before_bytes": ram_available_before,
+                "available_after_bytes": ram_available_after,
+                "process_resident_after_bytes": process_resident,
+                "memory_generation": serde_json::Value::Null,
+            },
+            "gpu": {
+                "name": device.name,
+                "vendor_id": device.vendor_id,
+                "device_id": device.device_id,
+                "vulkan_index": device.index,
+                "type": device.device_type,
+                "integrated": device.integrated,
+                "vram_total_bytes": device.vram_total_bytes,
+                "vram_available_before_bytes": vram_available_before,
+                "vram_available_after_bytes": vram_after.available,
+                "vram_used_delta_bytes": vram_available_before.saturating_sub(vram_after.available),
+                "vram_available_is_live_before": device.vram_live,
+                "vram_available_is_live_after": vram_after.live,
+                "unified_memory": vram_after.uma,
+                "pcie_generation": serde_json::Value::Null,
+                "pcie_width": serde_json::Value::Null,
+            },
+            });
+            benchmark_hardware::merge(&mut hardware, &collected_hardware);
+            hardware["collection"] = collected_hardware["collection"].clone();
+            hardware
+        },
+        configuration: {
+            let mut configuration = serde_json::json!({
+            "max_parallel": parallel,
+            "per_slot_context_limit": engine.max_ctx(),
+            "requested_context_tokens": suite.context_tokens(),
+            "prefill_warmup_tokens": suite.prefill_warmup_tokens(),
+            "decode_measurement": "tokens",
+            "decode_tokens_per_rep": suite.decode_tokens(),
+            "decode_warmup_tokens_per_rep": suite.decode_warmup_tokens(),
+            "decode_repetitions": suite.decode_reps(),
+            "decode_section_tokens": [341, 341, 342],
+            "shared_prefill": true,
+            "real_context": true,
+            "synthetic_depth": false,
+            "auto_profile": format!("{:?}", cfg.device.auto_profile),
+            "configured_device": cfg.device.dev.as_deref(),
+            "configured_ubatch": cfg.device.ubatch,
+            "configured_threads": cfg.device.threads,
+            "host_dma": cfg.paging.host_dma,
+            "submit_dispatches": cfg.device.submit_dispatches,
+            "sampling": {
+                "temperature": cfg.sampling.temp,
+                "top_k": cfg.sampling.top_k,
+                "top_p": cfg.sampling.top_p,
+                "seed": cfg.sampling.seed,
+                "ignore_eos": cfg.sampling.ignore_eos,
+            },
+            "mtp": false,
+            });
+            for (key, value) in benchmark_hardware::configured(&cfg, "Vulkan")
+                .as_object()
+                .expect("configuration object")
+            {
+                configuration[key] = value.clone();
+            }
+            for (key, value) in actual_configuration
+                .as_object()
+                .expect("actual configuration object")
+            {
+                configuration[key] = value.clone();
+            }
+            configuration
+        },
+        estimate,
+        startup: serde_json::json!({
+            "seconds": startup_seconds,
+            "model_startup_effective_gib_per_second": model_bytes as f64 / (1u64 << 30) as f64 / startup_seconds.max(1e-9),
+            "prefill_warmup": prefill_warmup,
+        }),
+        contexts,
+        failures,
+    };
+    let root = result_dir.unwrap_or_else(|| Path::new("benchmark-database"));
+    let result_path = write_suite_result(root, result)?;
+    // print-ok: CLI benchmark export location.
+    println!("Benchmark submission: {}", result_path.display());
+    // print-ok: machine-readable benchmark export path for launchers.
+    println!("MOE4ALL_SUBMISSION_PATH={}", result_path.display());
+    print_benchmark_ai_guidance();
+    Ok(())
+}
+
+fn cmd_bench_estimate_matrix(model: &str, ngl: usize, cfg: &Arc<Config>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ngl != 0,
+        "automatic benchmark estimates currently require a Vulkan GPU"
+    );
+    anyhow::ensure!(
+        matches!(selected_backend(cfg)?, Backend::Vulkan(_)),
+        "automatic benchmark estimates currently require a Vulkan GPU"
+    );
+    let (gguf, _) = resolve(model, cfg)?;
+    let model_bytes = model_storage_bytes(&gguf);
+    let device = selected_benchmark_device(cfg)?;
+    let ram_total = infr_core::hostmem::total_bytes().unwrap_or(0);
+    let ram_available = infr_core::hostmem::available_bytes();
+    let architecture = infr_llama::arch::arch_of(&gguf);
+    let mut minutes = Vec::with_capacity(12);
+    for suite in [BenchSuite::Quick, BenchSuite::Standard, BenchSuite::Full] {
+        for parallel in 1..=4 {
+            minutes.push(
+                suite_estimate(
+                    suite,
+                    parallel,
+                    model_bytes,
+                    architecture.as_deref(),
+                    ram_total,
+                    ram_available,
+                    &device,
+                    cfg,
+                )
+                .display_minutes,
+            );
+        }
+    }
+    // print-ok: machine-readable benchmark estimate menu for launchers.
+    println!(
+        "BENCH_ESTIMATE_MENU_V1|{}",
+        minutes
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_bench(
     model: &str,
@@ -2713,6 +4936,80 @@ fn cmd_bench(
     if synthetic_depth.is_some() && !matches!(backend, Backend::Vulkan(_)) {
         anyhow::bail!("--synthetic-depth currently supports the Vulkan benchmark path only");
     }
+    let selected_gpu = if matches!(backend, Backend::Vulkan(_)) {
+        Some(selected_benchmark_device(cfg)?)
+    } else {
+        None
+    };
+    let backend_name = match backend {
+        Backend::Cpu => "CPU",
+        Backend::Metal => "Metal",
+        Backend::Vulkan(_) => "Vulkan",
+    };
+    let collected = benchmark_hardware::collect(
+        &gguf,
+        backend_name,
+        selected_gpu
+            .as_ref()
+            .map(|gpu| benchmark_hardware::GpuIdentity {
+                name: &gpu.name,
+                pci_address: gpu.pci_address.as_deref(),
+                vendor_id: gpu.vendor_id,
+                device_id: gpu.device_id,
+                vulkan_index: gpu.index,
+            }),
+    );
+    let gpu = selected_gpu.as_ref().map_or_else(
+        || serde_json::json!({"name": serde_json::Value::Null}),
+        |gpu| {
+            serde_json::json!({
+                "name": gpu.name,
+                "vendor_id": gpu.vendor_id,
+                "device_id": gpu.device_id,
+                "vulkan_index": gpu.index,
+                "type": gpu.device_type,
+                "integrated": gpu.integrated,
+                "vram_total_bytes": gpu.vram_total_bytes,
+                "vram_available_before_bytes": gpu.vram_available_bytes,
+                "vram_available_is_live_before": gpu.vram_live,
+            })
+        },
+    );
+    let mut hardware = serde_json::json!({
+        "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
+        "cpu": {"name": benchmark_cpu_name(), "logical_threads": std::thread::available_parallelism().ok().map(|n| n.get())},
+        "ram": {
+            "total_bytes": infr_core::hostmem::total_bytes(),
+            "available_before_bytes": infr_core::hostmem::available_bytes(),
+            "process_resident_before_bytes": infr_core::hostmem::process_resident_bytes(),
+        },
+        "gpu": gpu,
+    });
+    benchmark_hardware::merge(&mut hardware, &collected);
+    hardware["collection"] = collected["collection"].clone();
+    let mut metadata = serde_json::json!({
+        "engine_version": env!("CARGO_PKG_VERSION"), "engine_commit": option_env!("INFR_GIT_COMMIT"),
+        "hardware": hardware,
+        "configuration": benchmark_hardware::configured(cfg, backend_name),
+    });
+    metadata["configuration"]["benchmark_kind"] = if pg.is_some() {
+        "mixed"
+    } else if n_gen > 0 {
+        "decode"
+    } else {
+        "prefill"
+    }
+    .into();
+    metadata["configuration"]["prompt_tokens"] = pg.map_or(n_prompt, |(p, _)| p).into();
+    metadata["configuration"]["decode_tokens"] = pg.map_or(n_gen, |(_, g)| g).into();
+    metadata["configuration"]["depth_tokens"] = synthetic_depth.unwrap_or(depth).into();
+    metadata["configuration"]["depth_mode"] = if synthetic_depth.is_some() {
+        "synthetic"
+    } else {
+        "real"
+    }
+    .into();
+    metadata["configuration"]["repetitions"] = reps.into();
     // diffusion-gemma (Phase 4/D, docs/diffusion-gemma.md): llama-bench has no diffusion mode, so
     // `infr bench` measures infr's OWN decode shape (block prefill + canvas denoise, see
     // `cmd_bench_diffusion_gemma`'s doc) instead of routing through the AR pp/tg arms below.
@@ -2731,6 +5028,7 @@ fn cmd_bench(
             metal,
             json,
             cfg,
+            &mut metadata,
         );
     }
     // qwen35 (Qwen3.5) benches through the STANDARD arms below (`cmd_bench_cpu` / the seam's
@@ -2751,6 +5049,7 @@ fn cmd_bench(
             reps,
             json,
             cfg,
+            &mut metadata,
         );
     }
     // Metal (set by `--dev metal` or `INFR_DEV=metal`): bench the dense forward on the Metal backend
@@ -2767,12 +5066,18 @@ fn cmd_bench(
             reps,
             json,
             cfg,
+            &mut metadata,
         );
     }
     // `--dev VulkanN` is `device.dev` on this `cfg`, which the seam hands to
     // `VulkanBackend::new_with` when it picks the physical device; the prefill chunk
     // (`-u`/`device.ubatch`) rides the same config. Nothing to set here — straight to the seam.
     let model = infr_llama::SeamModel::load_with(&gguf, tok.as_deref(), cfg.clone())?;
+    metadata["model"] = benchmark_hardware::model(
+        model.gguf(),
+        gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
+        model_storage_bytes(&gguf),
+    );
     let (samples, placement) =
         model.bench_vulkan(n_prompt, n_gen, depth, synthetic_depth, pg, reps)?;
     let reported_depth = synthetic_depth.unwrap_or(depth);
@@ -2812,6 +5117,7 @@ fn cmd_bench(
         json,
         mtp.as_ref(),
         Some(&placement),
+        Some(&metadata),
     );
     Ok(())
 }
@@ -2908,16 +5214,22 @@ fn print_bench_avg_mtp(
     json: bool,
     mtp: Option<&MtpBenchStats>,
     placement: Option<&infr_llama::BenchPlacement>,
+    metadata: Option<&serde_json::Value>,
 ) {
     let Some(m) = mtp else {
-        print_bench_avg(samples, label, depth, suffix, reps, json, placement);
+        print_bench_avg(
+            samples, label, depth, suffix, reps, json, placement, metadata,
+        );
         return;
     };
     let avg = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
     let ratio = m.ts / avg.max(1e-9);
     if json {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("{}", bench_json_line(samples, Some(m), placement));
+        println!(
+            "{}",
+            bench_json_with_metadata(samples, Some(m), placement, metadata)
+        );
         return;
     }
     let d = if depth > 0 {
@@ -2932,6 +5244,14 @@ fn print_bench_avg_mtp(
         spread_note(samples, avg),
         placement_note(placement),
     );
+    if metadata.is_some() {
+        preserve_human_benchmark_result(&bench_json_with_metadata(
+            samples,
+            Some(m),
+            placement,
+            metadata,
+        ));
+    }
 }
 
 /// `infr bench --json`'s one output line, as a string — the SINGLE place the machine-readable
@@ -2972,6 +5292,32 @@ fn bench_json_line(
     format!(
         "[{{\"avg_ts\": {avg:.2}{mtp_fields}, \"reps_ts\": [{}]{place}}}]",
         reps_ts.join(", ")
+    )
+}
+
+fn bench_json_with_metadata(
+    samples: &[f64],
+    mtp: Option<&MtpBenchStats>,
+    placement: Option<&infr_llama::BenchPlacement>,
+    metadata: Option<&serde_json::Value>,
+) -> String {
+    let line = bench_json_line(samples, mtp, placement);
+    let Some(metadata) = metadata else {
+        return line;
+    };
+    let mut metadata = metadata.clone();
+    if let Some(p) = placement {
+        metadata["configuration"]["actual_ubatch"] = p.ubatch.into();
+        metadata["configuration"]["kv_layout"] = p.kv_layout.into();
+        metadata["configuration"]["submit_dispatches"] = p.submit_cap.into();
+        if matches!(p.kv_layout, "f16" | "q8_0") {
+            metadata["configuration"]["kv_type_k"] = p.kv_layout.into();
+            metadata["configuration"]["kv_type_v"] = p.kv_layout.into();
+        }
+    }
+    format!(
+        "{}, \"benchmark_metadata\": {metadata}}}]",
+        line.strip_suffix("}]").expect("bench array")
     )
 }
 
@@ -3022,6 +5368,7 @@ fn placement_note(p: Option<&infr_llama::BenchPlacement>) -> String {
 /// run settled on. The JSON keeps `avg_ts` as its first key and only ADDS fields, so
 /// `llama-bench -o json` consumers (including this CLI's own `ModelBench::infr_json`) are
 /// unaffected.
+#[allow(clippy::too_many_arguments)]
 fn print_bench_avg(
     samples: &[f64],
     label: &str,
@@ -3030,11 +5377,15 @@ fn print_bench_avg(
     reps: usize,
     json: bool,
     placement: Option<&infr_llama::BenchPlacement>,
+    metadata: Option<&serde_json::Value>,
 ) {
     let avg = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
     if json {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("{}", bench_json_line(samples, None, placement));
+        println!(
+            "{}",
+            bench_json_with_metadata(samples, None, placement, metadata)
+        );
     } else {
         let d = if depth > 0 {
             format!(" @ d{depth}")
@@ -3047,6 +5398,11 @@ fn print_bench_avg(
             spread_note(samples, avg),
             placement_note(placement),
         );
+        if metadata.is_some() {
+            preserve_human_benchmark_result(&bench_json_with_metadata(
+                samples, None, placement, metadata,
+            ));
+        }
     }
 }
 
@@ -3111,22 +5467,33 @@ fn cmd_bench_metal(
     reps: usize,
     json: bool,
     cfg: &Arc<Config>,
+    metadata: &mut serde_json::Value,
 ) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (gguf, tok, n_prompt, n_gen, depth, pg, reps, json, cfg);
+        let _ = (
+            gguf, tok, n_prompt, n_gen, depth, pg, reps, json, cfg, metadata,
+        );
         anyhow::bail!("metal bench requires macOS");
     }
     #[cfg(target_os = "macos")]
     {
         let watch = infr_llama::WeightWatch::open(gguf)?;
         let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
+        metadata["model"] = benchmark_hardware::model(
+            model.gguf(),
+            gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
+            model_storage_bytes(gguf),
+        );
         let shape = metal_bench_shape(n_prompt, n_gen, depth, pg);
         // ONE session for warmup + every rep: backend, uploaded weights, compiled pipelines and
         // the dequant/repack weight caches persist (each rep still measures a full prefill —
         // the depth warm resets the materialized tokens). A fresh backend per rep re-paid those
         // one-time costs inside the measurement.
         let mut sess = model.metal_session(shape.max_ctx)?;
+        let caps = sess.benchmark_capabilities();
+        metadata["hardware"]["gpu"]["name"] = caps.name.into();
+        metadata["hardware"]["gpu"]["unified_memory"] = caps.unified_memory.into();
         // One untimed warmup: build the weight caches and compile pipelines.
         let _ = model.bench_metal(&mut sess, 8, 2, true, false);
         let mut samples = Vec::with_capacity(reps);
@@ -3175,6 +5542,10 @@ fn cmd_bench_metal(
         // Numbers measured against a mapping whose file moved under it are not numbers. Checked
         // before REPORTING rather than before running, so the whole timed window is covered.
         watch.check()?;
+        if let Some((k, v)) = sess.benchmark_kv_formats() {
+            metadata["configuration"]["kv_type_k"] = format!("{k:?}").to_ascii_lowercase().into();
+            metadata["configuration"]["kv_type_v"] = format!("{v:?}").to_ascii_lowercase().into();
+        }
         print_bench_avg_mtp(
             &samples,
             &label,
@@ -3184,6 +5555,7 @@ fn cmd_bench_metal(
             json,
             mtp.as_ref(),
             None, // Metal has no Vulkan placement ladder / submit splitter to report.
+            Some(metadata),
         );
         Ok(())
     }
@@ -3202,6 +5574,7 @@ fn cmd_bench_cpu(
     reps: usize,
     json: bool,
     cfg: &Arc<Config>,
+    metadata: &mut serde_json::Value,
 ) -> anyhow::Result<()> {
     let watch = infr_llama::WeightWatch::open(gguf)?;
     let model = infr_llama::SeamModel::load_with(gguf, tok, cfg.clone())?;
@@ -3232,7 +5605,21 @@ fn cmd_bench_cpu(
     // Numbers measured against a mapping whose file moved under it are not numbers. Checked
     // before REPORTING rather than before running, so the whole timed window is covered.
     watch.check()?;
-    print_bench_avg(&samples, &label, depth, " [cpu]", reps, json, None);
+    metadata["model"] = benchmark_hardware::model(
+        model.gguf(),
+        gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
+        model_storage_bytes(gguf),
+    );
+    print_bench_avg(
+        &samples,
+        &label,
+        depth,
+        " [cpu]",
+        reps,
+        json,
+        None,
+        Some(metadata),
+    );
     Ok(())
 }
 
@@ -3483,6 +5870,7 @@ fn cmd_bench_diffusion_gemma(
     metal: bool,
     json: bool,
     cfg: &Arc<Config>,
+    metadata: &mut serde_json::Value,
 ) -> anyhow::Result<()> {
     if pg.is_some() {
         anyhow::bail!(
@@ -3507,7 +5895,10 @@ fn cmd_bench_diffusion_gemma(
     if json {
         let a = if n_gen > 0 { r.gen_ts } else { r.pp_ts };
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
-        println!("[{{\"avg_ts\": {a:.2}}}]");
+        println!(
+            "{}",
+            bench_json_with_metadata(&[a], None, None, Some(metadata))
+        );
     } else if n_gen > 0 {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
         println!(
@@ -3517,6 +5908,15 @@ fn cmd_bench_diffusion_gemma(
     } else {
         // print-ok: program OUTPUT — an `infr bench` result line (`--json` shape included).
         println!("pp{}: {:.1} t/s{tag}  ({reps} reps)", r.last_np, r.pp_ts);
+    }
+    if !json {
+        let speed = if n_gen > 0 { r.gen_ts } else { r.pp_ts };
+        preserve_human_benchmark_result(&bench_json_with_metadata(
+            &[speed],
+            None,
+            None,
+            Some(metadata),
+        ));
     }
     Ok(())
 }
@@ -4442,8 +6842,9 @@ fn cmd_compare(
 }
 
 /// Architecture-family recommended sampling `(temp, top_k, top_p)` — the published per-family
-/// defaults (`top_k = 0` = keep-all, i.e. top_k disabled). Qwen3.8 publishes distinct thinking and
-/// non-thinking profiles; older Qwen families retain their established thinking recommendation.
+/// defaults (`top_k = 0` = keep-all, i.e. top_k disabled). Qwen3.6 and Qwen3.8 publish distinct
+/// thinking and non-thinking profiles; older Qwen families retain their established thinking
+/// recommendation.
 /// An unknown arch falls back to the neutral chat default the whole engine used before this table
 /// existed.
 fn arch_sampling(arch: &str, no_think: bool) -> (f32, usize, f32) {
@@ -4453,8 +6854,11 @@ fn arch_sampling(arch: &str, no_think: bool) -> (f32, usize, f32) {
         // values; the model card separately specifies the non-thinking values.
         QWEN4EXP if no_think => (0.7, 20, 0.8),
         QWEN4EXP => (1.0, 20, 0.95),
-        // Qwen3.x thinking rec (Qwen team): temp 0.6 / top_k 20 / top_p 0.95.
-        QWEN3 | QWEN3_MOE | QWEN35 | QWEN35_MOE => (0.6, 20, 0.95),
+        // Qwen3.6 publishes the same thinking/non-thinking temperature profiles as Qwen3.8.
+        QWEN35 | QWEN35_MOE if no_think => (0.7, 20, 0.8),
+        QWEN35 | QWEN35_MOE => (1.0, 20, 0.95),
+        // Older Qwen3 thinking rec: temp 0.6 / top_k 20 / top_p 0.95.
+        QWEN3 | QWEN3_MOE => (0.6, 20, 0.95),
         // Qwen2/2.5 rec: a touch hotter, tighter nucleus.
         QWEN2 => (0.7, 20, 0.8),
         // Gemma (Google): higher temp, wide top_k.
@@ -4471,6 +6875,30 @@ fn arch_sampling(arch: &str, no_think: bool) -> (f32, usize, f32) {
         BAILINGMOE3 => (1.0, 20, 0.95),
         _ => (0.6, 20, 0.95),
     }
+}
+
+/// Qwen3.6's published general-thinking and non-thinking profiles both use a 1.5 presence
+/// penalty. Keep this API default model-scoped: an omitted request field gets the recommendation,
+/// while an explicit zero remains a supported performance-first override.
+fn default_presence_penalty_for_arch(arch: Option<&str>) -> f32 {
+    use infr_llama::arch::{QWEN35, QWEN35_MOE};
+    match arch {
+        Some(QWEN35) | Some(QWEN35_MOE) => 1.5,
+        _ => 0.0,
+    }
+}
+
+fn model_default_presence_penalty(gguf: &std::path::Path) -> f32 {
+    let arch = infr_llama::arch::arch_of(gguf);
+    let penalty = default_presence_penalty_for_arch(arch.as_deref());
+    if penalty != 0.0 {
+        tracing::info!(
+            architecture = arch.as_deref().unwrap_or("unknown"),
+            presence_penalty = penalty,
+            "using model-recommended presence penalty when the API request omits it; an explicit value overrides"
+        );
+    }
+    penalty
 }
 
 /// Per-field sampling override from a `generation_config.json` sitting BESIDE the model (the HF
@@ -4581,7 +7009,9 @@ fn apply_model_sampling_defaults(
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_serve(
-    model: &str,
+    model: Option<&str>,
+    transcription: &transcription::ServeOptions,
+    speech: &speech::ServeOptions,
     mmproj: Option<&Path>,
     embedding_model: Option<&str>,
     embedding_idle_timeout: u64,
@@ -4591,13 +7021,41 @@ fn cmd_serve(
     cfg: &Arc<Config>,
     specified: &PartialConfig,
 ) -> anyhow::Result<()> {
+    speech.validate()?;
+    validate_serve_modules(
+        model,
+        embedding_model,
+        transcription,
+        mmproj,
+        embedding_runner,
+        speech.speech_model.is_some(),
+    )?;
+    let sockaddr: std::net::SocketAddr = addr.parse().context("invalid --addr")?;
+    let audio = transcription.load(cfg)?;
+    let Some(model) = model else {
+        // Return before any LLM resolution, warmup, KV sizing or pager/arena construction.
+        let mut state = infr_server::AppState::empty(cfg.clone());
+        if let Some(model) = embedding_model {
+            let parallel = parallel.unwrap_or(1).max(1);
+            let (id, embedding) = load_embedding_generator(
+                model,
+                embedding_runner,
+                parallel,
+                embedding_idle_timeout,
+                cfg,
+            )?;
+            state = state.with_embedding(embedding, id, parallel);
+        }
+        let state = speech.attach(transcription.attach(state, audio), cfg)?;
+        diagnostics::mark_runtime();
+        return tokio::runtime::Runtime::new()?.block_on(infr_server::serve_state(state, sockaddr));
+    };
     let (gguf, tok) = resolve(model, cfg)?;
     let model_id = gguf
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("model")
         .to_string();
-    let sockaddr: std::net::SocketAddr = addr.parse().context("invalid --addr")?;
     // `--parallel` was EXPLICITLY set iff `Some`; the concurrent-path slot count defaults to 1, so
     // an unflagged `infr serve` hands one request the whole context window rather than a quarter of
     // it. Raising it is the user's call, and `--ctx` still pins the per-slot window either way.
@@ -4620,7 +7078,7 @@ fn cmd_serve(
         anyhow::bail!("Qwen3.8 concurrent MTP currently supports at most two slots");
     }
     if mmproj.is_some() && !is_vulkan {
-        anyhow::bail!("--mmproj currently requires the Vulkan qwen4exp serve path");
+        anyhow::bail!("--mmproj currently requires the Vulkan seam serve path");
     }
     if let Some(path) = mmproj {
         if !path.is_file() {
@@ -4637,7 +7095,9 @@ fn cmd_serve(
         None
     } else {
         embedding_model
-            .map(|model| load_embedding_generator(model, embedding_runner, 1, cfg))
+            .map(|model| {
+                load_embedding_generator(model, embedding_runner, 1, embedding_idle_timeout, cfg)
+            })
             .transpose()?
     };
 
@@ -4673,7 +7133,13 @@ fn cmd_serve(
                 let compatibility_runner =
                     embedding_runner.or(cfg.serve.embedding_runner.as_deref());
                 if compatibility_runner.is_some() {
-                    load_embedding_generator(model, embedding_runner, 1, cfg)
+                    load_embedding_generator(
+                        model,
+                        embedding_runner,
+                        1,
+                        embedding_idle_timeout,
+                        cfg,
+                    )
                 } else {
                     let backend = engine.fork_embedding_backend()?;
                     load_native_embedding_generator_on(model, cfg, backend, embedding_idle_timeout)
@@ -4704,31 +7170,19 @@ fn cmd_serve(
         let generator: std::sync::Arc<dyn infr_server::ChatGenerator> =
             std::sync::Arc::new(ParallelGenerator::new(&gguf, engine, vision, cfg.clone())?);
         let rt = tokio::runtime::Runtime::new()?;
+        diagnostics::mark_runtime();
         // print-ok: program OUTPUT — the serve/multi startup banner and routing listing.
         println!(
             "infr serve: {model_id} on http://{sockaddr}  (OpenAI /v1, {n_slots} slot{} x {max_ctx} ctx{})",
             if n_slots == 1 { "" } else { "s" },
             if mmproj.is_some() { ", vision" } else { "" },
         );
-        return match embedding {
-            Some((embedding_id, embedding)) => rt.block_on(infr_server::serve_with_embedding(
-                generator,
-                model_id,
-                n_slots,
-                embedding,
-                embedding_id,
-                1,
-                sockaddr,
-                cfg.clone(),
-            )),
-            None => rt.block_on(infr_server::serve(
-                generator,
-                model_id,
-                sockaddr,
-                n_slots,
-                cfg.clone(),
-            )),
-        };
+        let mut state = infr_server::AppState::new(generator, model_id, n_slots, cfg.clone());
+        if let Some((embedding_id, embedding)) = embedding {
+            state = state.with_embedding(embedding, embedding_id, 1);
+        }
+        let state = speech.attach(transcription.attach(state, audio), cfg)?;
+        return rt.block_on(infr_server::serve_state(state, sockaddr));
     }
 
     // ── the SERIALISED path: CPU / Metal / diffusion-gemma ────────────────────────────
@@ -4763,34 +7217,49 @@ fn cmd_serve(
         let generator: std::sync::Arc<dyn infr_server::ChatGenerator> =
             std::sync::Arc::new(SeamGenerator::new(&gguf, m, cfg.clone())?);
         let rt = tokio::runtime::Runtime::new()?;
+        diagnostics::mark_runtime();
         // print-ok: program OUTPUT — the serve/multi startup banner and routing listing.
         println!("infr serve: {model_id} on http://{sockaddr}  (OpenAI /v1, agnostic seam)");
-        match embedding {
-            Some((embedding_id, embedding)) => rt.block_on(infr_server::serve_with_embedding(
-                generator,
-                model_id,
-                1,
-                embedding,
-                embedding_id,
-                1,
-                sockaddr,
-                cfg.clone(),
-            )),
-            None => rt.block_on(infr_server::serve(
-                generator,
-                model_id,
-                sockaddr,
-                1,
-                cfg.clone(),
-            )),
+        let mut state = infr_server::AppState::new(generator, model_id, 1, cfg.clone());
+        if let Some((embedding_id, embedding)) = embedding {
+            state = state.with_embedding(embedding, embedding_id, 1);
         }
+        let state = speech.attach(transcription.attach(state, audio), cfg)?;
+        rt.block_on(infr_server::serve_state(state, sockaddr))
     }
+}
+
+fn validate_serve_modules(
+    model: Option<&str>,
+    embedding_model: Option<&str>,
+    transcription: &transcription::ServeOptions,
+    mmproj: Option<&Path>,
+    embedding_runner: Option<&Path>,
+    speech_enabled: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        model.is_some()
+            || embedding_model.is_some()
+            || transcription.transcription_model.is_some()
+            || speech_enabled,
+        "serve requires a chat model, --embedding-model, --transcription-model or --speech-model"
+    );
+    anyhow::ensure!(
+        mmproj.is_none() || model.is_some(),
+        "--mmproj requires a chat model"
+    );
+    anyhow::ensure!(
+        embedding_runner.is_none() || embedding_model.is_some(),
+        "--embedding-runner requires --embedding-model"
+    );
+    Ok(())
 }
 
 fn load_embedding_generator(
     model: &str,
     runner: Option<&Path>,
     parallel: usize,
+    idle_timeout_secs: u64,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<(String, Arc<dyn infr_server::EmbeddingGenerator>)> {
     let (gguf, _) = resolve(model, cfg)?;
@@ -4822,12 +7291,19 @@ fn load_embedding_generator(
             (Some(_), Backend::Metal) => anyhow::bail!(
                 "llama.cpp embedding compatibility mode supports --dev cpu and Vulkan only"
             ),
-            (None, Backend::Cpu) => Box::new(infr_embedding::NativeEmbeddingEngine::load_cpu(
-                &gguf,
-                cfg.clone(),
-            )?),
+            (None, Backend::Cpu) => {
+                Box::new(infr_embedding::NativeEmbeddingEngine::load_cpu_with_idle(
+                    &gguf,
+                    cfg.clone(),
+                    std::time::Duration::from_secs(idle_timeout_secs),
+                )?)
+            }
             (None, Backend::Vulkan(_)) => Box::new(
-                infr_embedding::NativeEmbeddingEngine::load_vulkan(&gguf, cfg.clone())?,
+                infr_embedding::NativeEmbeddingEngine::load_vulkan_with_idle(
+                    &gguf,
+                    cfg.clone(),
+                    std::time::Duration::from_secs(idle_timeout_secs),
+                )?,
             ),
             (None, Backend::Metal) => anyhow::bail!(
             "native embedding currently supports --dev cpu and Vulkan; Metal is not implemented"
@@ -4876,12 +7352,14 @@ fn load_native_embedding_generator_on(
 fn cmd_serve_embedding(
     model: &str,
     runner: Option<&Path>,
+    idle_timeout_secs: u64,
     addr: &str,
     parallel: usize,
     cfg: &Arc<Config>,
 ) -> anyhow::Result<()> {
     let sockaddr: std::net::SocketAddr = addr.parse().context("invalid --addr")?;
-    let (model_id, generator) = load_embedding_generator(model, runner, parallel, cfg)?;
+    let (model_id, generator) =
+        load_embedding_generator(model, runner, parallel, idle_timeout_secs, cfg)?;
     let parallel = parallel.max(1);
     // print-ok: serve-embedding endpoint banner is stable CLI output.
     println!("infr serve-embedding: {model_id} on http://{sockaddr}  (OpenAI /v1/embeddings)");
@@ -5033,6 +7511,8 @@ fn cmd_multi(
         entries.push((model_id, generator, n_slots));
     }
 
+    diagnostics::mark_runtime();
+
     // Print the model → device routing so the demo shows exactly which model landed on which GPU.
     // print-ok: program OUTPUT — the serve/multi startup banner and routing listing.
     println!(
@@ -5052,10 +7532,58 @@ fn cmd_multi(
     rt.block_on(infr_server::serve_multi(entries, sockaddr, hosted_cfg))
 }
 
+// Keep test-only modules after production items: the logging-policy source audit
+// scans the production prefix up to the first #[cfg(test)] module.
+#[cfg(test)]
+mod module_composition_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use infr_llama::arch::*;
+
+    #[test]
+    fn diagnostic_arguments_redact_prompts_and_secrets_but_keep_benchmark_shape() {
+        let arguments = [
+            "run",
+            "D:\\models\\model.gguf",
+            "private one-shot message",
+            "--set",
+            "serve.api_key=secret",
+            "--n-prompt=6000",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            sanitize_launch_arguments(
+                arguments,
+                Some("D:\\models\\model.gguf"),
+                Some("private one-shot message")
+            ),
+            [
+                "run",
+                "model.gguf",
+                "<redacted-message>",
+                "--set",
+                "<redacted-setting>",
+                "--n-prompt=6000",
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnostic_model_paths_are_redacted_independently_of_host_platform() {
+        for model in [
+            "D:\\models\\model.gguf",
+            "/home/private/models/model.gguf",
+            "D:\\models/mixed\\model.gguf",
+            "\\\\private-server\\models\\model.gguf",
+        ] {
+            assert_eq!(
+                sanitize_launch_arguments([model.to_string()], Some(model), None),
+                ["model.gguf"],
+            );
+        }
+    }
 
     /// A synthetic `INFR_*` environment, driven through the config env layer's INJECTED reader.
     ///
@@ -5411,6 +7939,219 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires MOE4ALL_BENCH_TEST_MODEL and an idle default Vulkan GPU"]
+    fn benchmark_prefill_warmup_comparison_probe() {
+        use std::time::Instant;
+
+        let path = PathBuf::from(std::env::var("MOE4ALL_BENCH_TEST_MODEL").unwrap());
+        let output = PathBuf::from(std::env::var("MOE4ALL_BENCH_RESEARCH_OUTPUT").unwrap());
+        let root = PathBuf::from(std::env::var("MOE4ALL_WORK_ROOT").unwrap());
+        assert!(output.is_absolute() && output.starts_with(root.join("results")));
+        let warmup_tokens: usize = std::env::var("MOE4ALL_BENCH_PREFILL_WARMUP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!([256, 6144].contains(&warmup_tokens));
+        let settings = [
+            "device.auto_profile=aggressive",
+            "kv.type_k=q8_0",
+            "kv.type_v=q8_0",
+            "kernels.vulkan.cpu_miss_threads=0",
+            "spec.mtp=false",
+        ];
+        let mut cfg = resolve_cfg(&[], cli_flag_layer(&bench_cmd()).unwrap(), &settings);
+        infr_core::hostmem::freeze_automatic_ram_budget(&mut cfg);
+        publish_thread_count(&cfg);
+        let resolved_ram_budget = format!("{:?}", cfg.device.ram_budget);
+        let device = selected_benchmark_device(&cfg).unwrap();
+        assert!(
+            device.name.contains("7900 XTX"),
+            "unexpected GPU: {}",
+            device.name
+        );
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_writer(std::io::stderr)
+            .try_init();
+        let load_started = Instant::now();
+        let model = infr_llama::SeamModel::load_with(&path, None, Arc::new(cfg)).unwrap();
+        let engine = infr_llama::parallel::ParallelSeam::new(
+            model,
+            1,
+            Some(infr_core::SizeSpec::Bytes(40960)),
+        )
+        .unwrap();
+        let startup_seconds = load_started.elapsed().as_secs_f64();
+        let (warmup, _) = make_suite_warmup_prompt(engine.model(), warmup_tokens).unwrap();
+        let warmup_started = Instant::now();
+        let warmup_stats = engine.prepare_benchmark_slots(&warmup, None).unwrap();
+        let warmup_wall_seconds = warmup_started.elapsed().as_secs_f64();
+        engine.clear_benchmark_slots().unwrap();
+        let (background, prompts, _) = make_suite_shared_prompts(engine.model(), 6144, 1).unwrap();
+        let prefill_started = Instant::now();
+        let measured = engine
+            .prepare_benchmark_shared_slots(&background, &prompts, None)
+            .unwrap();
+        let setup_seconds = prefill_started.elapsed().as_secs_f64();
+        let evaluated = measured[0].n_prompt.saturating_sub(1);
+        let report = serde_json::json!({
+            "research_only":true,"model":path,"gpu":device.name,"settings":settings,
+            "resolved_ram_budget":resolved_ram_budget,"resident_slots":1,"max_ctx":engine.max_ctx(),
+            "startup_seconds":startup_seconds,"warmup_requested_tokens":warmup_tokens,
+            "warmup_evaluated_tokens":warmup_stats[0].n_prompt.saturating_sub(1),
+            "warmup_seconds":warmup_stats[0].prompt_secs,"warmup_wall_seconds":warmup_wall_seconds,
+            "scored_requested_tokens":6144,"scored_evaluated_tokens":evaluated,
+            "scored_seconds":measured[0].prompt_secs,
+            "scored_tokens_per_second":evaluated as f64 / measured[0].prompt_secs.max(1e-9),
+            "scored_setup_seconds":setup_seconds,
+            "gpu_memory":format!("{:?}",engine.vram_info()),
+        });
+        std::fs::write(&output, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        eprintln!("PREFILL_WARMUP_COMPARISON={report}");
+    }
+
+    #[test]
+    #[ignore = "requires MOE4ALL_BENCH_TEST_MODEL and an idle default Vulkan GPU"]
+    fn benchmark_reset_reclaims_dynamic_kv_and_can_reprefill() {
+        use infr_vulkan::unified::UnifiedVramClass;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_writer(std::io::stderr)
+            .try_init();
+        let path = PathBuf::from(std::env::var("MOE4ALL_BENCH_TEST_MODEL").unwrap());
+        let mut cfg = resolve_cfg(
+            &[],
+            cli_flag_layer(&bench_cmd()).unwrap(),
+            &[
+                "device.auto_profile=aggressive",
+                "kv.type_k=q8_0",
+                "kv.type_v=q8_0",
+                "kernels.vulkan.cpu_miss_threads=0",
+                "spec.mtp=false",
+            ],
+        );
+        infr_core::hostmem::freeze_automatic_ram_budget(&mut cfg);
+        publish_thread_count(&cfg);
+        assert!(selected_benchmark_device(&cfg)
+            .unwrap()
+            .name
+            .contains("7900 XTX"));
+        let model = infr_llama::SeamModel::load_with(&path, None, Arc::new(cfg)).unwrap();
+        let engine = infr_llama::parallel::ParallelSeam::new(
+            model,
+            3,
+            Some(infr_core::SizeSpec::Bytes(40960)),
+        )
+        .unwrap();
+        eprintln!("KV_RESET_STAGE=initial_base");
+        let (base, base_prompts, _) = make_suite_shared_prompts(engine.model(), 6144, 3).unwrap();
+        engine
+            .prepare_benchmark_shared_slots(&base, &base_prompts, None)
+            .unwrap();
+        engine.clear_benchmark_slots().unwrap();
+        let empty = engine.unified_vram_stats().unwrap();
+        let mut observations = Vec::new();
+        for tokens in [32769, 6144] {
+            eprintln!("KV_RESET_STAGE=prefill tokens={tokens}");
+            let (background, prompts, _) =
+                make_suite_shared_prompts(engine.model(), tokens, 3).unwrap();
+            engine
+                .prepare_benchmark_shared_slots(&background, &prompts, None)
+                .unwrap();
+            let populated = engine.unified_vram_stats().unwrap();
+            assert!(
+                populated.class_bytes(UnifiedVramClass::KvCache)
+                    >= empty.class_bytes(UnifiedVramClass::KvCache)
+            );
+            if tokens > 32768 {
+                assert!(
+                    populated.class_bytes(UnifiedVramClass::KvCache)
+                        > empty.class_bytes(UnifiedVramClass::KvCache)
+                );
+            }
+            for active in 1..=3 {
+                eprintln!("KV_RESET_STAGE=decode tokens={tokens} active={active}");
+                run_suite_decode_rep(&engine, &prompts[..active], 8, 16, active).unwrap();
+            }
+            engine.clear_benchmark_slots().unwrap();
+            eprintln!("KV_RESET_STAGE=cleared tokens={tokens}");
+            let released = engine.unified_vram_stats().unwrap();
+            assert_eq!(released.capacity_bytes, empty.capacity_bytes);
+            assert_eq!(
+                released.class_bytes(UnifiedVramClass::KvCache),
+                empty.class_bytes(UnifiedVramClass::KvCache)
+            );
+            observations.push(serde_json::json!({
+                "context_tokens":tokens,"kv_before":populated.class_bytes(UnifiedVramClass::KvCache),
+                "kv_after_reset":released.class_bytes(UnifiedVramClass::KvCache),
+            }));
+        }
+        let output = PathBuf::from(std::env::var("MOE4ALL_BENCH_RESEARCH_OUTPUT").unwrap());
+        let root = PathBuf::from(std::env::var("MOE4ALL_WORK_ROOT").unwrap());
+        assert!(output.is_absolute() && output.starts_with(root.join("results")));
+        std::fs::write(output, serde_json::to_vec_pretty(&observations).unwrap()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires MOE4ALL_BENCH_TEST_MODEL and an idle default Vulkan GPU"]
+    fn shared_benchmark_frontier_survives_concurrency_changes() {
+        let path =
+            PathBuf::from(std::env::var("MOE4ALL_BENCH_TEST_MODEL").expect("test model path"));
+        let cfg = Arc::new(resolve_cfg(
+            &[],
+            cli_flag_layer(&bench_cmd()).unwrap(),
+            &[
+                "device.auto_profile=aggressive",
+                "kv.type_k=q8_0",
+                "kv.type_v=q8_0",
+            ],
+        ));
+        let model = infr_llama::SeamModel::load_with(&path, None, cfg).unwrap();
+        let engine = infr_llama::parallel::ParallelSeam::new(
+            model,
+            4,
+            Some(infr_core::SizeSpec::Bytes(40960)),
+        )
+        .unwrap();
+        let (background, prompts, _) = make_suite_shared_prompts(engine.model(), 6144, 4).unwrap();
+        let mut failures = Vec::new();
+        for shared in [true, false] {
+            engine.clear_benchmark_slots().unwrap();
+            if shared {
+                engine
+                    .prepare_benchmark_shared_slots(&background, &prompts, None)
+                    .unwrap();
+            } else {
+                engine.prepare_benchmark_slots(&prompts, None).unwrap();
+            }
+            for (lane, prompt) in prompts.iter().enumerate().take(4) {
+                let req = engine.request_ctx(infr_llama::sampling::RequestSampling::default());
+                let result = engine.generate_benchmark_turn(prompt, 16, &req);
+                eprintln!("frontier shared={shared} serial lane={lane}: {result:?}");
+                if let Err(error) = result {
+                    failures.push(format!("shared={shared} serial lane={lane}: {error:#}"));
+                }
+            }
+            for active in 1..=4 {
+                let result = run_token_decode_rep(8, 16, active, |lane, stop, callback| {
+                    let req = engine
+                        .request_ctx(infr_llama::sampling::RequestSampling::default())
+                        .with_external_abort(stop)
+                        .with_progress(Some(callback));
+                    engine
+                        .generate_benchmark_turn(&prompts[lane], 24, &req)
+                        .map(|_| ())
+                });
+                eprintln!("frontier shared={shared} active={active}: {result:?}");
+                if let Err(error) = result {
+                    failures.push(format!("shared={shared} active={active}: {error:#}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn set_reaches_a_knob_with_no_flag_and_loses_to_the_flag_that_has_one() {
         // `--set` is the escape hatch for the knobs with no dedicated flag…
         let cfg = resolve_cfg(
@@ -5461,6 +8202,10 @@ mod tests {
     fn bench_cmd() -> Cmd {
         Cmd::Bench {
             model: "m".to_string(),
+            suite: None,
+            parallel: None,
+            result_dir: None,
+            estimate_only: false,
             n_prompt: 512,
             n_gen: 0,
             depth: 0,
@@ -5504,6 +8249,334 @@ mod tests {
     }
 
     #[test]
+    fn bench_parses_automatic_suite_and_concurrency() {
+        let cli = Cli::try_parse_from([
+            "infr",
+            "bench",
+            "--suite",
+            "standard",
+            "--parallel",
+            "3",
+            "--result-dir",
+            "benchmark-database",
+            "model.gguf",
+        ])
+        .unwrap();
+        let Some(Cmd::Bench {
+            suite,
+            parallel,
+            result_dir,
+            ..
+        }) = cli.cmd
+        else {
+            panic!("expected bench command");
+        };
+        assert_eq!(suite, Some(BenchSuite::Standard));
+        assert_eq!(parallel, Some(3));
+        assert_eq!(result_dir.as_deref(), Some(Path::new("benchmark-database")));
+    }
+
+    #[test]
+    fn bench_parses_estimate_only() {
+        let cli = Cli::try_parse_from([
+            "infr",
+            "bench",
+            "--suite",
+            "quick",
+            "--estimate-only",
+            "model.gguf",
+        ])
+        .unwrap();
+        let Some(Cmd::Bench { estimate_only, .. }) = cli.cmd else {
+            panic!("expected bench command");
+        };
+        assert!(estimate_only);
+    }
+
+    #[test]
+    fn bench_parses_launcher_estimate_matrix_without_suite() {
+        let cli = Cli::try_parse_from(["infr", "bench", "--estimate-only", "model.gguf"]).unwrap();
+        let Some(Cmd::Bench {
+            suite,
+            estimate_only,
+            ..
+        }) = cli.cmd
+        else {
+            panic!("expected bench command");
+        };
+        assert_eq!(suite, None);
+        assert!(estimate_only);
+    }
+
+    #[test]
+    fn bench_suite_profiles_match_the_published_contract() {
+        assert_eq!(BenchSuite::Quick.context_tokens(), &[6 * 1024]);
+        assert_eq!(
+            BenchSuite::Standard.context_tokens(),
+            &[6 * 1024, 30 * 1024]
+        );
+        assert_eq!(
+            BenchSuite::Full.context_tokens(),
+            &[6 * 1024, 30 * 1024, 150 * 1024]
+        );
+        assert_eq!(BenchSuite::Quick.decode_tokens(), 1024);
+        assert_eq!(BenchSuite::Standard.decode_tokens(), 1024);
+        assert_eq!(BenchSuite::Full.decode_tokens(), 1024);
+        assert_eq!(BenchSuite::Quick.prefill_warmup_tokens(), 256);
+        assert_eq!(BenchSuite::Quick.required_context_tokens(), 7936);
+        assert_eq!(BenchSuite::Full.required_context_tokens(), 155392);
+        assert_eq!(BenchSuite::Quick.decode_warmup_tokens(), 512);
+        assert_eq!(BenchSuite::Quick.decode_reps(), 1);
+        assert_eq!(BenchSuite::Standard.decode_reps(), 1);
+        assert_eq!(BenchSuite::Full.decode_reps(), 1);
+        assert_eq!(BenchSuite::Quick.default_parallel(), 1);
+        assert_eq!(BenchSuite::Standard.default_parallel(), 2);
+        assert_eq!(BenchSuite::Full.default_parallel(), 4);
+    }
+
+    #[test]
+    fn suite_estimate_tracks_the_current_35b_quick_baseline() {
+        let mut cfg = Config::default();
+        cfg.device.auto_profile = infr_core::config::AutoProfile::Aggressive;
+        cfg.device.ram_budget = Some(infr_core::SizeSpec::FrozenAutomaticBytes(54_668_058_624));
+        let device = infr_vulkan::DeviceInfo {
+            index: 1,
+            name: "AMD Radeon RX 7900 XTX".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x744c,
+            pci_address: Some("0000:07:00.0".to_string()),
+            device_type: "discrete",
+            integrated: false,
+            vram_bytes: 25_753_026_560,
+            vram_total_bytes: 25_753_026_560,
+            vram_available_bytes: 24_902_938_624,
+            vram_live: true,
+            is_default_pick: true,
+            external_memory: true,
+            external_memory_fd: false,
+            external_memory_dma_buf: false,
+            flash_attention_hd256: true,
+        };
+        let estimate = suite_estimate(
+            BenchSuite::Quick,
+            3,
+            25_624_957_632,
+            Some("qwen35moe"),
+            68_626_702_336,
+            Some(42_913_292_288),
+            &device,
+            &cfg,
+        );
+        assert!(estimate.decode_seconds.is_finite() && estimate.decode_seconds > 0.0);
+        assert!(estimate.startup_seconds > 20.0);
+        assert_eq!(estimate.architecture_class, "full-attention");
+        assert_eq!(
+            estimate.display_minutes,
+            (estimate.central_seconds * 1.30 / 60.0).ceil() as u64
+        );
+
+        let standard = suite_estimate(
+            BenchSuite::Standard,
+            2,
+            25_624_957_632,
+            Some("qwen35moe"),
+            68_626_702_336,
+            Some(42_913_292_288),
+            &device,
+            &cfg,
+        );
+        assert!(standard.decode_seconds > estimate.decode_seconds);
+
+        let full_x3 = suite_estimate(
+            BenchSuite::Full,
+            3,
+            25_624_957_632,
+            Some("qwen35moe"),
+            68_626_702_336,
+            Some(42_913_292_288),
+            &device,
+            &cfg,
+        );
+        assert!(full_x3.decode_seconds > standard.decode_seconds);
+        assert!(full_x3.prefill_seconds < 3.0 * 150_000.0 / 100.0);
+    }
+
+    #[test]
+    fn fixed_decode_uses_token_sections_and_a_common_clock() {
+        use std::time::Duration;
+        for lanes in 1..=4 {
+            let mut sampler = TokenDecodeSampler::new(lanes, 512, 1024);
+            for (boundary, tokens) in [512, 853, 1194, 1536].into_iter().enumerate() {
+                for lane in 0..lanes {
+                    sampler.observe(
+                        lane,
+                        tokens,
+                        Duration::from_millis((boundary as u64 + 1) * 1000 + lane as u64 * 100),
+                    );
+                }
+            }
+            let result = sampler.summarize().unwrap();
+            assert_eq!(result.overall.tokens, lanes * 1024);
+            assert!((result.overall.seconds - (3.0 + (lanes - 1) as f64 * 0.1)).abs() < 1e-9);
+            assert_eq!(
+                result.sections.each_ref().map(|rate| rate.tokens),
+                [341 * lanes, 341 * lanes, 342 * lanes]
+            );
+            assert_eq!(result.start_tokens, vec![512; lanes]);
+            assert_eq!(result.end_tokens, vec![1536; lanes]);
+            // Start at the earliest measured token, never inflate rates by discarding its time.
+            assert!((result.sections[0].seconds - (1.0 + (lanes - 1) as f64 * 0.1)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn fixed_decode_ignores_duplicates_and_rejects_incomplete_boundaries() {
+        use std::time::Duration;
+        let mut sampler = TokenDecodeSampler::new(1, 512, 1024);
+        sampler.observe(0, 512, Duration::from_secs(1));
+        assert!(sampler.summarize().is_err());
+        sampler.observe(0, 853, Duration::from_secs(2));
+        sampler.observe(0, 853, Duration::from_secs(3));
+        sampler.observe(0, 500, Duration::from_secs(4));
+        sampler.observe(0, 1194, Duration::from_secs(5));
+        assert!(sampler.summarize().is_err());
+        sampler.observe(0, 1600, Duration::from_secs(6));
+        let result = sampler.summarize().unwrap();
+        assert_eq!(result.overall.tokens, 1024);
+        assert_eq!(result.sections[0].seconds, 1.0);
+        assert_eq!(result.overall.seconds, 5.0);
+        let mut jumped = TokenDecodeSampler::new(1, 512, 1024);
+        jumped.observe(0, 1536, Duration::from_secs(1));
+        assert!(jumped.summarize().is_err());
+    }
+
+    #[test]
+    fn fixed_decode_without_warmup_and_small_token_counts() {
+        use std::time::Duration;
+        let mut sampler = TokenDecodeSampler::new(1, 0, 4);
+        for token in 1..=4 {
+            sampler.observe(0, token, Duration::from_secs(token));
+        }
+        let result = sampler.summarize().unwrap();
+        assert_eq!(result.sections.each_ref().map(|r| r.tokens), [1, 1, 2]);
+        assert_eq!(result.overall.seconds, 4.0);
+    }
+
+    #[test]
+    fn fixed_decode_reports_use_the_unchanged_submission_protocol() {
+        use std::time::Duration;
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../scripts/fixtures/submission-vectors.json"
+        ))
+        .unwrap();
+        for lanes in 1..=4 {
+            let mut sampler = TokenDecodeSampler::new(lanes, 512, 1024);
+            for (boundary, tokens) in [512, 853, 1194, 1536].into_iter().enumerate() {
+                for lane in 0..lanes {
+                    sampler.observe(lane, tokens, Duration::from_secs(boundary as u64 + 1));
+                }
+            }
+            let rep = sampler.summarize().unwrap();
+            let mut payload = fixtures["benchmark"].clone();
+            payload["configuration"]["decode_measurement"] = serde_json::json!("tokens");
+            payload["configuration"]["decode_tokens_per_rep"] = serde_json::json!(1024);
+            let decode = &mut payload["contexts"][0]["decode"][0];
+            decode["parallel"] = serde_json::json!(lanes);
+            decode["overall_tokens_per_second"] = serde_json::json!(rep.overall.tokens_per_second);
+            decode["section_mean_tokens_per_second"] =
+                serde_json::json!(rep.sections.each_ref().map(|rate| rate.tokens_per_second));
+            decode["repetitions"] = serde_json::json!([rep]);
+            submission_validation::validate("benchmark", &payload).unwrap();
+            let armor = submission::encode(submission::Kind::Benchmark, &payload).unwrap();
+            assert_eq!(submission::decode(&armor).unwrap().payload, payload);
+        }
+    }
+
+    fn benchmark_progress(tokens: u64) -> infr_core::GenerationProgress {
+        infr_core::GenerationProgress {
+            phase: infr_core::GenerationPhase::Decode,
+            prompt_tokens: 6144,
+            cached_prompt_tokens: 6143,
+            prefill_tokens: 1,
+            completion_tokens: tokens,
+            context_tokens: 6144 + tokens,
+            context_limit: 40_000,
+        }
+    }
+
+    #[test]
+    fn fixed_decode_workers_run_once_without_deadlines_or_section_restarts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        for lanes in 1..=4 {
+            let calls = AtomicUsize::new(0);
+            let exited = AtomicUsize::new(0);
+            let result = run_token_decode_rep(2, 16, lanes, |lane, stop, callback| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(lane as u64 * 2));
+                for tokens in 1..=18 {
+                    assert!(!stop.load(Ordering::Relaxed));
+                    callback(benchmark_progress(tokens));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                exited.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), lanes);
+            assert_eq!(exited.load(Ordering::Relaxed), lanes);
+            assert_eq!(result.overall.tokens, lanes * 16);
+            assert_eq!(
+                result.sections.iter().map(|s| s.tokens).sum::<usize>(),
+                lanes * 16
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_decode_drains_every_worker_after_error_or_early_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        for fail in [false, true] {
+            let exited = AtomicUsize::new(0);
+            let result = run_token_decode_rep(1, 16, 4, |lane, stop, callback| {
+                if lane == 0 {
+                    exited.fetch_add(1, Ordering::Relaxed);
+                    anyhow::ensure!(!fail, "fixture worker failure");
+                    return Ok(());
+                }
+                let mut tokens = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    tokens += 1;
+                    callback(benchmark_progress(tokens));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                exited.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+            assert_eq!(exited.load(Ordering::Relaxed), 4);
+            let error = result.unwrap_err().to_string();
+            assert!(if fail {
+                error.contains("fixture worker failure")
+            } else {
+                error.contains("ended before the requested token count")
+            });
+        }
+    }
+
+    #[test]
+    fn bench_rejects_automatic_only_flags_without_a_suite() {
+        let error = match Cli::try_parse_from(["infr", "bench", "--parallel", "2", "model.gguf"]) {
+            Ok(_) => panic!("--parallel without --suite must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn resources_parses_selected_device() {
         let cli = Cli::try_parse_from(["infr", "resources", "--dev", "Vulkan1"]).unwrap();
         let Some(Cmd::Resources { device }) = cli.cmd else {
@@ -5536,7 +8609,7 @@ mod tests {
         else {
             panic!("expected serve command");
         };
-        assert_eq!(model, "chat.gguf");
+        assert_eq!(model.as_deref(), Some("chat.gguf"));
         assert_eq!(mmproj.as_deref(), Some(Path::new("vision.gguf")));
         assert_eq!(embedding_model.as_deref(), Some("embed.gguf"));
         assert_eq!(embedding_idle_timeout, 45);
@@ -5647,11 +8720,12 @@ mod tests {
 
     #[test]
     fn arch_sampling_table_is_family_specific() {
-        // Qwen3.x thinking rec; also the fallback for any unknown arch.
+        // Older Qwen3 thinking rec; also the fallback for any unknown arch.
         assert_eq!(arch_sampling(QWEN3, false), (0.6, 20, 0.95));
-        assert_eq!(arch_sampling(QWEN35_MOE, false), (0.6, 20, 0.95));
         assert_eq!(arch_sampling("some-future-arch", false), (0.6, 20, 0.95));
-        // Qwen3.8 publishes separate defaults for thinking and direct-answer modes.
+        // Qwen3.6 and Qwen3.8 publish separate defaults for thinking and direct-answer modes.
+        assert_eq!(arch_sampling(QWEN35_MOE, false), (1.0, 20, 0.95));
+        assert_eq!(arch_sampling(QWEN35_MOE, true), (0.7, 20, 0.8));
         assert_eq!(arch_sampling(QWEN4EXP, false), (1.0, 20, 0.95));
         assert_eq!(arch_sampling(QWEN4EXP, true), (0.7, 20, 0.8));
         // Qwen2/2.5 runs hotter with a tighter nucleus.
@@ -5663,6 +8737,32 @@ mod tests {
         assert_eq!(arch_sampling(LLAMA, false), (0.6, 0, 0.9));
     }
 
+    #[test]
+    fn qwen35_api_presence_default_is_model_scoped_and_explicitly_overridable() {
+        assert_eq!(default_presence_penalty_for_arch(Some(QWEN35)), 1.5);
+        assert_eq!(default_presence_penalty_for_arch(Some(QWEN35_MOE)), 1.5);
+        assert_eq!(default_presence_penalty_for_arch(Some(QWEN4EXP)), 0.0);
+        assert_eq!(default_presence_penalty_for_arch(None), 0.0);
+
+        let absent = infr_server::GenParams::default();
+        assert_eq!(request_sampling(&absent, 1.5).presence_penalty, 1.5);
+
+        let explicit_zero = infr_server::GenParams {
+            presence_penalty: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(request_sampling(&explicit_zero, 1.5).presence_penalty, 0.0);
+
+        let explicit_custom = infr_server::GenParams {
+            presence_penalty: Some(0.75),
+            ..Default::default()
+        };
+        assert_eq!(
+            request_sampling(&explicit_custom, 1.5).presence_penalty,
+            0.75
+        );
+    }
+
     /// `infr bench --json` must emit PARSEABLE JSON whose first key is `avg_ts`, in every
     /// combination of the optional MTP and placement blocks.
     ///
@@ -5672,6 +8772,88 @@ mod tests {
     /// any diagnostic printed beside it — takes down every cell of a sweep at once, silently, as
     /// a measurement failure rather than a crash. The stdout-purity half is enforced in `main`
     /// (the subscriber is pinned to stderr); this is the shape half.
+    #[test]
+    fn bench_json_metadata_keeps_avg_contract_and_actual_placement() {
+        let metadata = serde_json::json!({"hardware":{"cpu":{"name":"fixture"}},"configuration":{"configured_ubatch":4096}});
+        let place = infr_llama::BenchPlacement {
+            ubatch: 512,
+            ubatch_pinned: false,
+            kv_q8: true,
+            kv_layout: "q8_0",
+            submit_cap: 0,
+        };
+        let line = bench_json_with_metadata(&[100.0, 120.0], None, Some(&place), Some(&metadata));
+        assert!(line.starts_with("[{\"avg_ts\": "));
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value[0]["avg_ts"], 110.0);
+        assert_eq!(
+            value[0]["benchmark_metadata"]["configuration"]["configured_ubatch"],
+            4096
+        );
+        assert_eq!(
+            value[0]["benchmark_metadata"]["configuration"]["actual_ubatch"],
+            512
+        );
+        assert_eq!(
+            value[0]["benchmark_metadata"]["configuration"]["kv_type_k"],
+            "q8_0"
+        );
+        assert!(metadata["configuration"].get("actual_ubatch").is_none());
+    }
+
+    #[test]
+    fn benchmark_metadata_survives_compression_and_existing_validation() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../scripts/fixtures/submission-vectors.json"
+        ))
+        .unwrap();
+        let mut payload = vectors["benchmark"].clone();
+        payload["model"]["quantization"] = "IQ3_S + Q4_K".into();
+        payload["hardware"]["collection"] =
+            serde_json::json!({"probes":{"ram":{"status":"permission_denied"}}});
+        payload["configuration"]["actual_ubatch"] = 512.into();
+        payload["configuration"]["kv_type_k"] = "q8_0".into();
+        payload["configuration"]["kv_type_v"] = "q8_0".into();
+        payload["configuration"]["backend"] = "vulkan".into();
+        payload["engine_commit"] = option_env!("INFR_GIT_COMMIT").into();
+        validate_benchmark_payload(&payload).unwrap();
+        let encoded = submission::encode(submission::Kind::Benchmark, &payload).unwrap();
+        assert!(encoded.len() < 128 * 1024);
+        let decoded = submission::decode(&encoded).unwrap();
+        assert_eq!(decoded.payload, payload);
+        validate_benchmark_payload(&decoded.payload).unwrap();
+    }
+
+    #[test]
+    fn manual_benchmark_preparation_keeps_metadata_profile_and_raw_samples() {
+        let mut report = serde_json::json!({
+            "engine_version": "fixture",
+            "engine_commit": null,
+            "hardware": {"os": "linux"},
+            "model": {"name": "fixture.gguf"},
+            "configuration": {"auto_profile": "aggressive"},
+            "contexts": [{"manual_result": {"kind": "mixed"}}]
+        });
+        let raw = serde_json::json!([{
+            "avg_ts": 123.4,
+            "reps_ts": [120.0, 126.8],
+            "benchmark_metadata": {
+                "engine_version": "infr 1.2.0",
+                "engine_commit": "abcdef1234",
+                "hardware": {"cpu": {"name": "Fixture CPU"}},
+                "model": {"name": "native.gguf", "quantization": "Q4_K"},
+                "configuration": {"auto_profile": "engine", "actual_ubatch": 512}
+            }
+        }]);
+        enrich_manual_from_raw(&mut report, &raw).unwrap();
+        assert_eq!(report["engine_commit"], "abcdef1234");
+        assert_eq!(report["hardware"]["cpu"]["name"], "Fixture CPU");
+        assert_eq!(report["model"]["quantization"], "Q4_K");
+        assert_eq!(report["configuration"]["actual_ubatch"], 512);
+        assert_eq!(report["configuration"]["auto_profile"], "aggressive");
+        assert_eq!(report["contexts"][0]["manual_result"]["raw"], raw[0]);
+    }
+
     #[test]
     fn bench_json_line_parses_and_leads_with_avg_ts() {
         let samples = [100.0_f64, 110.0, 120.0];

@@ -28,12 +28,15 @@ pub(crate) struct TransferCopyBatch {
 
 const DEDICATED_TRANSFER_COMMAND_SLOTS: usize = 3;
 
+pub(crate) type RetiredTransferKeepalive = [Vec<Arc<dyn Buffer>>; DEDICATED_TRANSFER_COMMAND_SLOTS];
+
 struct DedicatedTransferCommandSlot {
     cmd: vk::CommandBuffer,
     pending_value: u64,
     keepalive: Vec<Arc<dyn Buffer>>,
     profile_pending: bool,
     profile_bytes: u64,
+    timeline_query: Option<crate::timeline::Query>,
 }
 
 /// Transfer-family stream for imported host RAM to device-arena copies. The timeline value is
@@ -138,6 +141,7 @@ impl DedicatedTransferQueue {
                     keepalive: Vec::new(),
                     profile_pending: false,
                     profile_bytes: 0,
+                    timeline_query: None,
                 })
                 .collect(),
             cursor: 0,
@@ -156,6 +160,9 @@ impl DedicatedTransferQueue {
         slot_index: usize,
         slot: &mut DedicatedTransferCommandSlot,
     ) {
+        if let Some(query) = slot.timeline_query.take() {
+            query.resolve();
+        }
         if query_pool == vk::QueryPool::null() || !slot.profile_pending {
             return;
         }
@@ -203,11 +210,31 @@ impl DedicatedTransferQueue {
         self.timeline
     }
 
+    pub(crate) fn has_pending_keepalive(&self) -> bool {
+        self.slots.iter().any(|slot| !slot.keepalive.is_empty())
+    }
+
+    /// `completed` must come from a successful wait or counter read of this queue's timeline.
+    /// The caller drops the returned owners only AFTER releasing the queue mutex. Leave command
+    /// and timestamp metadata intact: ordinary slot reuse/destroy still resolves those queries.
+    pub(crate) fn take_completed_keepalive(&mut self, completed: u64) -> RetiredTransferKeepalive {
+        let mut retired = std::array::from_fn(|_| Vec::new());
+        for (slot, owners) in self.slots.iter_mut().zip(&mut retired) {
+            if slot.pending_value != 0 && slot.pending_value <= completed {
+                *owners = std::mem::take(&mut slot.keepalive);
+            }
+        }
+        retired
+    }
+
     pub(crate) fn submit(
         &mut self,
         shared: &crate::VulkanShared,
         batches: &[TransferCopyBatch],
+        retired: &mut RetiredTransferKeepalive,
     ) -> Result<u64> {
+        let _timeline_transfer = infr_core::timeline::span("dma_prepare_submit");
+        let _worker_prepare = infr_core::timeline::background_span("resident_producer_dma_prepare");
         debug_assert!(!batches.is_empty());
         let slot_index = self.cursor;
         let slot = &mut self.slots[slot_index];
@@ -215,6 +242,7 @@ impl DedicatedTransferQueue {
             let semaphores = [self.timeline];
             let values = [slot.pending_value];
             let wait_t0 = pager_profile::start();
+            let wait_span = infr_core::timeline::span("dma_slot_wait");
             let wait = unsafe {
                 shared.device.wait_semaphores(
                     &vk::SemaphoreWaitInfo::default()
@@ -223,6 +251,7 @@ impl DedicatedTransferQueue {
                     u64::MAX,
                 )
             };
+            drop(wait_span);
             if let Some(elapsed) = pager_profile::elapsed(wait_t0) {
                 pager_profile::record_dedicated_transfer_slot_wait(elapsed);
             }
@@ -235,7 +264,8 @@ impl DedicatedTransferQueue {
                 slot_index,
                 slot,
             );
-            slot.keepalive.clear();
+            // `retired` belongs to the wrapper outside the queue guard, including error/unwind.
+            retired[slot_index] = std::mem::take(&mut slot.keepalive);
         }
         unsafe {
             shared
@@ -251,6 +281,12 @@ impl DedicatedTransferQueue {
             )
         }
         .map_err(|error| be(format!("begin dedicated transfer command buffer: {error}")))?;
+        let mut timeline_query = crate::timeline::Query::new(
+            shared,
+            slot.cmd,
+            "dma",
+            self.profile_timestamp_valid_bits,
+        )?;
 
         let profile_active = pager_profile::active();
         let profile_queries = profile_active && self.profile_query_pool != vk::QueryPool::null();
@@ -300,6 +336,14 @@ impl DedicatedTransferQueue {
                     query_base + 1,
                 );
             }
+            if let Some(query) = timeline_query.as_mut() {
+                let bytes = batches
+                    .iter()
+                    .flat_map(|batch| &batch.regions)
+                    .map(|region| region.size)
+                    .sum();
+                query.close(0, 0, self.next_value, bytes);
+            }
             shared
                 .device
                 .end_command_buffer(slot.cmd)
@@ -320,7 +364,16 @@ impl DedicatedTransferQueue {
             .command_buffers(&commands)
             .signal_semaphores(&signals)
             .push_next(&mut timeline);
+        let submit_span = infr_core::timeline::span("dma_queue_submit");
+        let worker_submit =
+            infr_core::timeline::background_span("resident_producer_dma_queue_submit");
+        if let Some(query) = timeline_query.as_mut() {
+            query.submitted();
+        }
         shared.submit_dedicated_transfer(self.queue, &submit)?;
+        drop(worker_submit);
+        drop(submit_span);
+        slot.timeline_query = timeline_query;
 
         let profile_bytes = if profile_active {
             let (regions, bytes) = batches.iter().fold((0u64, 0u64), |totals, batch| {
@@ -389,7 +442,34 @@ fn timestamp_delta_ns(start: u64, end: u64, valid_bits: u32, period_ns: f32) -> 
 /// types or queue choices; a different executor can satisfy the same requests without changing
 /// pager policy.
 pub(crate) trait TransferExecutor: Sync {
+    fn handoff_gpu_decode(&self, session: &mut crate::pager::MoePagerSession) -> Result<()> {
+        if session
+            .gpu_decode_owner
+            .as_ref()
+            .is_some_and(|owner| owner.owned_active())
+        {
+            return Err(be("GPU owner handoff requires the owning Vulkan backend"));
+        }
+        Ok(())
+    }
+
+    fn mapped_serial_max_bytes(&self) -> usize {
+        0
+    }
+
     fn materialize_staging(&self, src: &[u8]) -> Result<(Arc<dyn Buffer>, usize, bool)>;
+
+    /// Fill a host-visible staging allocation in place, without submitting or waiting. Returns
+    /// its owner, mapped address and dedicated-queue compatibility, as for `materialize_staging`.
+    /// A failed fill must release the new allocation without exposing it as a prepared copy.
+    /// Executors without this capability reject the request before invoking the callback.
+    fn materialize_filled_staging(
+        &self,
+        _len: usize,
+        _fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Arc<dyn Buffer>, usize, bool)> {
+        Err(be("transfer executor does not support filled staging"))
+    }
 
     fn complete_copies_now(
         &self,
@@ -424,6 +504,14 @@ pub(crate) struct SessionTransferPlan {
 }
 
 impl SessionTransferPlan {
+    pub(crate) fn contains_imported_upload(&self, src: &[u8]) -> bool {
+        self.imports
+            .read()
+            .unwrap()
+            .iter()
+            .any(|import| import.contains(src.as_ptr(), src.len()))
+    }
+
     pub(crate) fn new(imports: Vec<ImportedHostAllocation>) -> Self {
         Self {
             imports: RwLock::new(imports),
@@ -451,6 +539,9 @@ impl SessionTransferPlan {
             return Ok(());
         }
         if let Some(dst) = target.mapped_ptr() {
+            let _timeline_copy = infr_core::timeline::span("expert_mapped_copy");
+            let _worker_copy =
+                infr_core::timeline::background_span("resident_producer_mapped_copy");
             let started = pager_profile::active().then(std::time::Instant::now);
             parallel_copy_to_mapped(src, dst);
             if let Some(t0) = started {
@@ -465,6 +556,33 @@ impl SessionTransferPlan {
             source_ptr,
             target: target.clone(),
             len: src.len(),
+            dedicated: dedicated && target.dedicated_compatible,
+        });
+        Ok(())
+    }
+
+    /// Fill a mapped target directly, or retain one staging copy for later batch completion.
+    /// Preparation never submits or waits. On failure, existing prepared copies remain intact;
+    /// a mapped target may contain partial writes and must not be published by the caller.
+    pub(crate) fn prepare_fill(
+        &self,
+        executor: &impl TransferExecutor,
+        target: &DeviceTransferTarget,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        prepared: &mut PreparedTransfer,
+    ) -> Result<()> {
+        if let Some(ptr) = target.mapped_ptr() {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, target.len()) };
+            return fill(bytes);
+        }
+        let (source, source_ptr, dedicated) =
+            executor.materialize_filled_staging(target.len(), fill)?;
+        prepared.copies.push(PreparedCopy {
+            source,
+            source_offset: 0,
+            source_ptr,
+            target: target.clone(),
+            len: target.len(),
             dedicated: dedicated && target.dedicated_compatible,
         });
         Ok(())
@@ -516,8 +634,11 @@ impl SessionTransferPlan {
         }
 
         if !mapped.is_empty() {
+            let _timeline_copy = infr_core::timeline::span("expert_mapped_copy");
+            let _worker_copy =
+                infr_core::timeline::background_span("resident_producer_mapped_copy");
             let started = pager_profile::active().then(std::time::Instant::now);
-            parallel_copy_to_mapped_batch(&mapped);
+            copy_to_mapped_batch(&mapped, executor.mapped_serial_max_bytes());
             if let Some(t0) = started {
                 let bytes = mapped
                     .iter()
@@ -556,12 +677,26 @@ impl SessionTransferPlan {
     }
 
     fn imported_ranges(&self, src: &[u8]) -> Option<Vec<crate::ImportedHostRange>> {
+        let _lookup = infr_core::timeline::background_span("resident_producer_import_lookup");
         self.imports
             .read()
             .unwrap()
             .iter()
             .find(|import| import.contains(src.as_ptr(), src.len()))
             .and_then(|import| import.ranges(src.as_ptr(), src.len()))
+    }
+
+    pub(crate) fn imported_device_source(&self, src: &[u8]) -> Option<(Arc<dyn Buffer>, u64)> {
+        let ranges = self.imported_ranges(src)?;
+        let [range] = ranges.as_slice() else {
+            return None;
+        };
+        let address = range
+            .buffer
+            .device_addr()?
+            .checked_add(range.offset as u64)?;
+        (address.is_multiple_of(16) && src.len().is_multiple_of(16))
+            .then(|| (Arc::clone(&range.buffer), address))
     }
 
     /// Release up to `target_bytes` of imported-host aliases without touching any source buffer
@@ -662,8 +797,8 @@ struct PreparedCopy {
     source_ptr: usize,
     target: DeviceTransferTarget,
     len: usize,
-    /// Imported host memory and unified device arenas can use the session's transfer-family
-    /// queue. Temporary staging remains exclusive to the main queue.
+    /// Both endpoints must support the session's transfer-family queue. Host staging reports
+    /// compatibility only when its allocation is shared across the compute and transfer families.
     dedicated: bool,
 }
 
@@ -673,6 +808,7 @@ struct PreparedCopy {
 #[derive(Clone)]
 pub(crate) struct BackgroundTransferExecutor {
     shared: Arc<VulkanShared>,
+    mapped_serial_max_bytes: usize,
 }
 
 impl BackgroundTransferExecutor {
@@ -680,13 +816,34 @@ impl BackgroundTransferExecutor {
         (be_.shared.dedicated_transfer.is_some() && be_.shared.host_overflow_type.is_some()).then(
             || Self {
                 shared: Arc::clone(&be_.shared),
+                mapped_serial_max_bytes: 0,
             },
         )
     }
 
+    pub(crate) fn with_mapped_serial_max_bytes(mut self, bytes: usize) -> Self {
+        self.mapped_serial_max_bytes = bytes;
+        self
+    }
+
     fn stage_host_bytes(&self, src: &[u8]) -> Result<(Arc<dyn Buffer>, usize, bool)> {
-        let staging = make_dedicated_host_transfer_buffer(&self.shared, src.len())?;
+        let staging: Arc<dyn Buffer> = Arc::new(make_dedicated_host_transfer_buffer(
+            &self.shared,
+            src.len(),
+        )?);
+        self.fill_staging(src, staging)
+    }
+
+    fn fill_staging(
+        &self,
+        src: &[u8],
+        staging: Arc<dyn Buffer>,
+    ) -> Result<(Arc<dyn Buffer>, usize, bool)> {
+        let _worker_stage = infr_core::timeline::background_span("resident_producer_staging_copy");
         let ptr = staging
+            .as_any()
+            .downcast_ref::<VkBuffer>()
+            .ok_or_else(|| be("background staging pool returned a non-Vulkan buffer"))?
             .mapped_ptr()
             .ok_or_else(|| be("background transfer staging allocation is not mapped"))?;
         let started = pager_profile::active().then(std::time::Instant::now);
@@ -694,7 +851,7 @@ impl BackgroundTransferExecutor {
         if let Some(t0) = started {
             pager_profile::record_memcpy(src.len(), t0.elapsed());
         }
-        Ok((Arc::new(staging), ptr as usize, true))
+        Ok((staging, ptr as usize, true))
     }
 
     fn submit_batches(&self, batches: &[TransferCopyBatch]) -> Result<u64> {
@@ -709,8 +866,26 @@ impl BackgroundTransferExecutor {
 }
 
 impl TransferExecutor for BackgroundTransferExecutor {
+    fn mapped_serial_max_bytes(&self) -> usize {
+        self.mapped_serial_max_bytes
+    }
+
     fn materialize_staging(&self, src: &[u8]) -> Result<(Arc<dyn Buffer>, usize, bool)> {
         self.stage_host_bytes(src)
+    }
+
+    fn materialize_filled_staging(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Arc<dyn Buffer>, usize, bool)> {
+        let staging = make_dedicated_host_transfer_buffer(&self.shared, len)?;
+        let ptr = staging
+            .mapped_ptr()
+            .ok_or_else(|| be("background transfer staging allocation is not mapped"))?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        fill(bytes)?;
+        Ok((Arc::new(staging), ptr as usize, true))
     }
 
     fn complete_copies_now(
@@ -751,6 +926,10 @@ pub(crate) struct PreparedTransfer {
 }
 
 impl PreparedTransfer {
+    pub(crate) fn background_compatible(&self) -> bool {
+        self.copies.iter().all(|copy| copy.dedicated)
+    }
+
     pub(crate) fn append(&mut self, mut other: Self) {
         self.copies.append(&mut other.copies);
     }
@@ -910,13 +1089,74 @@ struct MappedHostCopy {
     len: usize,
 }
 
-fn parallel_copy_to_mapped_batch(copies: &[MappedHostCopy]) {
+fn mapped_batch_is_serial(copies: &[MappedHostCopy], max_bytes: usize) -> bool {
+    copies.len() <= 1
+        || (max_bytes != 0
+            && copies
+                .iter()
+                .try_fold(0usize, |sum, copy| sum.checked_add(copy.len))
+                .is_some_and(|bytes| bytes <= max_bytes))
+}
+
+pub(crate) fn copy_owned_mapped_batch<'a>(
+    uploads: impl IntoIterator<Item = (&'a [u8], &'a DeviceTransferTarget)>,
+    serial_max_bytes: usize,
+) -> Result<()> {
+    // Validate the entire batch before its first write. This route never imports, stages,
+    // submits, or waits on a GPU queue, including on its error path.
+    #[cfg(test)]
+    let mut combined_probe = None;
+    let copies = uploads
+        .into_iter()
+        .map(|(src, target)| {
+            if src.len() != target.len() {
+                return Err(be("owned CPU upload source and target sizes differ"));
+            }
+            let dst = target
+                .mapped_ptr()
+                .ok_or_else(|| be("owned CPU upload target lost its mapping"))?;
+            #[cfg(test)]
+            if combined_probe.is_none() {
+                combined_probe = crate::host_ready_combined_test_support::claim_copy(
+                    &as_vk_buf(target.buffer.as_ref())?.shared,
+                );
+            }
+            Ok(MappedHostCopy {
+                src: src.as_ptr() as usize,
+                dst: dst as usize,
+                len: src.len(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let _span = infr_core::timeline::background_span("resident_producer_mapped_copy");
+    let started = pager_profile::active().then(std::time::Instant::now);
+    #[cfg(test)]
+    if let Some(probe) = combined_probe {
+        probe.before_copy(copies.len())?;
+        for (index, copy) in copies.iter().enumerate() {
+            // Exercise the same actual memcpy, with a deterministic partial-job fault edge.
+            copy_to_mapped_batch(std::slice::from_ref(copy), serial_max_bytes);
+            probe.after_copy(index + 1)?;
+        }
+        return Ok(());
+    }
+    copy_to_mapped_batch(&copies, serial_max_bytes);
+    if let Some(started) = started {
+        let bytes = copies.iter().map(|copy| copy.len).sum();
+        pager_profile::record_memcpy_batch(copies.len(), bytes, started.elapsed());
+    }
+    Ok(())
+}
+
+fn copy_to_mapped_batch(copies: &[MappedHostCopy], serial_max_bytes: usize) {
     use rayon::prelude::*;
 
-    if let [copy] = copies {
-        unsafe {
-            std::ptr::copy_nonoverlapping(copy.src as *const u8, copy.dst as *mut u8, copy.len)
-        };
+    if mapped_batch_is_serial(copies, serial_max_bytes) {
+        for copy in copies {
+            unsafe {
+                std::ptr::copy_nonoverlapping(copy.src as *const u8, copy.dst as *mut u8, copy.len);
+            }
+        }
         return;
     }
     copies.par_iter().for_each(|copy| unsafe {
@@ -1339,8 +1579,26 @@ impl VulkanBackend {
 }
 
 impl TransferExecutor for VulkanBackend {
+    fn handoff_gpu_decode(&self, session: &mut crate::pager::MoePagerSession) -> Result<()> {
+        session.handoff_gpu_decode(self)
+    }
+
     fn materialize_staging(&self, src: &[u8]) -> Result<(Arc<dyn Buffer>, usize, bool)> {
         VulkanBackend::stage_host_bytes(self, src)
+    }
+
+    fn materialize_filled_staging(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Arc<dyn Buffer>, usize, bool)> {
+        let (staging, dedicated) = self.make_host_transfer_buffer(len)?;
+        let ptr = staging
+            .mapped_ptr()
+            .ok_or_else(|| be("host transfer staging allocation is not mapped"))?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        fill(bytes)?;
+        Ok((Arc::new(staging), ptr as usize, dedicated))
     }
 
     fn complete_copies_now(
@@ -1367,13 +1625,22 @@ impl TransferExecutor for VulkanBackend {
 }
 
 #[cfg(test)]
+#[path = "transfer_retirement_tests.rs"]
+mod retirement_tests;
+
+#[cfg(test)]
+#[path = "transfer_fill_tests.rs"]
+mod fill_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use infr_core::backend::Buffer;
 
     use super::{
-        parallel_copy_to_mapped_batch, timestamp_delta_ns, MappedHostCopy, SessionTransferPlan,
+        copy_to_mapped_batch, mapped_batch_is_serial, timestamp_delta_ns, MappedHostCopy,
+        SessionTransferPlan,
     };
     use crate::{ImportedHostAllocation, ImportedHostShard};
 
@@ -1397,6 +1664,131 @@ mod tests {
     }
 
     #[test]
+    fn mapped_copy_threshold_preserves_default_and_rejects_overflow() {
+        let copy = |len| MappedHostCopy {
+            src: 0,
+            dst: 0,
+            len,
+        };
+        assert!(mapped_batch_is_serial(&[], 0));
+        assert!(mapped_batch_is_serial(&[copy(4096)], 0));
+        assert!(!mapped_batch_is_serial(&[copy(1024), copy(2048)], 0));
+        assert!(mapped_batch_is_serial(&[copy(1024), copy(2048)], 3072));
+        assert!(!mapped_batch_is_serial(&[copy(1024), copy(2048)], 3071));
+        assert!(!mapped_batch_is_serial(
+            &[copy(usize::MAX), copy(1)],
+            usize::MAX
+        ));
+    }
+
+    #[test]
+    fn serial_and_parallel_mapped_batches_preserve_payloads_and_guards() {
+        for count in [0, 1, 2, 3, 6, 12, 24] {
+            let sources = (0..count)
+                .map(|i| {
+                    (0..257 + i * 17)
+                        .map(|j| (i * 29 + j) as u8)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let mut expected = vec![0xa5; count * 1024 + 64];
+            for (i, source) in sources.iter().enumerate() {
+                expected[i * 1024 + 32..i * 1024 + 32 + source.len()].copy_from_slice(source);
+            }
+            for threshold in [0, 1, usize::MAX] {
+                let mut dst = vec![0xa5; expected.len()];
+                let copies = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, source)| MappedHostCopy {
+                        src: source.as_ptr() as usize,
+                        dst: unsafe { dst.as_mut_ptr().add(i * 1024 + 32) } as usize,
+                        len: source.len(),
+                    })
+                    .collect::<Vec<_>>();
+                copy_to_mapped_batch(&copies, threshold);
+                assert_eq!(dst, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in mapped device-local transport benchmark; no inference gain claim"]
+    fn benchmark_mapped_miss_copy_policy() {
+        use ash::vk;
+        use gpu_allocator::MemoryLocation;
+        let be = crate::VulkanBackend::new().expect("benchmark Vulkan device");
+        // Each expert has three differently-sized banks, as on FlashNext Q4_K_M.
+        let strides = [524_288usize, 720_896, 950_272];
+        let buffer_bytes = strides.iter().sum::<usize>() * 8;
+        let (buffer, _) = be
+            .alloc_mapped_arena_bda(buffer_bytes)
+            .expect("coherent mapped VRAM");
+        let ptr = crate::as_vk_buf(buffer.as_ref())
+            .unwrap()
+            .mapped_ptr()
+            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(10)
+            .build()
+            .unwrap();
+        for experts in [1, 2, 3, 4, 8] {
+            let sources = (0..experts * 3)
+                .map(|i| vec![(i * 19 + 7) as u8; strides[i % 3]])
+                .collect::<Vec<_>>();
+            let mut offset = 0;
+            let copies = sources
+                .iter()
+                .map(|src| {
+                    let copy = MappedHostCopy {
+                        src: src.as_ptr() as usize,
+                        dst: unsafe { ptr.add(offset) } as usize,
+                        len: src.len(),
+                    };
+                    offset += src.len();
+                    copy
+                })
+                .collect::<Vec<_>>();
+            let readback = be
+                .make_buf(offset, MemoryLocation::GpuToCpu, "mapped-copy-benchmark")
+                .expect("readback buffer");
+            pool.install(|| {
+                for pass in 0..6 {
+                    let order = if pass % 2 == 0 { [false, true] } else { [true, false] };
+                    for serial in order {
+                        let threshold = if serial { usize::MAX } else { 0 };
+                        for _ in 0..8 { copy_to_mapped_batch(&copies, threshold); }
+                        let started = std::time::Instant::now();
+                        for _ in 0..96 { copy_to_mapped_batch(&copies, threshold); }
+                        let elapsed_us = started.elapsed().as_secs_f64() * 1e6 / 96.0;
+                        // A real GPU readback after the timing flushes/validates CPU writes.
+                        let mut downloaded = vec![0; offset];
+                        let src = crate::as_vk_buf(buffer.as_ref()).unwrap().buffer;
+                        be.one_shot(|cmd| unsafe {
+                            let barrier = vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                            be.shared.device.cmd_pipeline_barrier(cmd,
+                                vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+                            be.shared.device.cmd_copy_buffer(cmd, src, readback.buffer,
+                                &[vk::BufferCopy::default().size(offset as u64)]);
+                        }).unwrap();
+                        unsafe { std::ptr::copy_nonoverlapping(readback.mapped_ptr().unwrap(),
+                            downloaded.as_mut_ptr(), offset); }
+                        let mut cursor = 0;
+                        for src in &sources {
+                            assert_eq!(&downloaded[cursor..cursor + src.len()], src);
+                            cursor += src.len();
+                        }
+                        println!("mapped_copy experts={experts} bytes={offset} pass={pass} serial={serial} us={elapsed_us:.3}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn mapped_host_batch_copies_disjoint_ranges_exactly() {
         let sources = [vec![0x17u8; 257], vec![0x5cu8; 513], vec![0xe1u8; 129]];
         let offsets = [0usize, 320, 896];
@@ -1411,7 +1803,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        parallel_copy_to_mapped_batch(&copies);
+        copy_to_mapped_batch(&copies, 0);
 
         for (src, offset) in sources.iter().zip(offsets) {
             assert_eq!(&dst[offset..offset + src.len()], src);

@@ -6,6 +6,7 @@ use super::sc::{
     build_sc_embt, diffusion_self_cond, DenoiseCache, DenoiseReq, EbReduced, SelfCondWeights,
 };
 use super::segmented_kv::{PlaneKind, SegmentedKvLayout};
+use super::token_delivery::ParallelTokenCallback;
 use super::weights::{
     alloc_segmented_plane, AttnW, DeltaW, Dsv4CompressedW, Dsv4CompressorW, Dsv4IndexerW, Dsv4W,
     FfnW, HcTriple, IndexerW, KdaQkvW, KdaW, LayerHcW, LayerW, MixerW, MlaW, MoeSharedW,
@@ -19,13 +20,138 @@ use super::{
 use crate::seam::TokenEmbd;
 use crate::{Config, EngineConfig, GenStats, PerLayerEmbd};
 use anyhow::{anyhow, Context, Result as AResult};
-use infr_core::backend::{Backend, Bindings, Buffer, BufferUsage};
+use infr_core::backend::{
+    Backend, Bindings, Buffer, BufferUsage, ExecutionLookahead, ExecutionStage, Plan,
+};
 use infr_core::graph::{
     Activation, AttnMask, Dsv4CacheFormat, Graph, HyperGates, MoePrefetchHint, Op, SequenceSpan,
 };
 use infr_core::tensor::{DType, TensorDesc, TensorId};
 use infr_core::WeightSource;
 use infr_gguf::Gguf;
+
+fn paged_decode_stages_enabled(be: &dyn Backend, mtp: bool) -> bool {
+    !mtp && be.moe_paged() && !be.dense_paged()
+}
+
+fn execute_decode_stages(
+    be: &dyn Backend,
+    use_stages: bool,
+    first: Option<ExecutionStage<'_>>,
+    main: ExecutionStage<'_>,
+    input_ready: &mut dyn FnMut(usize) -> infr_core::error::Result<()>,
+    next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    next_stages: Option<ExecutionLookahead<'_>>,
+) -> infr_core::error::Result<()> {
+    match first {
+        Some(first) if use_stages => {
+            let stages = [first, main];
+            if let Some(next) = next_stages.filter(|next| next.stages.len() == stages.len()) {
+                be.execute_staged_lookahead(&stages, input_ready, Some(next))
+            } else {
+                be.execute_staged(&stages, input_ready, next)
+            }
+        }
+        Some(first) => {
+            // MTP and backends outside paged Decode retain their per-plan boundaries.
+            input_ready(0)?;
+            be.execute(first.plan, first.bindings)?;
+            input_ready(1)?;
+            be.execute_with_lookahead(main.plan, main.bindings, next)
+        }
+        None => {
+            input_ready(0)?;
+            be.execute_with_lookahead(main.plan, main.bindings, next)
+        }
+    }
+}
+
+/// Shared service token-row boundary, reached from ParallelSeam::run_token_group through
+/// generate_dense_vulkan_parallel_sampled_session. Full-graph selection happens before this
+/// call; only ordinary paged PLE splits enter staged preflight. MTP synchronization keeps its
+/// per-plan boundaries even when it is requested through the per-call hidden-state capture.
+#[allow(clippy::too_many_arguments)]
+fn execute_parallel_token_forward(
+    be: &dyn Backend,
+    has_ple: bool,
+    mtp: bool,
+    first: Option<ExecutionStage<'_>>,
+    main: ExecutionStage<'_>,
+    input_ready: &mut dyn FnMut(usize) -> infr_core::error::Result<()>,
+    next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    next_stages: Option<ExecutionLookahead<'_>>,
+) -> infr_core::error::Result<()> {
+    let staged_ple = has_ple && paged_decode_stages_enabled(be, mtp);
+    execute_decode_stages(be, staged_ple, first, main, input_ready, next, next_stages)
+}
+
+/// Immediate consumer for Qwen3.8 target hidden rows produced by ordinary Prefill. The buffer is
+/// borrowed only for this call, so implementations must finish any device work before returning.
+/// Keeping the hook device-facing lets MTP prime reuse the normal Prefill graph without downloading
+/// the four-stream residual to the host.
+pub(crate) trait MtpPrefillHiddenSink {
+    fn consume(
+        &mut self,
+        be: &dyn Backend,
+        tokens: &[u32],
+        target_hidden: &dyn Buffer,
+        start_pos: usize,
+        mrope: Option<&crate::seam::MropePlan>,
+        shared: crate::mtp::SharedWeights<'_>,
+    ) -> AResult<()>;
+}
+
+fn prefill_chunk_end(
+    start: usize,
+    end: usize,
+    rows: usize,
+    checkpoint_boundaries: &[Option<usize>; super::TURN_CHECKPOINT_COUNT],
+) -> usize {
+    let natural_end = start.saturating_add(rows).min(end);
+    checkpoint_boundaries
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&boundary| start < boundary && boundary < natural_end)
+        .min()
+        .unwrap_or(natural_end)
+}
+
+fn prefill_runtime_candidates(
+    c: &Config,
+    ec: &EngineConfig,
+    caps: &infr_core::backend::Capabilities,
+    max_ctx: usize,
+    target: usize,
+    ring: bool,
+    max_rows: usize,
+    k_fmt: DType,
+    v_fmt: DType,
+) -> Vec<(usize, u64)> {
+    let mut rows = vec![max_rows];
+    if !super::user_pinned_ubatch(ec) {
+        rows.extend(super::ubatch_fallbacks_below(max_rows));
+    }
+    rows.into_iter()
+        .map(|rows| {
+            // Only remove unused QSA width; preserve the other context-priced scratch and pads.
+            let reserve = super::runtime_reserve_at(c, caps, max_ctx, ring, rows, k_fmt, v_fmt)
+                .saturating_sub(super::qsa_indexer_scratch_bytes(c, max_ctx, rows))
+                .saturating_add(super::qsa_indexer_scratch_bytes(
+                    c,
+                    target.min(max_ctx),
+                    rows,
+                ));
+            (rows, reserve)
+        })
+        .collect()
+}
+
+fn prefill_uses_layer_ring(c: &Config, remaining: usize, ubatch: usize) -> bool {
+    c.moe.as_ref().is_some_and(|moe| {
+        remaining.min(ubatch).saturating_mul(moe.n_used) >= 3usize.saturating_mul(moe.n_expert)
+    })
+}
 
 /// Combined gate+up FFN upload decision (one GEMV/GEMM + GatedActFused instead of two Linears +
 /// GatedAct). Requires the backend to opt in (`Capabilities::combined_gu` — Vulkan; the CPU keeps
@@ -78,6 +204,97 @@ pub(crate) fn fuse_qkv_decision(
                 && c.layer_n_kv(l) == c.n_kv
                 && c.has_own_kv(l)
         })
+}
+
+/// Qwen3.8 QSA prepare fusion eligibility. The query and raw-key projections share one native
+/// weight only when every QSA layer uses the same dtype for both tensors. Keeping this decision
+/// session-wide makes the upload order and graph handles deterministic. The feature remains an
+/// explicit A/B candidate until model-level throughput and token-identity validation are run.
+fn qsa_prepare_pair_supported(query: Option<DType>, key: Option<DType>) -> bool {
+    query.is_some()
+        && query == key
+        && query.is_some_and(infr_vulkan::linear::native_dense_supported)
+}
+
+fn fuse_qsa_prepare_decision(
+    backend_support: bool,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+) -> bool {
+    let mut layers = (0..c.n_layer).filter(|&l| c.is_qwen_hybrid_attn_layer(l));
+    c.qwen4exp
+        && backend_support
+        && ec.kernels.vulkan.qsa_prepare_fused
+        && layers.clone().next().is_some()
+        && layers.all(|l| {
+            let dtype = |suffix: &str| {
+                let name = format!("blk.{l}.{suffix}");
+                g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
+            };
+            qsa_prepare_pair_supported(
+                dtype("indexer.q_proj.weight"),
+                dtype("indexer.k_proj.weight"),
+            )
+        })
+}
+
+/// Session-wide projection eligibility: keep the old F32 policy and independently gate Q8_0
+/// by backend support and the measured dimensions. No model-name or architecture matching.
+fn fuse_delta_ab_pairs_supported(
+    enabled: bool,
+    caps: &infr_core::backend::Capabilities,
+    in_f: usize,
+    out_f: usize,
+    pairs: impl IntoIterator<Item = (Option<DType>, Option<DType>)>,
+) -> bool {
+    if !enabled || !(caps.linear_pair_f32 || caps.linear_pair_q8) {
+        return false;
+    }
+    let mut found = false;
+    for pair in pairs {
+        match pair {
+            (None, None) => {}
+            (Some(DType::F32), Some(DType::F32)) if caps.linear_pair_f32 => found = true,
+            (Some(DType::Q8_0), Some(DType::Q8_0))
+                if caps.linear_pair_q8 && in_f == 2560 && out_f == 48 =>
+            {
+                found = true;
+            }
+            _ => return false,
+        }
+    }
+    found
+}
+
+fn fuse_delta_ab_decision(
+    caps: &infr_core::backend::Capabilities,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+) -> bool {
+    let dtype = |layer: usize, suffix: &str| {
+        let name = format!("blk.{layer}.{suffix}");
+        g.tensors().iter().find(|t| t.name == name).map(|t| t.dtype)
+    };
+    fuse_delta_ab_pairs_supported(
+        ec.kernels.delta_ab_fuse,
+        caps,
+        c.n_embd,
+        c.q35_num_v_heads(),
+        (0..c.n_layer).map(|layer| {
+            (
+                dtype(layer, "ssm_alpha.weight"),
+                dtype(layer, "ssm_beta.weight"),
+            )
+        }),
+    )
+}
+
+// Session eligibility already validated capabilities, dtypes and the Q8 shape. Preserve the
+// original F32 row policy; multi-row Q8 must keep the original two Linear graph nodes.
+fn delta_ab_pair_for_batch(fuse: bool, batch: usize, weight_dtype: DType) -> bool {
+    fuse && (batch == 1 || weight_dtype == DType::F32)
 }
 
 /// Ling KDA normally uploads Q/K/V as one fused projection. The official Tiny Q4_K_M GGUF uses
@@ -154,6 +371,115 @@ fn resident_after_gen(cur: &[u32], last_written: Option<usize>) -> Vec<u32> {
     }
 }
 
+fn lm_head_sampling_input(
+    graph: &mut Graph,
+    hidden: TensorId,
+    batch: usize,
+    logits_rows: usize,
+    dim: usize,
+) -> TensorId {
+    assert!(logits_rows > 0 && logits_rows <= batch);
+    if logits_rows == batch {
+        return hidden;
+    }
+    // Prefill rows come first; only the contiguous sampling suffix belongs to the LM head.
+    let suffix = graph.internal(TensorDesc::new(vec![logits_rows * dim], DType::F32));
+    graph.push(Op::Copy {
+        src: hidden,
+        src_off: ((batch - logits_rows) * dim) as u32,
+        dst: suffix,
+        dst_off: 0,
+        n: (logits_rows * dim) as u32,
+    });
+    suffix
+}
+
+fn parallel_lm_head_target(
+    graph: &mut Graph,
+    output: TensorId,
+    rows: usize,
+    vocab: usize,
+    independent: bool,
+) -> TensorId {
+    if independent && rows > 4 {
+        // Wide LM heads may use a 64-row tiled GEMM from five lanes onwards. Declare its
+        // row geometry so the backend reserves padding before expert LUTs become frozen,
+        // rather than allocating a large transient at the end of an already-pinned graph.
+        graph.internal(TensorDesc::new(vec![rows, vocab], DType::F32))
+    } else {
+        output
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResidentFullGraphModel {
+    /// The model has no host-produced data between L0 and L1, so Decode can enter the resident
+    /// backend as one uninterrupted graph at every context length.
+    NoHostInterlock,
+    /// Host-gathered PLE input makes the automatic overlap choice context-sensitive.
+    /// Preserve the existing short-context policy independently of model geometry.
+    PleInterlock,
+}
+
+fn resident_full_graph_model(c: &Config) -> Option<ResidentFullGraphModel> {
+    c.moe.as_ref()?;
+    if c.n_layer <= 1 {
+        return None;
+    }
+    if (0..c.n_layer).any(|layer| c.is_ple_layer(layer)) {
+        Some(ResidentFullGraphModel::PleInterlock)
+    } else {
+        Some(ResidentFullGraphModel::NoHostInterlock)
+    }
+}
+
+fn resident_auto_submit_layers(
+    c: &Config,
+    full_graph: bool,
+    context_tokens: usize,
+    lanes: usize,
+) -> usize {
+    match resident_full_graph_model(c) {
+        // Matched A/B favored two-layer lookahead for a single Qwen35 lane, while two active
+        // lanes were neutral-to-negative. Full-graph execution remains enabled for both.
+        Some(ResidentFullGraphModel::NoHostInterlock) if c.qwen35 && full_graph && lanes == 1 => 2,
+        Some(ResidentFullGraphModel::PleInterlock) if context_tokens > 96 * 1024 => 2,
+        _ => 1,
+    }
+}
+
+fn resident_full_graph_decode(
+    c: &Config,
+    ec: &EngineConfig,
+    backend: &str,
+    lanes: usize,
+    sample_from: usize,
+    capture_hidden: bool,
+    multimodal: bool,
+    context_tokens: usize,
+) -> bool {
+    let Some(model) = resident_full_graph_model(c) else {
+        return false;
+    };
+    let automatic = match model {
+        ResidentFullGraphModel::NoHostInterlock => true,
+        ResidentFullGraphModel::PleInterlock => context_tokens <= 96 * 1024,
+    };
+    ec.kernels
+        .vulkan
+        .decode_gpu_resident_full_graph
+        .unwrap_or(automatic)
+        && ec.kernels.vulkan.decode_gpu_resident
+        && backend == "vulkan"
+        && (1..=infr_vulkan::GPU_RESIDENT_MAX_ROWS).contains(&lanes)
+        && sample_from == 0
+        && !capture_hidden
+        && !multimodal
+        && !ec.spec.mtp
+        && !ec.paging.expert_prefetch
+        && ec.kernels.vulkan.cpu_miss_threads == 0
+}
+
 fn sampling_suffix_start(positions: &[usize], prompt_ends: &[usize]) -> AResult<usize> {
     if positions.len() != prompt_ends.len() {
         return Err(anyhow!(
@@ -178,6 +504,86 @@ fn sampling_suffix_start(positions: &[usize], prompt_ends: &[usize]) -> AResult<
     }
     Ok(start)
 }
+
+fn command_ahead_cohort_ready(positions: &[usize], prompt_ends: &[usize]) -> bool {
+    (1..=infr_core::backend::MAX_DECODE_ROWS).contains(&positions.len())
+        && positions.len() == prompt_ends.len()
+        && positions.iter().zip(prompt_ends).all(|(&position, &end)| {
+            position < u32::MAX as usize && position.checked_add(1).is_some_and(|next| next >= end)
+        })
+}
+
+fn parallel_decode_should_stop(
+    req: Option<&crate::sampling::RequestCtx>,
+    stop_batch: bool,
+    yield_requested: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    stop_batch
+        || crate::sampling::abort_requested(req)
+        || yield_requested
+            .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Account for sampled ids once, emit no EOS, and resolve all ACKs before another forward.
+/// Legacy callbacks keep their per-lane observation/delivery order for MTP and Lookup.
+#[allow(clippy::too_many_arguments)]
+fn deliver_parallel_token_step(
+    cfg: &Config,
+    ignore_eos: bool,
+    sample_from: usize,
+    next: &[u32],
+    generated: &mut [Vec<u32>],
+    curs: &mut [Vec<u32>],
+    reasoning_guards: &mut [crate::sampling::Qwen4ReasoningEosGuard],
+    on_token: &mut ParallelTokenCallback<'_>,
+    req: Option<&crate::sampling::RequestCtx>,
+    yield_requested: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    let mut visible = [(0usize, 0u32); infr_core::backend::MAX_DECODE_ROWS];
+    let mut visible_len = 0;
+    let mut stop_batch = false;
+    for (row, &token) in next.iter().enumerate() {
+        let lane = sample_from + row;
+        generated[lane].push(token);
+        reasoning_guards[lane].observe(cfg, token);
+        let is_eos = !ignore_eos && (cfg.eos_ids.contains(&token) || token == cfg.eos);
+        if is_eos {
+            stop_batch = true;
+            continue;
+        }
+        match &mut *on_token {
+            ParallelTokenCallback::Legacy(deliver) => {
+                if deliver(lane, token) {
+                    curs[lane].push(token);
+                } else {
+                    stop_batch = true;
+                }
+            }
+            ParallelTokenCallback::Batch(_) => {
+                visible[visible_len] = (lane, token);
+                visible_len += 1;
+            }
+        }
+    }
+    if let ParallelTokenCallback::Batch(deliver) = on_token {
+        if visible_len > 0 {
+            let visible = &visible[..visible_len];
+            let accepted = deliver(visible);
+            for &(lane, token) in visible {
+                if accepted[lane] {
+                    curs[lane].push(token);
+                } else {
+                    stop_batch = true;
+                }
+            }
+        }
+    }
+    parallel_decode_should_stop(req, stop_batch, yield_requested)
+}
+
+#[cfg(test)]
+#[path = "runner_token_delivery_tests.rs"]
+mod token_delivery_tests;
 
 /// Whether a contiguous slice of Qwen IMROPE rows is exactly representable by ordinary 1D RoPE.
 /// The Vulkan 1D kernel receives the first position and advances it once per row, so both the
@@ -595,7 +1001,7 @@ fn bind_parallel_layer_io<'a>(
     primary_wide: &'a Option<Box<dyn Buffer>>,
     primary_ple_embd: &'a Option<Box<dyn Buffer>>,
     primary_ple_state: &'a Option<Box<dyn Buffer>>,
-    wide: &'a dyn Buffer,
+    wide: Option<&'a dyn Buffer>,
     ple_embd: Option<&'a dyn Buffer>,
     peers: &'a [SeamKv],
     lane_indices: Option<&[usize]>,
@@ -617,8 +1023,8 @@ fn bind_parallel_layer_io<'a>(
         primary_ple_embd,
         primary_ple_state,
     );
-    if let Some(id) = h.qwen_wide {
-        b.bind(id, wide);
+    if let (Some(id), Some(buf)) = (h.qwen_wide, wide) {
+        b.bind(id, buf);
     }
     if let (Some(id), Some(buf)) = (h.ple_embd, ple_embd) {
         b.bind(id, buf);
@@ -876,6 +1282,9 @@ fn session_stable(
     // split form. INFR_NO_QKV_FUSE forces the split form for A/B (default unset = fuse; the split
     // form is bit-identical — same dots, same fixed-order sums).
     let fuse_qkv = fuse_qkv_decision(caps.combined_gu, g, c, ec);
+    let fuse_qsa_prepare = fuse_qsa_prepare_decision(caps.qsa_prepare, g, c, ec);
+    let fuse_delta_ab = fuse_delta_ab_decision(&caps, g, c, ec);
+    let fuse_qwen_hc_down_inject = caps.qwen_hc_down_inject && ec.kernels.qwen_hc_down_inject;
     let kda_qkv_fused = if c.bailingmoe3 {
         (0..c.n_layer)
             .map(|l| {
@@ -928,12 +1337,16 @@ fn session_stable(
         yarn_ff,
         fuse_gu,
         fuse_qkv,
+        fuse_qsa_prepare,
+        fuse_delta_ab,
+        fuse_qwen_hc_down_inject,
         kda_qkv_fused,
         moe_batched_ok,
     })
 }
 
 /// Handles into one freshly-built decode graph that the driver re-binds each step.
+#[derive(PartialEq, Eq)]
 pub(super) struct DecodeHandles {
     hidden: TensorId,
     positions: TensorId,
@@ -979,6 +1392,7 @@ pub(super) struct DecodeHandles {
     // the `[vocab]` logits. `None` when the build didn't append the op (sampling temp > 0, a
     // grammar constraint, or a multi-row logits build).
     tok_id: Option<TensorId>,
+    penalty_io: Option<(TensorId, TensorId)>,
     // Qwen3.8's caller-owned four-stream residual and PLE inputs. The wide residual is shared by
     // the layer-0 and layer-1..end plans; PLE inputs exist only on a span containing the PLE layer.
     qwen_wide: Option<TensorId>,
@@ -992,6 +1406,82 @@ pub(super) struct DecodeHandles {
     qsa_k_cache: Vec<Option<TensorId>>,
     qsa_block_cache: Vec<Option<TensorId>>,
     weights: Vec<TensorId>, // flat, in declaration == upload order
+}
+
+// A ready candidate may own commands recorded by execute_with_lookahead, even if EOS/ACK
+// prevents its execution. Release it on the caller under the same gate as executed plans.
+struct GatedDecodeCandidate<'a, T> {
+    candidate: Option<T>,
+    request: Option<&'a crate::sampling::RequestCtx>,
+}
+
+impl<T> Drop for GatedDecodeCandidate<'_, T> {
+    fn drop(&mut self) {
+        if self.candidate.is_some() {
+            let _gate = self.request.and_then(|request| request.gate_pass());
+            drop(self.candidate.take());
+        }
+    }
+}
+
+/// Counts are initialized from request-local CPU mirrors once per cohort. Thereafter only the
+/// actual committed ids cross to the GPU; rebuilding/reordering a cohort starts from its mirrors.
+struct GpuPenaltyBuffers {
+    counts: Box<dyn Buffer>,
+    control: Box<dyn Buffer>,
+}
+
+impl GpuPenaltyBuffers {
+    fn new(
+        be: &dyn Backend,
+        vocab: usize,
+        penalties: &[Option<&crate::sampling::Penalties>],
+    ) -> AResult<Self> {
+        let mut counts = vec![0f32; penalties.len() * vocab];
+        for (row, penalty) in penalties.iter().enumerate() {
+            if let Some(penalty) = penalty {
+                penalty.write_counts(&mut counts[row * vocab..(row + 1) * vocab]);
+            }
+        }
+        let buffers = Self {
+            counts: be.alloc_uninit(counts.len() * 4, BufferUsage::Activations)?,
+            control: be.alloc_uninit(penalties.len() * 16, BufferUsage::Staging)?,
+        };
+        be.upload(buffers.counts.as_ref(), bytemuck::cast_slice(&counts))?;
+        buffers.upload(
+            be,
+            penalties
+                .iter()
+                .enumerate()
+                .map(|(row, penalty)| Self::control_row(*penalty, None, row)),
+        )?;
+        Ok(buffers)
+    }
+
+    fn control_row(
+        penalty: Option<&crate::sampling::Penalties>,
+        previous: Option<u32>,
+        row: usize,
+    ) -> [u32; 4] {
+        penalty.map_or([0, 0, previous.unwrap_or(u32::MAX), row as u32], |p| {
+            p.gpu_control(previous, row)
+        })
+    }
+
+    fn upload(&self, be: &dyn Backend, rows: impl Iterator<Item = [u32; 4]>) -> AResult<()> {
+        let control = rows.collect::<Vec<_>>();
+        if !control.is_empty() {
+            be.upload(self.control.as_ref(), bytemuck::cast_slice(&control))?;
+        }
+        Ok(())
+    }
+
+    fn bind<'a>(&'a self, bindings: &mut Bindings<'a>, handles: &DecodeHandles) {
+        if let Some((counts, control)) = handles.penalty_io {
+            bindings.bind(counts, self.counts.as_ref());
+            bindings.bind(control, self.control.as_ref());
+        }
+    }
 }
 
 /// One serve slot with every pool-external, session-lifetime allocation already materialized.
@@ -1096,7 +1586,7 @@ fn allocate_pending_seam_slot(
         });
     }
 
-    let ple_state_buf = if cfg.qwen4exp {
+    let ple_state_buf = if (0..cfg.n_layer).any(|l| cfg.is_ple_layer(l)) {
         let hist = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
         Some(
             be.alloc(hist * cfg.hc_mult * cfg.n_embd * 4, BufferUsage::KvCache)
@@ -1119,7 +1609,7 @@ fn allocate_pending_seam_slot(
             )?;
         }
     }
-    let mtp_delta_ckpt = if ec.spec.mtp && cfg.qwen4exp {
+    let mtp_delta_ckpt = if super::target_verify_enabled(cfg, ec) {
         MtpDeltaCkpt::allocate_before_dynamic_kv(
             be,
             cfg,
@@ -1127,11 +1617,12 @@ fn allocate_pending_seam_slot(
             &vbufs,
             ple_state_buf.as_deref(),
             crate::mtp::DRAFT_TOKENS.saturating_sub(1),
+            ec.spec.mtp,
         )?
     } else {
         None
     };
-    let mtp_verify_bufs = (ec.spec.mtp && cfg.qwen4exp)
+    let mtp_verify_bufs = super::target_verify_enabled(cfg, ec)
         .then(|| QwenMtpVerifyBuffers::allocate(be, cfg))
         .transpose()?;
 
@@ -1153,7 +1644,7 @@ fn allocate_pending_seam_slot(
     let logits_buf = be
         .alloc(cfg.vocab * 4, BufferUsage::Readback)
         .map_err(|e| anyhow!("{e}"))?;
-    let ple_embd_buf = if cfg.qwen4exp {
+    let ple_embd_buf = if (0..cfg.n_layer).any(|l| cfg.is_ple_layer(l)) {
         let heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
         Some(
             be.alloc(heads * cfg.ple_head_dim * 4, BufferUsage::Staging)
@@ -1282,7 +1773,7 @@ fn finish_pending_seam_slot(
     })
 }
 
-struct ParallelDecodeRequest<'a> {
+struct ParallelDecodeRequest<'a, 'callback> {
     prompts: &'a [Vec<u32>],
     prompt_ends: &'a [usize],
     checkpoint_boundaries: &'a [[Option<usize>; super::TURN_CHECKPOINT_COUNT]],
@@ -1293,7 +1784,8 @@ struct ParallelDecodeRequest<'a> {
     decode_secs: &'a mut Vec<f64>,
     samplers: &'a mut [crate::sampling::ParallelSampler],
     reasoning_guards: &'a mut [crate::sampling::Qwen4ReasoningEosGuard],
-    on_token: &'a mut dyn FnMut(usize, u32) -> bool,
+    // The callback can borrow caller state longer than this request's local output buffers.
+    on_token: ParallelTokenCallback<'callback>,
     yield_requested: Option<&'a std::sync::atomic::AtomicBool>,
     hidden: Option<&'a mut [Vec<f32>]>,
 }
@@ -1367,6 +1859,8 @@ struct ParallelMtpVerifyRequest<'a> {
     ids: &'a mut Vec<Vec<u32>>,
     logits: &'a mut Vec<Vec<f32>>,
     hidden: &'a mut Vec<Vec<f32>>,
+    rows_per_lane: usize,
+    want_hidden: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1420,16 +1914,64 @@ pub(crate) fn generate_dense_backend(
         None,
         None,
         None,
-        false,
+        None,
+        None,
     )
 }
 
-/// Prime Qwen3.8 MTP over every uncached prompt row while projecting only the frontier row
-/// through the vocabulary head. The detached head needs every target hidden row, but the driver
-/// consumes only the final target token prediction; computing `[m, vocab]` logits here wastes
-/// work and can exceed a Vulkan arena shard for a large prompt.
+/// Continue one scheduler-prepared prompt through the ordinary chunked Prefill path. The prepared
+/// start and checkpoint boundaries must be preserved: preparing twice would discard a restored
+/// recurrent checkpoint, while dropping them would lose the next reusable turn checkpoints.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_dense_backend_verify_frontier(
+pub(crate) fn generate_dense_backend_prepared_prefill(
+    be: &dyn Backend,
+    bind_weight: &BindWeight,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    token_embd: TokenEmbd<'_>,
+    ple: Option<&PerLayerEmbd>,
+    prompt: &[u32],
+    state: &mut Option<SeamKv>,
+    want_ctx: usize,
+    prepared: PreparedParallelPrompt,
+) -> AResult<(Vec<u32>, GenStats)> {
+    generate_dense_backend_inner(
+        be,
+        bind_weight,
+        g,
+        cfg,
+        ec,
+        token_embd,
+        ple,
+        prompt,
+        0,
+        |_| {},
+        state,
+        want_ctx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(prepared),
+        None,
+    )
+}
+
+/// Prime Qwen3.8 through the ordinary chunked-Prefill path while streaming each completed target
+/// hidden chunk directly to the detached MTP head. Only the frontier logits are returned; hidden
+/// rows stay on the device and are consumed synchronously by `sink`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_dense_backend_mtp_prime(
     be: &dyn Backend,
     bind_weight: &BindWeight,
     g: &Gguf,
@@ -1439,9 +1981,9 @@ pub(crate) fn generate_dense_backend_verify_frontier(
     prompt: &[u32],
     state: &mut Option<SeamKv>,
     want_ctx: usize,
-    verify: &mut Vec<f32>,
-    verify_ids: &mut Vec<u32>,
-    h_out: &mut Vec<f32>,
+    logits: &mut Vec<f32>,
+    sink: &mut dyn MtpPrefillHiddenSink,
+    prepared: Option<PreparedParallelPrompt>,
     mm: Option<&crate::seam::MropePlan>,
     finish_fixed_allocations: Option<&dyn Fn() -> AResult<()>>,
 ) -> AResult<(Vec<u32>, GenStats)> {
@@ -1454,15 +1996,15 @@ pub(crate) fn generate_dense_backend_verify_frontier(
         token_embd,
         None,
         prompt,
-        0,
+        1,
         |_| {},
         state,
         want_ctx,
         None,
-        Some(verify),
-        Some(verify_ids),
         None,
-        Some(h_out),
+        None,
+        Some(logits),
+        None,
         None,
         None,
         None,
@@ -1471,12 +2013,13 @@ pub(crate) fn generate_dense_backend_verify_frontier(
         None,
         None,
         None,
-        true,
+        prepared,
+        Some(sink),
     )
 }
 
-/// Decode Qwen3.8 slots in one layer-synchronous graph while retaining independent positions,
-/// KV, QSA, PLE and sampler state for every row.
+/// Decode supported Qwen hybrid slots in one layer-synchronous graph while retaining independent
+/// positions, recurrent/KV state and sampler state for every row. QSA and PLE remain Qwen3.8-only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_dense_backend_parallel_sampled(
     be: &dyn Backend,
@@ -1496,7 +2039,7 @@ pub(crate) fn generate_dense_backend_parallel_sampled(
     want_ctx: usize,
     samplers: &mut [crate::sampling::ParallelSampler],
     reasoning_guards: &mut [crate::sampling::Qwen4ReasoningEosGuard],
-    on_token: &mut dyn FnMut(usize, u32) -> bool,
+    on_token: ParallelTokenCallback<'_>,
     yield_requested: Option<&std::sync::atomic::AtomicBool>,
     req: Option<&crate::sampling::RequestCtx>,
     capture_hidden: bool,
@@ -1563,7 +2106,8 @@ pub(crate) fn generate_dense_backend_parallel_sampled(
         Some(&mut parallel),
         None,
         None,
-        false,
+        None,
+        None,
     )?;
     let mut outputs = Vec::with_capacity(prompts.len());
     outputs.push(first);
@@ -1637,12 +2181,645 @@ pub(crate) fn generate_dense_backend_parallel_prefill(
         None,
         Some(&mut parallel),
         None,
-        false,
+        None,
+        None,
     )?;
     let mut stats = Vec::with_capacity(prompts.len());
     stats.push(primary_stats);
     stats.append(&mut peer_stats);
     Ok(stats)
+}
+
+/// The exact cold upload order, derived without reading tensor payloads. Placement and the
+/// loader use this same plan, including rewrites and generated constants.
+pub(super) struct ColdWeightPlan {
+    pub groups: Vec<Vec<String>>,
+    pub specs: Vec<super::WeightUploadSpec>,
+    layer_has_epb: Vec<bool>,
+    layer_fused_experts: Vec<bool>,
+    mtp_lm_head_index: usize,
+    mtp_token_embd_index: usize,
+}
+
+impl ColdWeightPlan {
+    pub fn footprint(&self) -> AResult<crate::weights::WeightFootprint> {
+        let mut fp = crate::weights::WeightFootprint {
+            dense: 0,
+            expert: 0,
+        };
+        for spec in &self.specs {
+            let target = if spec.name.contains("_exps") {
+                &mut fp.expert
+            } else {
+                &mut fp.dense
+            };
+            *target = target
+                .checked_add(spec.bytes as u64)
+                .ok_or_else(|| anyhow!("weight footprint overflow: {}", spec.name))?;
+        }
+        Ok(fp)
+    }
+}
+
+fn gpu_embed_enabled(
+    caps: &infr_core::Capabilities,
+    g: &Gguf,
+    c: &Config,
+    ec: &EngineConfig,
+) -> bool {
+    caps.embed_gather
+        && c.n_embd.is_multiple_of(32)
+        && ec.spec.gpu_embed
+        && g.tensors()
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype))
+}
+
+fn gpu_ple_enabled(g: &Gguf, c: &Config, gpu_embed: bool) -> bool {
+    gpu_embed
+        && c.n_embd_per_layer > 0
+        && (c.n_layer * c.n_embd_per_layer).is_multiple_of(32)
+        && g.tensors()
+            .iter()
+            .find(|t| t.name == "per_layer_token_embd.weight")
+            .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype))
+}
+
+pub(super) fn cold_weight_plan(
+    g: &Gguf,
+    c: &Config,
+    caps: &infr_core::Capabilities,
+    ec: &EngineConfig,
+) -> AResult<ColdWeightPlan> {
+    let ne = c.n_embd;
+    let max_hd = c.max_head_dim();
+    let gemma = c.gemma;
+    let gemma4 = c.gemma4;
+    let qk_norm = c.qk_norm;
+    let e2b = c.n_embd_per_layer > 0;
+    let gpu_embed = gpu_embed_enabled(caps, g, c, ec);
+    let gpu_ple = gpu_ple_enabled(g, c, gpu_embed);
+    let untied_lm = g.tensors().iter().any(|t| t.name == "output.weight");
+    let has_wv: Vec<bool> = (0..c.n_layer)
+        .map(|l| {
+            g.tensors()
+                .iter()
+                .any(|t| t.name == format!("blk.{l}.attn_v.weight"))
+        })
+        .collect();
+    let fuse_gu = fuse_gu_decision(caps.combined_gu, g, c);
+    let fuse_qkv = fuse_qkv_decision(caps.combined_gu, g, c, ec);
+    let fuse_qsa_prepare = fuse_qsa_prepare_decision(caps.qsa_prepare, g, c, ec);
+    let kda_qkv_fused = (0..c.n_layer)
+        .map(|l| {
+            if c.bailingmoe3 && !c.is_bailing_mla_layer(l) {
+                kda_qkv_is_fused(g, l)
+            } else {
+                Ok(false)
+            }
+        })
+        .collect::<AResult<Vec<_>>>()?;
+    let mut layer_has_epb = vec![false; c.n_layer];
+    let mut layer_fused_experts = vec![false; c.n_layer];
+    let mut weight_groups = Vec::<Vec<String>>::new();
+    let wload_count = std::cell::Cell::new(0usize);
+    let mut wload = |names: &[&str]| -> AResult<()> {
+        weight_groups.push(names.iter().map(|name| (*name).to_owned()).collect());
+        wload_count.set(wload_count.get() + 1);
+        Ok(())
+    };
+    for l in 0..c.n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        // qwen35 gated-DeltaNet linear-attention layer (see docs/qwen35.md): a wholly different
+        // mixer, no q/k/v/qk_norm/attn_output/bias at all. `false` for every non-qwen35 model.
+        let is_delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen_hybrid_attn_layer(l);
+        let is_mla = c.is_mla_layer(l);
+        let is_kda = c.bailingmoe3 && !is_mla;
+        // DeepSeek V4: neither MLA nor plain attention — single-head MQA KV, a low-rank grouped
+        // output projection, attention sinks, hyper-connections and up to two compressor blocks
+        // per layer. `false` for every other arch. See docs/deepseek.md § Stage 4.
+        let is_dsv4 = c.deepseek4;
+        if c.qwen4exp {
+            for name in [
+                "hc_attn_norm.weight",
+                "hc_attn_down.weight",
+                "hc_attn_up.weight",
+                "hc_attn_inject.weight",
+                "hc_ffn_norm.weight",
+                "hc_ffn_down.weight",
+                "hc_ffn_up.weight",
+                "hc_ffn_inject.weight",
+            ] {
+                wload(&[&p(name)])?;
+            }
+        } else {
+            wload(&[&p("attn_norm.weight")])?;
+        }
+        if is_mla {
+            // MLA: wq_a → q_a_norm → wq_b (or wq for lite), wkv_a_mqa, kv_a_norm, wk_b, wv_b, wo.
+            if !c.is_lite {
+                wload(&[&p("attn_q_a.weight")])?;
+                wload(&[&p("attn_q_a_norm.weight")])?;
+            }
+            wload(&[&p(if c.is_lite {
+                "attn_q.weight"
+            } else {
+                "attn_q_b.weight"
+            })])?;
+            wload(&[&p("attn_kv_a_mqa.weight")])?;
+            wload(&[&p("attn_kv_a_norm.weight")])?;
+            wload(&[&p("attn_k_b.weight")])?;
+            wload(&[&p("attn_v_b.weight")])?;
+            if c.bailingmoe3 {
+                wload(&[&p("attn_gate.weight")])?;
+            }
+            wload(&[&p("attn_output.weight")])?;
+            if c.deepseek32 {
+                // DeepSeek V3.2 lightning indexer (docs/deepseek.md § Stage 3), on EVERY
+                // layer — `deepseek32.cpp::load_arch_tensors` creates these five outside the
+                // dense-lead/MoE branch, so a dense-lead layer carries them too. `k_norm` is a
+                // mean-centred LayerNorm, hence a bias tensor alongside the weight under the
+                // one GGUF name (open question 8's shape, and the reason both are listed).
+                wload(&[&p("indexer.k_norm.weight")])?;
+                wload(&[&p("indexer.k_norm.bias")])?;
+                wload(&[&p("indexer.proj.weight")])?;
+                wload(&[&p("indexer.attn_k.weight")])?;
+                wload(&[&p("indexer.attn_q_b.weight")])?;
+            }
+        } else if is_dsv4 {
+            // `deepseek4.cpp::load_arch_tensors`, in its order. The Q path is deepseek2's LoRA
+            // triple verbatim; everything after it is V4's own.
+            wload(&[&p("attn_sinks.weight")])?;
+            wload(&[&p("attn_q_a.weight")])?;
+            wload(&[&p("attn_q_a_norm.weight")])?;
+            wload(&[&p("attn_q_b.weight")])?;
+            // ONE KV head for every query head (MQA): `attn_kv` is `[n_embd, head_dim]`, not a
+            // per-head bank. `attn_kv_a_norm` is `LLM_TENSOR_ATTN_KV_NORM`, which shares its
+            // on-disk name with deepseek2's `LLM_TENSOR_ATTN_KV_A_NORM` (docs/deepseek.md open
+            // question 8) — two enum values, one string, and no way to tell them apart on disk.
+            wload(&[&p("attn_kv.weight")])?;
+            wload(&[&p("attn_kv_a_norm.weight")])?;
+            // Low-rank GROUPED output projection: `wo_a` over `o_group_count` groups, then
+            // `wo_b` back to n_embd. There is no single `attn_output` here.
+            wload(&[&p("attn_output_a.weight")])?;
+            wload(&[&p("attn_output_b.weight")])?;
+            // Hyper-connections: one (fn, base, scale) triple wrapping the attention sublayer
+            // and another wrapping the FFN. Both are per-layer and unconditional.
+            for name in [
+                "hc_attn_fn.weight",
+                "hc_attn_base.weight",
+                "hc_attn_scale.weight",
+                "hc_ffn_fn.weight",
+                "hc_ffn_base.weight",
+                "hc_ffn_scale.weight",
+            ] {
+                wload(&[&p(name)])?;
+            }
+            // The per-layer compression ratio decides which tensors this layer HAS: 0 carries
+            // no compressor at all, 4 and 128 carry the attention compressor, and 4 alone adds
+            // the lightning indexer with its own compressor. `Config::from_gguf` has already
+            // refused any other value, so these two comparisons cover every layer.
+            let ratio = c.layer_compress_ratio(l);
+            if ratio != 0 {
+                for name in [
+                    "attn_compressor_kv.weight",
+                    "attn_compressor_gate.weight",
+                    "attn_compressor_ape.weight",
+                    "attn_compressor_norm.weight",
+                ] {
+                    wload(&[&p(name)])?;
+                }
+            }
+            if ratio == 4 {
+                // V4's indexer has no `attn_k` and no `k_norm`, unlike V3.2's: its keys come out
+                // of the compressor below, so `indexer_top_k` counts compressed BLOCKS.
+                for name in [
+                    "indexer.proj.weight",
+                    "indexer.attn_q_b.weight",
+                    "indexer_compressor_kv.weight",
+                    "indexer_compressor_gate.weight",
+                    "indexer_compressor_ape.weight",
+                    "indexer_compressor_norm.weight",
+                ] {
+                    wload(&[&p(name)])?;
+                }
+            }
+        } else if is_kda {
+            if kda_qkv_fused[l] {
+                wload(&[
+                    &p("attn_q.weight"),
+                    &p("attn_k.weight"),
+                    &p("attn_v.weight"),
+                ])?;
+            } else {
+                wload(&[&p("attn_q.weight"), &p("attn_k.weight")])?;
+                wload(&[&p("attn_v.weight")])?;
+            }
+            wload(&[
+                &p("ssm_conv1d_q.weight"),
+                &p("ssm_conv1d_k.weight"),
+                &p("ssm_conv1d_v.weight"),
+            ])?;
+            let forget = kda_projection_name(g, l, "ssm_f.weight", "ssm_f_a.weight")?;
+            wload(&[&forget])?;
+            wload(&[&p("ssm_beta.weight")])?;
+            wload(&[&p("ssm_a")])?;
+            wload(&[&p("ssm_dt.bias")])?;
+            wload(&[&p("ssm_norm.weight")])?;
+            let gate = kda_projection_name(g, l, "ssm_g.weight", "ssm_g_a.weight")?;
+            wload(&[&gate])?;
+            wload(&[&p("attn_output.weight")])?;
+        } else if is_delta {
+            wload(&[&p("attn_qkv.weight")])?;
+            wload(&[&p("attn_gate.weight")])?;
+            wload(&[&p("ssm_conv1d.weight")])?;
+            wload(&[&p("ssm_alpha.weight")])?;
+            wload(&[&p("ssm_beta.weight")])?;
+            wload(&[&p("ssm_a")])?;
+            wload(&[&p("ssm_dt.bias")])?;
+            wload(&[&p("ssm_norm.weight")])?;
+            wload(&[&p("ssm_out.weight")])?;
+        } else if fuse_qkv {
+            wload(&[
+                &p("attn_q.weight"),
+                &p("attn_k.weight"),
+                &p("attn_v.weight"),
+            ])?;
+        } else {
+            wload(&[&p("attn_q.weight")])?;
+            wload(&[&p("attn_k.weight")])?;
+            if has_wv[l] {
+                wload(&[&p("attn_v.weight")])?;
+            }
+        }
+        // Qwen2/2.5 q/k/v projection biases (small f32 [out_f] vectors). Loaded AFTER the q/k/v
+        // weights so the upload order matches the `wpush` order below.
+        if c.qkv_bias {
+            wload(&[&p("attn_q.bias")])?;
+            wload(&[&p("attn_k.bias")])?;
+            wload(&[&p("attn_v.bias")])?;
+        }
+        if qk_norm && !is_delta && !is_mla && !is_kda {
+            wload(&[&p("attn_q_norm.weight")])?;
+            wload(&[&p("attn_k_norm.weight")])?;
+        }
+        // V4's output projection is the low-rank `attn_output_a`/`_b` pair loaded above; it has
+        // no single `attn_output` tensor, so it is excluded here alongside MLA and DeltaNet.
+        if !is_delta && !is_mla && !is_kda && !is_dsv4 {
+            wload(&[&p("attn_output.weight")])?;
+        }
+        if c.qwen4exp && c.is_qwen_hybrid_attn_layer(l) {
+            if fuse_qsa_prepare {
+                wload(&[&p("indexer.k_norm.weight")])?;
+                wload(&[&p("indexer.q_norm.weight")])?;
+                wload(&[&p("indexer.q_proj.weight"), &p("indexer.k_proj.weight")])?;
+            } else {
+                for name in [
+                    "indexer.k_norm.weight",
+                    "indexer.k_proj.weight",
+                    "indexer.q_norm.weight",
+                    "indexer.q_proj.weight",
+                ] {
+                    wload(&[&p(name)])?;
+                }
+            }
+        }
+        if c.is_ple_layer(l) {
+            for name in [
+                "ple_key.weight",
+                "ple_value.weight",
+                "ple_norm_key.weight",
+                "ple_norm_query.weight",
+                "ple_norm_conv.weight",
+                "ple_conv1d.weight",
+            ] {
+                wload(&[&p(name)])?;
+            }
+        }
+        // bitnet SubLN: the attention-output RMSNorm sits BETWEEN the attention op and `wo` in
+        // the graph, but load order is arbitrary as long as `wpush` mirrors it — kept right
+        // after `attn_output` (its logical neighbor). `[n_embd]`, resident (small f32 norm).
+        if c.sub_norm && !is_delta {
+            wload(&[&p("attn_sub_norm.weight")])?;
+        }
+        if gemma {
+            wload(&[&p("post_attention_norm.weight")])?;
+        }
+        // qwen35 names its post-mixer/pre-FFN norm `post_attention_norm.weight` on BOTH layer
+        // kinds (not `ffn_norm.weight`) — same role (`lw.ffn_norm`), different tensor name.
+        let ffn_norm_name = if c.qwen35 {
+            "post_attention_norm.weight"
+        } else {
+            "ffn_norm.weight"
+        };
+        if !c.qwen4exp {
+            wload(&[&p(ffn_norm_name)])?;
+        }
+        if c.dual_moe() {
+            // Dual FFN: dense GeGLU (n_ff=2112) ∥ 128-expert MoE (fused gate_up_exps + a
+            // per-expert down scale), summed — see docs/diffusion-gemma.md's FFN wiring. Shared
+            // by diffusion-gemma and the autoregressive gemma4 MoE (26B-A4B); identical tensors.
+            // `fuse_gu`: one concatenated [2*nff,ne] gate+up tensor (see the comment at its
+            // definition) instead of two separate n_ff=2112 tensors.
+            if fuse_gu {
+                wload(&[&p("ffn_gate.weight"), &p("ffn_up.weight")])?;
+            } else {
+                wload(&[&p("ffn_gate.weight")])?;
+                wload(&[&p("ffn_up.weight")])?;
+            }
+            wload(&[&p("ffn_down.weight")])?;
+            wload(&[&p("post_ffw_norm_1.weight")])?;
+            wload(&[&p("pre_ffw_norm_2.weight")])?;
+            wload(&[&p("ffn_gate_inp.weight")])?;
+            wload(&[&p("ffn_gate_inp.scale")])?;
+            wload(&[&p("ffn_gate_up_exps.weight")])?;
+            wload(&[&p("ffn_down_exps.weight")])?;
+            wload(&[&p("ffn_down_exps.scale")])?;
+            wload(&[&p("post_ffw_norm_2.weight")])?;
+        } else if c.moe.is_some() && c.is_moe_layer(l) {
+            // qwen3moe / qwen35moe / llama4 (MoE layer): router + stacked per-expert gate/up/
+            // down banks. (llama4 interleaves dense layers on `moe_interleave_step`; those fall
+            // through to the dense branches below — Scout's step==1 makes every layer MoE.)
+            wload(&[&p("ffn_gate_inp.weight")])?;
+            let fused = g
+                .tensors()
+                .iter()
+                .any(|t| t.name == p("ffn_gate_up_exps.weight"));
+            layer_fused_experts[l] = fused;
+            if fused {
+                wload(&[&p("ffn_gate_up_exps.weight")])?;
+            } else {
+                wload(&[&p("ffn_gate_exps.weight")])?;
+                wload(&[&p("ffn_up_exps.weight")])?;
+            }
+            wload(&[&p("ffn_down_exps.weight")])?;
+            if c.deepseek2 || c.bailingmoe3 {
+                let ep_name = p("exp_probs_b.bias");
+                if g.tensors().iter().any(|t| t.name == ep_name) {
+                    wload(&[&ep_name])?;
+                    layer_has_epb[l] = true;
+                }
+            }
+            if c.deepseek4 {
+                // Hash-routed MoE: the first `hash_layer_count` layers pick their experts from
+                // a token-id → expert-id table INSTEAD of scoring the router bias, so the two
+                // tensors are mutually exclusive per layer — `deepseek4.cpp` creates exactly
+                // one of them. A V4 file is not optional about either (unlike deepseek2's
+                // `exp_probs_b`, which the pre-V3 GGUFs simply do not have).
+                if c.is_hash_moe_layer(l) {
+                    wload(&[&p("ffn_gate_tid2eid.weight")])?;
+                } else {
+                    wload(&[&p("exp_probs_b.bias")])?;
+                    layer_has_epb[l] = true;
+                }
+            }
+            if c.shexp_ff > 0 {
+                // Shared expert (qwen35moe / llama4): a dense SwiGLU FFN alongside the routed
+                // bank. qwen35moe gates it by a per-token sigmoid (`ffn_gate_inp_shexp`); llama4
+                // has no gate tensor and sums it in plain — see `FfnW::Moe`'s `shexp` field.
+                if c.shexp_gated {
+                    wload(&[&p("ffn_gate_inp_shexp.weight")])?;
+                }
+                wload(&[&p("ffn_gate_shexp.weight")])?;
+                wload(&[&p("ffn_up_shexp.weight")])?;
+                wload(&[&p("ffn_down_shexp.weight")])?;
+            }
+        } else if fuse_gu {
+            wload(&[&p("ffn_gate.weight"), &p("ffn_up.weight")])?;
+            wload(&[&p("ffn_down.weight")])?;
+        } else {
+            wload(&[&p("ffn_gate.weight")])?;
+            wload(&[&p("ffn_up.weight")])?;
+            wload(&[&p("ffn_down.weight")])?;
+        }
+        // bitnet SubLN: the FFN-intermediate RMSNorm (`[n_ff]`) applied BEFORE `ffn_down` in the
+        // graph; loaded here to mirror the `wpush` order below. Only bitnet is dense-gated AND
+        // `sub_norm`, so this never fires on a MoE/dual-FFN layer.
+        if c.sub_norm {
+            wload(&[&p("ffn_sub_norm.weight")])?;
+        }
+        if gemma {
+            wload(&[&p("post_ffw_norm.weight")])?;
+        }
+        if e2b {
+            // gemma4 E2B per-layer input-embedding application weights.
+            wload(&[&p("inp_gate.weight")])?;
+            wload(&[&p("proj.weight")])?;
+            wload(&[&p("post_norm.weight")])?;
+        }
+    }
+    // Qwen3.8's final grouped HC mixer replaces output_norm and is stored before the LM head.
+    // Every other architecture keeps the original output_norm-first order exactly.
+    if c.qwen4exp {
+        for name in [
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+        ] {
+            wload(&[name])?;
+        }
+    } else {
+        wload(&["output_norm.weight"])?;
+    }
+    // LM head = `output.weight`, or (tied) the quantized `token_embd.weight` mapped from the
+    // mmap and dequantized per-row by `Op::Linear` — same f32 values as the host embedding.
+    let mtp_lm_head_index = wload_count.get();
+    if g.tensors().iter().any(|t| t.name == "output.weight") {
+        wload(&["output.weight"])?;
+    } else {
+        wload(&["token_embd.weight"])?;
+    }
+    // DeepSeek V4's hyper-connection HEAD: the model-level triple that collapses the `hc_mult`
+    // parallel residual streams back to one vector before `output_norm`. Model-level, not
+    // per-layer (`output_hc_*`, no `blk.` prefix) — same standing as `output_norm`/`output`
+    // above, which is why they load here rather than in the layer loop.
+    if c.deepseek4 {
+        wload(&["output_hc_fn.weight"])?;
+        wload(&["output_hc_base.weight"])?;
+        wload(&["output_hc_scale.weight"])?;
+    }
+    // GPU embed gather: untied models upload the quantized token_embd as one extra weight
+    // slot (tied models reuse the lm_head slot above — same tensor). Order-sensitive:
+    // mirrors `build`'s `w_embd` wpush, right after `w_lm`.
+    let mut mtp_token_embd_index = mtp_lm_head_index;
+    if gpu_embed && untied_lm {
+        mtp_token_embd_index = wload_count.get();
+        wload(&["token_embd.weight"])?;
+    }
+    // gemma4-E2B on-device per-layer gather: the (large, quantized) per-layer token
+    // embedding table. Mirrors `build`'s `w_ple` wpush.
+    if gpu_ple {
+        wload(&["per_layer_token_embd.weight"])?;
+    }
+    // diffusion-gemma: top-level self-conditioning gated MLP. LOADED (occupies a weight-buffer
+    // slot like any other tensor) but NOT READ by any Op this phase — Phase 1 is the
+    // encoder-only causal prefill, which runs with self-conditioning permanently off (see
+    // docs/diffusion-gemma.md); the canvas denoise graph (Phase 2+) is the first reader.
+    // Loaded BEFORE the e2b block (mutually exclusive with it — no model is both) so the
+    // `debug_assert_eq!` below, which indexes `wspecs` directly, isn't straddled by a later
+    // `wload` call (the closure's mutable borrow of `wspecs` would conflict with that read).
+    if c.diffusion_gemma {
+        wload(&["self_cond_pre_norm.weight"])?;
+        wload(&["self_cond_gate.weight"])?;
+        wload(&["self_cond_up.weight"])?;
+        wload(&["self_cond_down.weight"])?;
+    }
+    // gemma4 E2B: the per-layer input-embedding projection weights, native-uploaded like any
+    // other weight (model_proj stays bf16 — the seam's native bf16 GEMV/GEMM reads it directly;
+    // proj_norm is f32). The GPU graph prologue (in `build`, below) runs the GEMV + RMSNorm that
+    // used to be a host loop. Declared here (in upload order) — `build` pushes the matching
+    // handles right after `w_lm`/before `v_ones`.
+    if e2b {
+        wload(&["per_layer_model_proj.weight"])?;
+        wload(&["per_layer_proj_norm.weight"])?;
+        // Sanity-check the two uploads landed with the shapes the GPU prologue assumes
+        // (model_proj is `[n_layer*npl, n_embd]`, proj_norm is `[npl]`).
+    }
+    let mut allocation_specs = weight_groups
+        .iter()
+        .map(|group| {
+            let names: Vec<&str> = group.iter().map(String::as_str).collect();
+            super::weight_upload::describe(c, g.tensors(), &names).map(|layout| layout.spec)
+        })
+        .collect::<AResult<Vec<_>>>()?;
+    // Weightless normalization constants are ordinary resident allocations too, in the same
+    // order as the uploads below. Include them so a missing allocation never steals a tail.
+    for (enabled, name, elements) in [
+        (gemma4, "@v_ones", max_hd),
+        (c.dual_moe(), "@router_ones", ne),
+        (c.kq_l2norm, "@qk_ones", c.head_dim),
+        (c.deepseek4, "@hc_ones", c.hc_mult.saturating_mul(ne)),
+    ] {
+        if enabled {
+            allocation_specs.push(super::WeightUploadSpec {
+                name: name.into(),
+                bytes: elements
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow!("weight constant size overflow: {name}"))?,
+                direct_mmap: false,
+            });
+        }
+    }
+    Ok(ColdWeightPlan {
+        groups: weight_groups,
+        specs: allocation_specs,
+        layer_has_epb,
+        layer_fused_experts,
+        mtp_lm_head_index,
+        mtp_token_embd_index,
+    })
+}
+
+fn take_verify_hidden_rows(hidden: &mut Vec<f32>, rows: std::ops::Range<usize>) -> Vec<f32> {
+    if rows.start == 0 && rows.end == hidden.len() {
+        std::mem::take(hidden)
+    } else {
+        hidden[rows].to_vec()
+    }
+}
+
+fn parallel_verify_rows(lengths: impl IntoIterator<Item = usize>) -> AResult<usize> {
+    let mut lengths = lengths.into_iter();
+    let rows = lengths
+        .next()
+        .ok_or_else(|| anyhow!("target Verify needs at least one lane"))?;
+    anyhow::ensure!(
+        (2..=crate::mtp::DRAFT_TOKENS).contains(&rows),
+        "target Verify suffix width {rows} must be 2..=4"
+    );
+    anyhow::ensure!(
+        lengths.all(|length| length == rows),
+        "target Verify needs uniform suffix widths across lanes"
+    );
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_parallel_target_verify(
+    be: &dyn Backend,
+    g: &Gguf,
+    cfg: &Config,
+    ec: &EngineConfig,
+    feeds: &[Vec<u32>],
+    mrope_plans: &[Option<&crate::seam::MropePlan>],
+    primary: &Option<SeamKv>,
+    peers: &[SeamKv],
+) -> AResult<usize> {
+    anyhow::ensure!(
+        super::target_verify_enabled(cfg, ec),
+        "target Verify is unsupported or its exact recurrent trace settings are disabled"
+    );
+    anyhow::ensure!(
+        be.name() == "vulkan"
+            && be.capabilities().embed_gather
+            && g.tensors()
+                .iter()
+                .find(|t| t.name == "token_embd.weight")
+                .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype)),
+        "target Verify requires supported GPU token embeddings"
+    );
+    anyhow::ensure!(
+        !feeds.is_empty()
+            && feeds.len() == mrope_plans.len()
+            && feeds.len() == peers.len() + 1
+            && primary.is_some(),
+        "target Verify needs one initialized target per feed"
+    );
+    anyhow::ensure!(
+        feeds.len() == 1 || cfg.supports_parallel_token_rows(),
+        "parallel target Verify lanes need validated independent-row bindings"
+    );
+    anyhow::ensure!(
+        !mrope_plans.iter().any(Option::is_some) || cfg.qwen35 || cfg.qwen4exp,
+        "multimodal target Verify needs the Qwen position participant"
+    );
+    anyhow::ensure!(
+        !mrope_plans.iter().any(Option::is_some) || mrope_plans[0].is_some(),
+        "multimodal target Verify must place a multimodal lane first"
+    );
+    let primary = primary.as_ref().expect("checked warm primary");
+    let mut lengths = Vec::with_capacity(feeds.len());
+    for (lane, (feed, slot)) in feeds
+        .iter()
+        .zip(std::iter::once(primary).chain(peers))
+        .enumerate()
+    {
+        let start = slot.cached_len();
+        let rows = feed
+            .len()
+            .checked_sub(start)
+            .ok_or_else(|| anyhow!("target Verify lane {lane} does not extend its target"))?;
+        anyhow::ensure!(
+            feed.len() <= slot.max_ctx()
+                && feed.len() <= u32::MAX as usize
+                && feed[..start] == slot.cached[..],
+            "target Verify lane {lane} must extend its exact committed prefix within capacity"
+        );
+        validate_token_ids(feed, cfg.vocab)?;
+        lengths.push(rows);
+    }
+    let rows = parallel_verify_rows(lengths)?;
+    for slot in std::iter::once(primary).chain(peers) {
+        slot.mtp_validate_delta_trace(rows)?;
+    }
+    let batch = rows
+        .checked_mul(feeds.len())
+        .filter(|&batch| batch <= u32::MAX as usize)
+        .ok_or_else(|| anyhow!("target Verify batch size overflows"))?;
+    let fixed = primary
+        .mtp_verify_bufs
+        .as_ref()
+        .ok_or_else(|| anyhow!("target Verify has no preallocated fixed buffers"))?;
+    anyhow::ensure!(
+        fixed.ids.len_bytes() / 4 >= batch
+            && fixed.positions.len_bytes() / 4 >= batch
+            && fixed.positions4.len_bytes() / 16 >= batch
+            && fixed.logits.len_bytes() / 4 / cfg.vocab.max(1) >= batch
+            && fixed.h_out.len_bytes() / 4 / super::target_verify_hidden_width(cfg).max(1) >= batch,
+        "target Verify fixed buffers cannot hold {batch} rows"
+    );
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1661,14 +2838,10 @@ pub(crate) fn generate_dense_backend_parallel_mtp_verify(
     ids: &mut Vec<Vec<u32>>,
     logits: &mut Vec<Vec<f32>>,
     hidden: &mut Vec<Vec<f32>>,
+    want_hidden: bool,
 ) -> AResult<()> {
-    anyhow::ensure!(
-        !feeds.is_empty()
-            && feeds.len() == mrope_plans.len()
-            && feeds.len() == peers.len() + 1
-            && primary.is_some(),
-        "parallel MTP VERIFY needs one initialized target per feed"
-    );
+    let rows_per_lane =
+        validate_parallel_target_verify(be, g, cfg, ec, feeds, mrope_plans, primary, peers)?;
     let prepared = std::iter::once(primary.as_ref().unwrap().cached_len())
         .chain(peers.iter().map(SeamKv::cached_len))
         .map(|start| PreparedParallelPrompt {
@@ -1684,6 +2857,8 @@ pub(crate) fn generate_dense_backend_parallel_mtp_verify(
         ids,
         logits,
         hidden,
+        rows_per_lane,
+        want_hidden,
     };
     generate_dense_backend_inner(
         be,
@@ -1711,7 +2886,8 @@ pub(crate) fn generate_dense_backend_parallel_mtp_verify(
         None,
         None,
         Some(&mut request),
-        false,
+        None,
+        None,
     )?;
     Ok(())
 }
@@ -1778,10 +2954,11 @@ fn generate_dense_backend_inner(
     finish_fixed_allocations: Option<&dyn Fn() -> AResult<()>>,
     // Vision request plan. `None` keeps every existing text-only graph and upload unchanged.
     mm: Option<&crate::seam::MropePlan>,
-    parallel_decode: Option<&mut ParallelDecodeRequest<'_>>,
+    parallel_decode: Option<&mut ParallelDecodeRequest<'_, '_>>,
     mut parallel_prefill: Option<&mut ParallelPrefillRequest<'_>>,
     parallel_mtp_verify: Option<&mut ParallelMtpVerifyRequest<'_>>,
-    verify_frontier_only: bool,
+    prepared_single: Option<PreparedParallelPrompt>,
+    mut mtp_prefill_sink: Option<&mut dyn MtpPrefillHiddenSink>,
 ) -> AResult<(Vec<u32>, GenStats)> {
     let c = cfg;
     let state_trace = ec.debug.state_trace;
@@ -1837,6 +3014,9 @@ fn generate_dense_backend_inner(
     let dec_out_scale = &stable.dec_out_scale;
     let fuse_gu = stable.fuse_gu;
     let fuse_qkv = stable.fuse_qkv;
+    let fuse_qsa_prepare = stable.fuse_qsa_prepare;
+    let fuse_delta_ab = stable.fuse_delta_ab;
+    let fuse_qwen_hc_down_inject = stable.fuse_qwen_hc_down_inject;
     let kda_qkv_fused = &stable.kda_qkv_fused;
     let moe_batched_ok = stable.moe_batched_ok;
 
@@ -1855,13 +3035,7 @@ fn generate_dense_backend_inner(
     // reuse the already-uploaded lm_head buffer (same tensor); untied models upload token_embd
     // once more (extra VRAM = its on-disk size). INFR_NO_GPU_EMBED forces the host path (A/B).
     let untied_lm = g.tensors().iter().any(|t| t.name == "output.weight");
-    let gpu_embed = caps.embed_gather
-        && c.n_embd.is_multiple_of(32)
-        && g.tensors()
-            .iter()
-            .find(|t| t.name == "token_embd.weight")
-            .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype))
-        && ec.spec.gpu_embed;
+    let gpu_embed = gpu_embed_enabled(&caps, g, c, ec);
     // DeepSeek V4 hash-routed MoE: `build` declares the token-id Input for its `Op::GatherI32`
     // selection gathers even when `gpu_embed` is false, so the decode loop uploads the id and the
     // binder binds it under this flag too. Mirrors `build`'s own `hash_gather` (which is per-SPAN;
@@ -1871,13 +3045,7 @@ fn generate_dense_backend_inner(
     // Op::EmbedGather, table = per_layer_token_embd, scale = sqrt(npl)) — the last host-side
     // per-token gather. Costs the quantized table's on-disk size in VRAM (uploaded once);
     // unlocks the chained decode for E2B (its host ipl gather was the stale-rows blocker).
-    let gpu_ple = gpu_embed
-        && e2b
-        && (c.n_layer * npl).is_multiple_of(32)
-        && g.tensors()
-            .iter()
-            .find(|t| t.name == "per_layer_token_embd.weight")
-            .is_some_and(|t| infr_vulkan::linear::embed_gather_supported(t.dtype));
+    let gpu_ple = gpu_ple_enabled(g, c, gpu_embed);
 
     // KV cache dtype, chosen PER-SIDE (K and V independent, like llama's --cache-type-k /
     // --cache-type-v). Q8_0 stores 34 bytes / 32 elems — half the f16 footprint and bandwidth.
@@ -1986,16 +3154,12 @@ fn generate_dense_backend_inner(
         // (CPU/Vulkan/Metal × one-shot/session/bench/serve) goes through — so no entry point can
         // load without it. The ticking lives in each backend's `alloc` (Weights/HostWeights);
         // backends without a display return a no-op scope. Guard drops when the init block ends.
-        let fp = crate::weights::weight_footprint(g);
-        let _weight_pb = be.weight_progress(Some(fp.dense + fp.expert));
         // ── upload weights in their NATIVE GGUF dtype (no host pre-dequant — the backend dequants
         //    lazily in `bytes_to_f32`, so a quant weight occupies ~quant size, not 8× f32). `wspecs`
         //    records each (dtype, numel) so `build` can declare the handle with the matching dtype; its
         //    order MUST equal the `g.weight()` order in `build` below. ──────────────────────────────────
         let mut wbufs: Vec<Box<dyn Buffer>> = Vec::new();
         let mut wspecs: Vec<(DType, usize)> = Vec::new();
-        let mut layer_has_epb = vec![false; c.n_layer];
-        let mut layer_fused_experts = vec![false; c.n_layer];
         // Load one weight (zero-copy mmap slice — no alloc, no memcpy) or CONCATENATE several into
         // one owned buffer (the combined gate+up upload; same dtype, row-major concat of [nff, ne]
         // tensors = a valid [k*nff, ne] tensor). Records the native dtype + element count so
@@ -2040,14 +3204,27 @@ fn generate_dense_backend_inner(
             }
             out
         };
-        let wload_count = std::cell::Cell::new(0usize);
+        // Enumerate the actual upload order once, before reading any weight payload. The very
+        // same groups then drive upload; no independent architecture-specific size estimator.
+        let weight_plan = cold_weight_plan(g, c, &caps, ec)?;
+        let _weight_pb = be.weight_progress(Some(weight_plan.footprint()?.total()));
+        let ColdWeightPlan {
+            groups: weight_groups,
+            specs: allocation_specs,
+            layer_has_epb,
+            layer_fused_experts,
+            mtp_lm_head_index,
+            mtp_token_embd_index,
+        } = weight_plan;
+        let mut allocation_batch = bind_weight.prepare(&allocation_specs)?;
         let mut wload = |names: &[&str]| -> AResult<()> {
             let info = |name: &str| {
-                g.tensors()
-                    .iter()
-                    .find(|t| t.name == name)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("tensor not found: {name}"))
+                super::weight_upload::resolve(c, g.tensors(), name).map(|view| view.info)
+            };
+            let source_bytes = |name: &str| -> AResult<infr_gguf::TensorBytes> {
+                let view = super::weight_upload::resolve(c, g.tensors(), name)?;
+                let bytes = g.tensor_bytes_arc(&view.source_name)?;
+                Ok(bytes.slice(view.source_offset..view.source_offset + view.info.nbytes)?)
             };
             // Bytes-per-row for the permute: a weight row is `n_embd` elements of the tensor's
             // dtype (block-aligned); a bias "row" is one f32.
@@ -2058,7 +3235,8 @@ fn generate_dense_backend_inner(
                     infr_gguf::nbytes(dt, c.n_embd)
                 }
             };
-            let (bytes, dt, numel) = if info(names[0])?.dtype == DType::I2S {
+            let layout = super::weight_upload::describe(c, g.tensors(), names)?;
+            let (bytes, dt, numel) = if layout.rewrite == super::weight_upload::Rewrite::I2sF16 {
                 // BitNet i2_s carries a per-TENSOR trailing f32 scale and an interleaved 128-group
                 // packing (see `DType::I2S`) — neither composes with the per-row weight streaming
                 // the seam does (permute_rows / row_bytes / the CPU Op::Linear all assume one quant
@@ -2074,7 +3252,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let f32v = crate::dequant_block(DType::I2S, &tb).map_err(|e| anyhow!("{e}"))?;
                     let f16: Vec<u8> = f32v
                         .iter()
@@ -2097,8 +3275,8 @@ fn generate_dense_backend_inner(
                 // f32 ONCE here — the same reason the I2S branch above dequants to f16 (no native
                 // dequant kernel). Without this the kernel indexes ~1M floats into a ~1/5-size
                 // quantized buffer → OOB GPU fault → device lost.
-                if c.qwen4exp && name.ends_with("ple_conv1d.weight") {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                if layout.rewrite == super::weight_upload::Rewrite::PleConvF32 {
+                    let tb = source_bytes(name)?;
                     let src = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let channels = c.hc_mult * c.n_embd;
                     let src_k = c.ple_conv_kernel;
@@ -2117,19 +3295,14 @@ fn generate_dense_backend_inner(
                     }
                     let bytes = expanded.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, expanded.len())
-                } else if ((c.deepseek2 || c.bailingmoe3)
-                    && (name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight")))
-                    || (c.deepseek4
-                        && (name.contains("_compressor_ape.weight")
-                            || name.contains("_compressor_norm.weight")))
-                {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                } else if layout.rewrite == super::weight_upload::Rewrite::AbsorbedF32 {
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     let f32v = crate::dequant_block(i.dtype, &tb).map_err(|e| anyhow!("{e}"))?;
                     let bytes: Vec<u8> = f32v.iter().flat_map(|&x| x.to_le_bytes()).collect();
                     (WBytes::Owned(bytes), DType::F32, numel)
                 } else {
-                    let tb = g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?;
+                    let tb = source_bytes(name)?;
                     let numel = i.shape.iter().product();
                     match qk_perm_heads(name) {
                         Some(heads) => {
@@ -2158,7 +3331,7 @@ fn generate_dense_backend_inner(
                         return Err(anyhow!("wload concat dtype mismatch: {names:?}"));
                     }
                     numel += i.shape.iter().product::<usize>();
-                    parts.push(g.tensor_bytes_arc(name).map_err(|e| anyhow!("{e}"))?);
+                    parts.push(source_bytes(name)?);
                     permuted |= qk_perm_heads(name).is_some();
                 }
                 if !permuted {
@@ -2178,393 +3351,25 @@ fn generate_dense_backend_inner(
             };
             // bind_weight returns the EFFECTIVE dtype the buffer holds (the GPU binder may convert float
             // weights to f16), so the graph declares the handle to match what the backend will read.
+            if (bytes.len(), dt, numel) != (layout.spec.bytes, layout.dtype, layout.numel) {
+                return Err(anyhow!(
+                    "weight upload layout drift for {}: planned {:?}, actual {:?}",
+                    names[0],
+                    (layout.spec.bytes, layout.dtype, layout.numel),
+                    (bytes.len(), dt, numel)
+                ));
+            }
             let (buf, eff_dt) = bind_weight(names[0], bytes, dt, numel)
                 .with_context(|| format!("bind fixed weight `{}`", names[0]))?;
             wbufs.push(buf);
             wspecs.push((eff_dt, numel));
-            wload_count.set(wload_count.get() + 1);
             Ok(())
         };
-        for l in 0..c.n_layer {
-            let p = |s: &str| format!("blk.{l}.{s}");
-            // qwen35 gated-DeltaNet linear-attention layer (see docs/qwen35.md): a wholly different
-            // mixer, no q/k/v/qk_norm/attn_output/bias at all. `false` for every non-qwen35 model.
-            let is_delta = (c.qwen35 || c.qwen4exp) && !c.is_qwen_hybrid_attn_layer(l);
-            let is_mla = c.is_mla_layer(l);
-            let is_kda = c.bailingmoe3 && !is_mla;
-            // DeepSeek V4: neither MLA nor plain attention — single-head MQA KV, a low-rank grouped
-            // output projection, attention sinks, hyper-connections and up to two compressor blocks
-            // per layer. `false` for every other arch. See docs/deepseek.md § Stage 4.
-            let is_dsv4 = c.deepseek4;
-            if c.qwen4exp {
-                for name in [
-                    "hc_attn_norm.weight",
-                    "hc_attn_down.weight",
-                    "hc_attn_up.weight",
-                    "hc_attn_inject.weight",
-                    "hc_ffn_norm.weight",
-                    "hc_ffn_down.weight",
-                    "hc_ffn_up.weight",
-                    "hc_ffn_inject.weight",
-                ] {
-                    wload(&[&p(name)])?;
-                }
-            } else {
-                wload(&[&p("attn_norm.weight")])?;
-            }
-            if is_mla {
-                // MLA: wq_a → q_a_norm → wq_b (or wq for lite), wkv_a_mqa, kv_a_norm, wk_b, wv_b, wo.
-                if !c.is_lite {
-                    wload(&[&p("attn_q_a.weight")])?;
-                    wload(&[&p("attn_q_a_norm.weight")])?;
-                }
-                wload(&[&p(if c.is_lite {
-                    "attn_q.weight"
-                } else {
-                    "attn_q_b.weight"
-                })])?;
-                wload(&[&p("attn_kv_a_mqa.weight")])?;
-                wload(&[&p("attn_kv_a_norm.weight")])?;
-                wload(&[&p("attn_k_b.weight")])?;
-                wload(&[&p("attn_v_b.weight")])?;
-                if c.bailingmoe3 {
-                    wload(&[&p("attn_gate.weight")])?;
-                }
-                wload(&[&p("attn_output.weight")])?;
-                if c.deepseek32 {
-                    // DeepSeek V3.2 lightning indexer (docs/deepseek.md § Stage 3), on EVERY
-                    // layer — `deepseek32.cpp::load_arch_tensors` creates these five outside the
-                    // dense-lead/MoE branch, so a dense-lead layer carries them too. `k_norm` is a
-                    // mean-centred LayerNorm, hence a bias tensor alongside the weight under the
-                    // one GGUF name (open question 8's shape, and the reason both are listed).
-                    wload(&[&p("indexer.k_norm.weight")])?;
-                    wload(&[&p("indexer.k_norm.bias")])?;
-                    wload(&[&p("indexer.proj.weight")])?;
-                    wload(&[&p("indexer.attn_k.weight")])?;
-                    wload(&[&p("indexer.attn_q_b.weight")])?;
-                }
-            } else if is_dsv4 {
-                // `deepseek4.cpp::load_arch_tensors`, in its order. The Q path is deepseek2's LoRA
-                // triple verbatim; everything after it is V4's own.
-                wload(&[&p("attn_sinks.weight")])?;
-                wload(&[&p("attn_q_a.weight")])?;
-                wload(&[&p("attn_q_a_norm.weight")])?;
-                wload(&[&p("attn_q_b.weight")])?;
-                // ONE KV head for every query head (MQA): `attn_kv` is `[n_embd, head_dim]`, not a
-                // per-head bank. `attn_kv_a_norm` is `LLM_TENSOR_ATTN_KV_NORM`, which shares its
-                // on-disk name with deepseek2's `LLM_TENSOR_ATTN_KV_A_NORM` (docs/deepseek.md open
-                // question 8) — two enum values, one string, and no way to tell them apart on disk.
-                wload(&[&p("attn_kv.weight")])?;
-                wload(&[&p("attn_kv_a_norm.weight")])?;
-                // Low-rank GROUPED output projection: `wo_a` over `o_group_count` groups, then
-                // `wo_b` back to n_embd. There is no single `attn_output` here.
-                wload(&[&p("attn_output_a.weight")])?;
-                wload(&[&p("attn_output_b.weight")])?;
-                // Hyper-connections: one (fn, base, scale) triple wrapping the attention sublayer
-                // and another wrapping the FFN. Both are per-layer and unconditional.
-                for name in [
-                    "hc_attn_fn.weight",
-                    "hc_attn_base.weight",
-                    "hc_attn_scale.weight",
-                    "hc_ffn_fn.weight",
-                    "hc_ffn_base.weight",
-                    "hc_ffn_scale.weight",
-                ] {
-                    wload(&[&p(name)])?;
-                }
-                // The per-layer compression ratio decides which tensors this layer HAS: 0 carries
-                // no compressor at all, 4 and 128 carry the attention compressor, and 4 alone adds
-                // the lightning indexer with its own compressor. `Config::from_gguf` has already
-                // refused any other value, so these two comparisons cover every layer.
-                let ratio = c.layer_compress_ratio(l);
-                if ratio != 0 {
-                    for name in [
-                        "attn_compressor_kv.weight",
-                        "attn_compressor_gate.weight",
-                        "attn_compressor_ape.weight",
-                        "attn_compressor_norm.weight",
-                    ] {
-                        wload(&[&p(name)])?;
-                    }
-                }
-                if ratio == 4 {
-                    // V4's indexer has no `attn_k` and no `k_norm`, unlike V3.2's: its keys come out
-                    // of the compressor below, so `indexer_top_k` counts compressed BLOCKS.
-                    for name in [
-                        "indexer.proj.weight",
-                        "indexer.attn_q_b.weight",
-                        "indexer_compressor_kv.weight",
-                        "indexer_compressor_gate.weight",
-                        "indexer_compressor_ape.weight",
-                        "indexer_compressor_norm.weight",
-                    ] {
-                        wload(&[&p(name)])?;
-                    }
-                }
-            } else if is_kda {
-                if kda_qkv_fused[l] {
-                    wload(&[
-                        &p("attn_q.weight"),
-                        &p("attn_k.weight"),
-                        &p("attn_v.weight"),
-                    ])?;
-                } else {
-                    wload(&[&p("attn_q.weight"), &p("attn_k.weight")])?;
-                    wload(&[&p("attn_v.weight")])?;
-                }
-                wload(&[
-                    &p("ssm_conv1d_q.weight"),
-                    &p("ssm_conv1d_k.weight"),
-                    &p("ssm_conv1d_v.weight"),
-                ])?;
-                let forget = kda_projection_name(g, l, "ssm_f.weight", "ssm_f_a.weight")?;
-                wload(&[&forget])?;
-                wload(&[&p("ssm_beta.weight")])?;
-                wload(&[&p("ssm_a")])?;
-                wload(&[&p("ssm_dt.bias")])?;
-                wload(&[&p("ssm_norm.weight")])?;
-                let gate = kda_projection_name(g, l, "ssm_g.weight", "ssm_g_a.weight")?;
-                wload(&[&gate])?;
-                wload(&[&p("attn_output.weight")])?;
-            } else if is_delta {
-                wload(&[&p("attn_qkv.weight")])?;
-                wload(&[&p("attn_gate.weight")])?;
-                wload(&[&p("ssm_conv1d.weight")])?;
-                wload(&[&p("ssm_alpha.weight")])?;
-                wload(&[&p("ssm_beta.weight")])?;
-                wload(&[&p("ssm_a")])?;
-                wload(&[&p("ssm_dt.bias")])?;
-                wload(&[&p("ssm_norm.weight")])?;
-                wload(&[&p("ssm_out.weight")])?;
-            } else if fuse_qkv {
-                wload(&[
-                    &p("attn_q.weight"),
-                    &p("attn_k.weight"),
-                    &p("attn_v.weight"),
-                ])?;
-            } else {
-                wload(&[&p("attn_q.weight")])?;
-                wload(&[&p("attn_k.weight")])?;
-                if has_wv[l] {
-                    wload(&[&p("attn_v.weight")])?;
-                }
-            }
-            // Qwen2/2.5 q/k/v projection biases (small f32 [out_f] vectors). Loaded AFTER the q/k/v
-            // weights so the upload order matches the `wpush` order below.
-            if c.qkv_bias {
-                wload(&[&p("attn_q.bias")])?;
-                wload(&[&p("attn_k.bias")])?;
-                wload(&[&p("attn_v.bias")])?;
-            }
-            if qk_norm && !is_delta && !is_mla && !is_kda {
-                wload(&[&p("attn_q_norm.weight")])?;
-                wload(&[&p("attn_k_norm.weight")])?;
-            }
-            // V4's output projection is the low-rank `attn_output_a`/`_b` pair loaded above; it has
-            // no single `attn_output` tensor, so it is excluded here alongside MLA and DeltaNet.
-            if !is_delta && !is_mla && !is_kda && !is_dsv4 {
-                wload(&[&p("attn_output.weight")])?;
-            }
-            if c.qwen4exp && c.is_qwen_hybrid_attn_layer(l) {
-                for name in [
-                    "indexer.k_norm.weight",
-                    "indexer.k_proj.weight",
-                    "indexer.q_norm.weight",
-                    "indexer.q_proj.weight",
-                ] {
-                    wload(&[&p(name)])?;
-                }
-            }
-            if c.is_ple_layer(l) {
-                for name in [
-                    "ple_key.weight",
-                    "ple_value.weight",
-                    "ple_norm_key.weight",
-                    "ple_norm_query.weight",
-                    "ple_norm_conv.weight",
-                    "ple_conv1d.weight",
-                ] {
-                    wload(&[&p(name)])?;
-                }
-            }
-            // bitnet SubLN: the attention-output RMSNorm sits BETWEEN the attention op and `wo` in
-            // the graph, but load order is arbitrary as long as `wpush` mirrors it — kept right
-            // after `attn_output` (its logical neighbor). `[n_embd]`, resident (small f32 norm).
-            if c.sub_norm && !is_delta {
-                wload(&[&p("attn_sub_norm.weight")])?;
-            }
-            if gemma {
-                wload(&[&p("post_attention_norm.weight")])?;
-            }
-            // qwen35 names its post-mixer/pre-FFN norm `post_attention_norm.weight` on BOTH layer
-            // kinds (not `ffn_norm.weight`) — same role (`lw.ffn_norm`), different tensor name.
-            let ffn_norm_name = if c.qwen35 {
-                "post_attention_norm.weight"
-            } else {
-                "ffn_norm.weight"
-            };
-            if !c.qwen4exp {
-                wload(&[&p(ffn_norm_name)])?;
-            }
-            if c.dual_moe() {
-                // Dual FFN: dense GeGLU (n_ff=2112) ∥ 128-expert MoE (fused gate_up_exps + a
-                // per-expert down scale), summed — see docs/diffusion-gemma.md's FFN wiring. Shared
-                // by diffusion-gemma and the autoregressive gemma4 MoE (26B-A4B); identical tensors.
-                // `fuse_gu`: one concatenated [2*nff,ne] gate+up tensor (see the comment at its
-                // definition) instead of two separate n_ff=2112 tensors.
-                if fuse_gu {
-                    wload(&[&p("ffn_gate.weight"), &p("ffn_up.weight")])?;
-                } else {
-                    wload(&[&p("ffn_gate.weight")])?;
-                    wload(&[&p("ffn_up.weight")])?;
-                }
-                wload(&[&p("ffn_down.weight")])?;
-                wload(&[&p("post_ffw_norm_1.weight")])?;
-                wload(&[&p("pre_ffw_norm_2.weight")])?;
-                wload(&[&p("ffn_gate_inp.weight")])?;
-                wload(&[&p("ffn_gate_inp.scale")])?;
-                wload(&[&p("ffn_gate_up_exps.weight")])?;
-                wload(&[&p("ffn_down_exps.weight")])?;
-                wload(&[&p("ffn_down_exps.scale")])?;
-                wload(&[&p("post_ffw_norm_2.weight")])?;
-            } else if c.moe.is_some() && c.is_moe_layer(l) {
-                // qwen3moe / qwen35moe / llama4 (MoE layer): router + stacked per-expert gate/up/
-                // down banks. (llama4 interleaves dense layers on `moe_interleave_step`; those fall
-                // through to the dense branches below — Scout's step==1 makes every layer MoE.)
-                wload(&[&p("ffn_gate_inp.weight")])?;
-                let fused = g
-                    .tensors()
-                    .iter()
-                    .any(|t| t.name == p("ffn_gate_up_exps.weight"));
-                layer_fused_experts[l] = fused;
-                if fused {
-                    wload(&[&p("ffn_gate_up_exps.weight")])?;
-                } else {
-                    wload(&[&p("ffn_gate_exps.weight")])?;
-                    wload(&[&p("ffn_up_exps.weight")])?;
-                }
-                wload(&[&p("ffn_down_exps.weight")])?;
-                if c.deepseek2 || c.bailingmoe3 {
-                    let ep_name = p("exp_probs_b.bias");
-                    if g.tensors().iter().any(|t| t.name == ep_name) {
-                        wload(&[&ep_name])?;
-                        layer_has_epb[l] = true;
-                    }
-                }
-                if c.deepseek4 {
-                    // Hash-routed MoE: the first `hash_layer_count` layers pick their experts from
-                    // a token-id → expert-id table INSTEAD of scoring the router bias, so the two
-                    // tensors are mutually exclusive per layer — `deepseek4.cpp` creates exactly
-                    // one of them. A V4 file is not optional about either (unlike deepseek2's
-                    // `exp_probs_b`, which the pre-V3 GGUFs simply do not have).
-                    if c.is_hash_moe_layer(l) {
-                        wload(&[&p("ffn_gate_tid2eid.weight")])?;
-                    } else {
-                        wload(&[&p("exp_probs_b.bias")])?;
-                        layer_has_epb[l] = true;
-                    }
-                }
-                if c.shexp_ff > 0 {
-                    // Shared expert (qwen35moe / llama4): a dense SwiGLU FFN alongside the routed
-                    // bank. qwen35moe gates it by a per-token sigmoid (`ffn_gate_inp_shexp`); llama4
-                    // has no gate tensor and sums it in plain — see `FfnW::Moe`'s `shexp` field.
-                    if c.shexp_gated {
-                        wload(&[&p("ffn_gate_inp_shexp.weight")])?;
-                    }
-                    wload(&[&p("ffn_gate_shexp.weight")])?;
-                    wload(&[&p("ffn_up_shexp.weight")])?;
-                    wload(&[&p("ffn_down_shexp.weight")])?;
-                }
-            } else if fuse_gu {
-                wload(&[&p("ffn_gate.weight"), &p("ffn_up.weight")])?;
-                wload(&[&p("ffn_down.weight")])?;
-            } else {
-                wload(&[&p("ffn_gate.weight")])?;
-                wload(&[&p("ffn_up.weight")])?;
-                wload(&[&p("ffn_down.weight")])?;
-            }
-            // bitnet SubLN: the FFN-intermediate RMSNorm (`[n_ff]`) applied BEFORE `ffn_down` in the
-            // graph; loaded here to mirror the `wpush` order below. Only bitnet is dense-gated AND
-            // `sub_norm`, so this never fires on a MoE/dual-FFN layer.
-            if c.sub_norm {
-                wload(&[&p("ffn_sub_norm.weight")])?;
-            }
-            if gemma {
-                wload(&[&p("post_ffw_norm.weight")])?;
-            }
-            if e2b {
-                // gemma4 E2B per-layer input-embedding application weights.
-                wload(&[&p("inp_gate.weight")])?;
-                wload(&[&p("proj.weight")])?;
-                wload(&[&p("post_norm.weight")])?;
-            }
+        for group in &weight_groups {
+            let names: Vec<&str> = group.iter().map(String::as_str).collect();
+            wload(&names)?;
         }
-        // Qwen3.8's final grouped HC mixer replaces output_norm and is stored before the LM head.
-        // Every other architecture keeps the original output_norm-first order exactly.
-        if c.qwen4exp {
-            for name in [
-                "output_hc_norm.weight",
-                "output_hc_down.weight",
-                "output_hc_up.weight",
-            ] {
-                wload(&[name])?;
-            }
-        } else {
-            wload(&["output_norm.weight"])?;
-        }
-        // LM head = `output.weight`, or (tied) the quantized `token_embd.weight` mapped from the
-        // mmap and dequantized per-row by `Op::Linear` — same f32 values as the host embedding.
-        let mtp_lm_head_index = wload_count.get();
-        if g.tensors().iter().any(|t| t.name == "output.weight") {
-            wload(&["output.weight"])?;
-        } else {
-            wload(&["token_embd.weight"])?;
-        }
-        // DeepSeek V4's hyper-connection HEAD: the model-level triple that collapses the `hc_mult`
-        // parallel residual streams back to one vector before `output_norm`. Model-level, not
-        // per-layer (`output_hc_*`, no `blk.` prefix) — same standing as `output_norm`/`output`
-        // above, which is why they load here rather than in the layer loop.
-        if c.deepseek4 {
-            wload(&["output_hc_fn.weight"])?;
-            wload(&["output_hc_base.weight"])?;
-            wload(&["output_hc_scale.weight"])?;
-        }
-        // GPU embed gather: untied models upload the quantized token_embd as one extra weight
-        // slot (tied models reuse the lm_head slot above — same tensor). Order-sensitive:
-        // mirrors `build`'s `w_embd` wpush, right after `w_lm`.
-        let mut mtp_token_embd_index = mtp_lm_head_index;
-        if gpu_embed && untied_lm {
-            mtp_token_embd_index = wload_count.get();
-            wload(&["token_embd.weight"])?;
-        }
-        // gemma4-E2B on-device per-layer gather: the (large, quantized) per-layer token
-        // embedding table. Mirrors `build`'s `w_ple` wpush.
-        if gpu_ple {
-            wload(&["per_layer_token_embd.weight"])?;
-        }
-        // diffusion-gemma: top-level self-conditioning gated MLP. LOADED (occupies a weight-buffer
-        // slot like any other tensor) but NOT READ by any Op this phase — Phase 1 is the
-        // encoder-only causal prefill, which runs with self-conditioning permanently off (see
-        // docs/diffusion-gemma.md); the canvas denoise graph (Phase 2+) is the first reader.
-        // Loaded BEFORE the e2b block (mutually exclusive with it — no model is both) so the
-        // `debug_assert_eq!` below, which indexes `wspecs` directly, isn't straddled by a later
-        // `wload` call (the closure's mutable borrow of `wspecs` would conflict with that read).
-        if c.diffusion_gemma {
-            wload(&["self_cond_pre_norm.weight"])?;
-            wload(&["self_cond_gate.weight"])?;
-            wload(&["self_cond_up.weight"])?;
-            wload(&["self_cond_down.weight"])?;
-        }
-        // gemma4 E2B: the per-layer input-embedding projection weights, native-uploaded like any
-        // other weight (model_proj stays bf16 — the seam's native bf16 GEMV/GEMM reads it directly;
-        // proj_norm is f32). The GPU graph prologue (in `build`, below) runs the GEMV + RMSNorm that
-        // used to be a host loop. Declared here (in upload order) — `build` pushes the matching
-        // handles right after `w_lm`/before `v_ones`.
         if e2b {
-            wload(&["per_layer_model_proj.weight"])?;
-            wload(&["per_layer_proj_norm.weight"])?;
-            // Sanity-check the two uploads landed with the shapes the GPU prologue assumes
-            // (model_proj is `[n_layer*npl, n_embd]`, proj_norm is `[npl]`).
             debug_assert_eq!(wspecs[wspecs.len() - 2].1, c.n_layer * npl * ne);
             debug_assert_eq!(wspecs[wspecs.len() - 1].1, npl);
         }
@@ -2622,20 +3427,12 @@ fn generate_dense_backend_inner(
             wbufs.push(b);
             wspecs.push((DType::F32, c.hc_mult * ne));
         }
-        // Qwen3.8 grouped RMSNorm reduces each n_embd-wide stream independently before applying
-        // its full hc*n_embd affine. One n_embd-wide unit vector supplies the weightless first
-        // half of that operation at every HC and PLE site.
-        if c.qwen4exp {
-            let ones = vec![1.0f32; ne];
-            let b = be
-                .alloc(ones.len() * 4, BufferUsage::Weights)
-                .map_err(|e| anyhow!("{e}"))?;
-            be.upload(b.as_ref(), bytemuck::cast_slice(&ones))
-                .map_err(|e| anyhow!("{e}"))?;
-            wbufs.push(b);
-            wspecs.push((DType::F32, ne));
+        if let Some(batch) = allocation_batch.as_mut() {
+            batch
+                .finish()
+                .map_err(|e| anyhow!("finish fixed weight layout: {e}"))?;
         }
-
+        drop(allocation_batch);
         // ── re-decide the context against what the device says is LEFT ───────────────────────
         // Every weight this session will hold is resident by now. Paged Vulkan sessions physically
         // escrow their predicted runtime workspace while those allocations land; release it before
@@ -2772,7 +3569,7 @@ fn generate_dense_backend_inner(
 
         // Fixed recurrent state is a real owner, unlike the Expert filler. Place Qwen3.8's PLE
         // history and both conversation checkpoints before the deferred Vulkan arena too.
-        let ple_state_buf = if c.qwen4exp {
+        let ple_state_buf = if (0..c.n_layer).any(|l| c.is_ple_layer(l)) {
             let hist = (c.ple_conv_kernel - 1) * c.ple_ngram_size;
             let b = be
                 .alloc(hist * c.hc_mult * ne * 4, BufferUsage::KvCache)
@@ -2797,7 +3594,7 @@ fn generate_dense_backend_inner(
                 )?;
             }
         }
-        let mtp_delta_ckpt = if ec.spec.mtp && c.qwen4exp {
+        let mtp_delta_ckpt = if super::target_verify_enabled(c, ec) {
             MtpDeltaCkpt::allocate_before_dynamic_kv(
                 be,
                 c,
@@ -2805,6 +3602,7 @@ fn generate_dense_backend_inner(
                 &vbufs,
                 ple_state_buf.as_deref(),
                 crate::mtp::DRAFT_TOKENS.saturating_sub(1),
+                ec.spec.mtp,
             )?
         } else {
             None
@@ -2876,7 +3674,7 @@ fn generate_dense_backend_inner(
         let logits_buf = be
             .alloc(c.vocab * 4, BufferUsage::Readback)
             .map_err(|e| anyhow!("{e}"))?;
-        let ple_embd_buf = if c.qwen4exp {
+        let ple_embd_buf = if (0..c.n_layer).any(|l| c.is_ple_layer(l)) {
             let heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
             Some(
                 be.alloc(heads * c.ple_head_dim * 4, BufferUsage::Staging)
@@ -2885,7 +3683,7 @@ fn generate_dense_backend_inner(
         } else {
             None
         };
-        let mtp_verify_bufs = (ec.spec.mtp && c.qwen4exp)
+        let mtp_verify_bufs = super::target_verify_enabled(c, ec)
             .then(|| {
                 QwenMtpVerifyBuffers::allocate_rows(
                     be,
@@ -3058,11 +3856,11 @@ fn generate_dense_backend_inner(
         Some(parallel.prepared.to_vec())
     } else if let Some(parallel) = parallel_mtp_verify.as_deref() {
         anyhow::ensure!(
-            c.qwen4exp
+            super::target_verify_supported(c)
                 && parallel.feeds.len() == parallel.peers.len() + 1
                 && parallel.mrope_plans.len() == parallel.feeds.len()
                 && parallel.feeds.first().map(Vec::as_slice) == Some(prompt),
-            "invalid parallel Qwen3.8 MTP VERIFY layout"
+            "invalid parallel target Verify layout"
         );
         for (lane, (feed, slot)) in parallel
             .feeds
@@ -3073,16 +3871,16 @@ fn generate_dense_backend_inner(
             let start = parallel.prepared[lane].start;
             anyhow::ensure!(
                 start == slot.cached_len()
-                    && feed.len() == start + crate::mtp::DRAFT_TOKENS
+                    && feed.len() == start + parallel.rows_per_lane
                     && feed[..start] == slot.cached[..]
                     && feed.len() <= slot.max_ctx(),
-                "parallel MTP lane {lane} does not extend its committed target state by four rows"
+                "parallel Verify lane {lane} does not extend its committed target state"
             );
             validate_token_ids(feed, c.vocab)?;
         }
         Some(parallel.prepared.to_vec())
     } else {
-        None
+        prepared_single.map(|prepared| vec![prepared])
     };
     // A live append-only recurrent state wins when the new prompt extends it exactly. Otherwise
     // try the last stable conversation checkpoint before taking the unchanged zero-reset path.
@@ -3164,9 +3962,11 @@ fn generate_dense_backend_inner(
         layer_fused_experts,
         ple_worker,
         mtp_token_embd_index,
+        mtp_lm_head_index,
         ..
     } = weights.as_ref();
     let mtp_token_embd_index = *mtp_token_embd_index;
+    let mtp_lm_head_index = *mtp_lm_head_index;
     let max_ctx = *max_ctx;
     // In a parallel token call `max_new` is a step budget containing both the uncached prompt tail
     // and decode. Adding it to the full prompt would count that tail twice. The parallel branch
@@ -3211,15 +4011,15 @@ fn generate_dense_backend_inner(
     // linear text positions, so fill them once now instead of mutating another persistent cache on
     // every decode step. Text-only calls allocate nothing.
     let (mrope_history_buf, mrope_positions) = if let Some(plan) = mm {
-        if !c.qwen4exp {
+        if !(c.qwen4exp || c.qwen35) {
             return Err(anyhow!(
-                "multimodal RoPE is currently supported only by qwen4exp"
+                "multimodal RoPE is currently supported only by qwen4exp and qwen35"
             ));
         }
         let plan_prompt_len = plan.prompt_pos4.len() / 4;
         if plan.prompt_pos4.len() % 4 != 0
             || plan_prompt_len > max_ctx
-            || (!verify_frontier_only && plan_prompt_len > prompt.len())
+            || plan_prompt_len > prompt.len()
         {
             return Err(anyhow!(
                 "multimodal position table has {} values for a {}-token sequence and {}-token context",
@@ -3229,7 +4029,7 @@ fn generate_dense_backend_inner(
             ));
         }
         if c.rope_sections.iter().sum::<u32>() == 0 {
-            return Err(anyhow!("qwen4exp multimodal RoPE sections are empty"));
+            return Err(anyhow!("Qwen multimodal RoPE sections are empty"));
         }
         let mut previous_end = 0usize;
         for (index, span) in plan.spans.iter().enumerate() {
@@ -3240,7 +4040,7 @@ fn generate_dense_backend_inner(
             if span.n_tokens == 0
                 || span.start < previous_end
                 || end > plan_prompt_len
-                || (!verify_frontier_only && end > prompt.len())
+                || end > prompt.len()
             {
                 return Err(anyhow!(
                     "invalid image span #{index}: {}..{} for plan length {} and prompt length {}",
@@ -3476,17 +4276,42 @@ fn generate_dense_backend_inner(
     let mut rng = crate::sampling::resolve_seed(req, &ec.sampling);
     // Repetition penalties (`infr serve`'s presence/frequency/repeat request fields). `None` for
     // every non-serve caller AND for any request that leaves them at their neutral defaults — see
-    // `Penalties::resolve`. When active they must MUTATE the logits row, so they force the host
-    // sampling path below (exactly like a grammar constraint does).
+    // `Penalties::resolve`. Additive penalties can mutate the row on Vulkan; repeat-window
+    // penalties and constrained/speculative paths retain host sampling.
     let mut penalties = crate::sampling::Penalties::resolve(req);
     let penalize = penalties.is_some();
+    // Speculative verification keeps the existing host semantics: rejected drafts must not
+    // enter generated-token counts. Repeat-window penalties likewise stay on the host.
+    let gpu_penalty_backend = be.name() == "vulkan"
+        && !ec.spec.mtp
+        && verify.is_none()
+        && parallel_mtp_verify.is_none()
+        && mtp_prefill_sink.is_none()
+        && denoise_req.is_none()
+        && logits_out.is_none()
+        && h_out.is_none();
+    let gpu_penalty_graph = gpu_penalty_backend
+        && (penalties
+            .as_ref()
+            .is_some_and(crate::sampling::Penalties::gpu_supported)
+            || parallel_decode.as_ref().is_some_and(|p| {
+                p.samplers.iter().any(|s| {
+                    s.penalties()
+                        .is_some_and(crate::sampling::Penalties::gpu_supported)
+                })
+            }));
+    let host_penalty = penalize
+        && !(gpu_penalty_backend
+            && penalties
+                .as_ref()
+                .is_none_or(crate::sampling::Penalties::gpu_supported));
     // GPU-resident greedy sampling (`Op::Argmax` appended to the decode graph): only the 4-byte
     // token id is read back per step — the [vocab] logits stay in VRAM (downloaded only for the
     // one-time `logits_out` hook). Grammar-constrained decodes need host logits every step
     // (llguidance masking). INFR_NO_GPU_ARGMAX forces the host path (A/B).
     let gpu_argmax = (sampler.temp <= 0.0 || sampler.top_k == 1)
         && constraint.is_none()
-        && !penalize
+        && !host_penalty
         && ec.spec.gpu_argmax;
     // GPU-resident stochastic sampling (`Op::Sample`): temperature + top-k + top-p ON the device,
     // inverse-CDF'd with a host-drawn uniform uploaded as 4 bytes/token — the host consumes the
@@ -3497,7 +4322,7 @@ fn generate_dense_backend_inner(
         && sampler.temp > 0.0
         && (2..=infr_vulkan::Recorder::SAMPLE_KMAX).contains(&sampler.top_k)
         && constraint.is_none()
-        && !penalize
+        && !host_penalty
         && caps.gpu_sample
         && ec.spec.gpu_sample;
 
@@ -3582,7 +4407,9 @@ fn generate_dense_backend_inner(
             ));
         }
     }
-    let parallel_mtp_trace = parallel_mtp_verify.is_some();
+    let parallel_mtp_rows = parallel_mtp_verify
+        .as_ref()
+        .map(|request| request.rows_per_lane);
     let build = |batch: usize,
                  start_pos: usize,
                  logits_rows: usize,
@@ -3647,6 +4474,25 @@ fn generate_dense_backend_inner(
         let mut g = Graph::new();
         g.mtp_verify = mtp_verify;
         g.independent_rows = independent_rows;
+        if !mtp_verify
+            && !denoise
+            && logits_rows > 0
+            && batch <= infr_core::backend::MAX_DECODE_ROWS
+        {
+            let no_interlock_full_graph = use_ids
+                && l_first == 0
+                && l_end == c.n_layer
+                && matches!(
+                    resident_full_graph_model(c),
+                    Some(ResidentFullGraphModel::NoHostInterlock)
+                );
+            g.resident_submit_layers = Some(resident_auto_submit_layers(
+                c,
+                no_interlock_full_graph,
+                start_pos + batch,
+                batch,
+            ));
+        }
         if independent_rows {
             g.sequence_spans = independent_spans.map_or_else(
                 || {
@@ -3759,9 +4605,7 @@ fn generate_dense_backend_inner(
             g.input(f32d(hist * c.hc_mult * ne))
         });
         let trace_recurrent = mtp_verify
-            && mtp_trace.is_some_and(|(rows, _)| {
-                rows == batch || (parallel_mtp_trace && rows == crate::mtp::DRAFT_TOKENS)
-            });
+            && mtp_trace.is_some_and(|(rows, _)| rows == batch || parallel_mtp_rows == Some(rows));
         let mtp_trace_rows = mtp_trace.map_or(0, |(_, trace_rows)| trace_rows);
         let mtp_ple_trace = (trace_recurrent && span_has_ple).then(|| {
             let hist = (c.ple_conv_kernel - 1) * c.ple_ngram_size;
@@ -4038,11 +4882,27 @@ fn generate_dense_backend_inner(
                     (None, None)
                 };
                 let wo = wpush(&mut g, &mut weights);
-                let qsa = (c.qwen4exp && c.is_qwen_hybrid_attn_layer(l)).then(|| QsaW {
-                    k_norm: wpush(&mut g, &mut weights),
-                    k_proj: wpush(&mut g, &mut weights),
-                    q_norm: wpush(&mut g, &mut weights),
-                    q_proj: wpush(&mut g, &mut weights),
+                let qsa = (c.qwen4exp && c.is_qwen_hybrid_attn_layer(l)).then(|| {
+                    let k_norm = wpush(&mut g, &mut weights);
+                    if fuse_qsa_prepare {
+                        let q_norm = wpush(&mut g, &mut weights);
+                        let qk_proj = wpush(&mut g, &mut weights);
+                        QsaW {
+                            k_norm,
+                            k_proj: qk_proj,
+                            q_norm,
+                            q_proj: qk_proj,
+                            fused_prepare: true,
+                        }
+                    } else {
+                        QsaW {
+                            k_norm,
+                            k_proj: wpush(&mut g, &mut weights),
+                            q_norm: wpush(&mut g, &mut weights),
+                            q_proj: wpush(&mut g, &mut weights),
+                            fused_prepare: false,
+                        }
+                    }
                 });
                 MixerW::Attn(AttnW {
                     wq,
@@ -4364,11 +5224,6 @@ fn generate_dense_backend_inner(
         } else {
             None
         };
-        let qwen_hc_ones = if c.qwen4exp {
-            Some(wpush(&mut g, &mut weights))
-        } else {
-            None
-        };
         // `logits_rows == 0` (task #27): a HEADLESS graph — the chunked batched-prefill path,
         // whose per-chunk logits nothing ever consumes (the sampler reads the decode loop's own
         // fresh logits for the LAST prompt token; earlier rows' logits were always discarded).
@@ -4397,10 +5252,19 @@ fn generate_dense_backend_inner(
         };
         let (qsa_raw_k, qsa_q, qsa_q16, qsa_indices, qsa_gather_k, qsa_gather_v) = if c.qwen4exp {
             let max_rows = c.indexer_top_k.saturating_add(qsa_ratio - 1);
+            let q_width = c.indexer_n_head * c.indexer_head_size;
+            let qsa_q = g.internal(f32d(
+                batch * (q_width + usize::from(fuse_qsa_prepare) * c.indexer_head_size),
+            ));
+            let qsa_raw_k = if fuse_qsa_prepare {
+                qsa_q
+            } else {
+                g.internal(f32d(batch * c.indexer_head_size))
+            };
             (
-                g.internal(f32d(batch * c.indexer_head_size)),
-                g.internal(f32d(batch * c.indexer_n_head * c.indexer_head_size)),
-                g.internal(f16d(batch * c.indexer_n_head * c.indexer_head_size)),
+                qsa_raw_k,
+                qsa_q,
+                g.internal(f16d(batch * q_width)),
                 g.internal(TensorDesc::new(
                     vec![batch * (c.indexer_top_k / qsa_ratio).max(1)],
                     DType::I32,
@@ -4450,11 +5314,23 @@ fn generate_dense_backend_inner(
         //   hc_pre / hc_post   [batch, hc]      collapse weights / per-stream output gates
         //   hc_comb    [batch, hc, hc]          Sinkhorn-normalised mixing matrix
         let hcw = c.hc_mult * ne;
-        let hcr = [
-            g.internal(f32d(batch * hcw.max(1))),
-            g.internal(f32d(batch * hcw.max(1))),
-        ];
-        let hc_normed = g.internal(f32d(batch * hcw.max(1)));
+        let (hcr, hc_normed) = if c.deepseek4 {
+            (
+                [
+                    g.internal(f32d(batch * hcw.max(1))),
+                    g.internal(f32d(batch * hcw.max(1))),
+                ],
+                g.internal(f32d(batch * hcw.max(1))),
+            )
+        } else {
+            // Preserve one TensorId per logical scratch without reserving DSV4's large buffers on
+            // Qwen3.8. Keeping architecture-specific values distinct also makes future graph
+            // changes less likely to turn an idle alias into a live overwrite.
+            (
+                [g.internal(f32d(1)), g.internal(f32d(1))],
+                g.internal(f32d(1)),
+            )
+        };
         let hc_mixes = g.internal(f32d(batch * ((2 + c.hc_mult) * c.hc_mult).max(1)));
         let hc_hmixes = g.internal(f32d(batch * c.hc_mult.max(1)));
         let hc_pre = g.internal(f32d(batch * c.hc_mult.max(1)));
@@ -4468,9 +5344,19 @@ fn generate_dense_backend_inner(
         //   d4_og      [batch, o_lora_rank]     that group's low-rank output
         //   d4_oa      [batch, o_group_count*o_lora_rank]  all groups' outputs, concatenated
         let d4_qa = g.internal(f32d(batch * c.q_lora_rank.max(1)));
-        let d4_kv = g.internal(f32d(batch * c.head_dim.max(1)));
-        let d4_rq = g.internal(f32d(batch * (nh.max(c.indexer_n_head) * c.rope_dim).max(1)));
-        let d4_rkv = g.internal(f32d(batch * c.rope_dim.max(1)));
+        let (d4_kv, d4_rq, d4_rkv) = if c.deepseek4 {
+            (
+                g.internal(f32d(batch * c.head_dim.max(1))),
+                g.internal(f32d(batch * (nh.max(c.indexer_n_head) * c.rope_dim).max(1))),
+                g.internal(f32d(batch * c.rope_dim.max(1))),
+            )
+        } else {
+            (
+                g.internal(f32d(1)),
+                g.internal(f32d(1)),
+                g.internal(f32d(1)),
+            )
+        };
         // `o_group_count` is 0 on every non-V4 model (and refused as 0 on a V4 one), so this is
         // the harmless-allocation guard the rest of this block uses, not a real division.
         let d4_hdg = (nh * c.head_dim).checked_div(c.o_group_count).unwrap_or(0);
@@ -4502,7 +5388,11 @@ fn generate_dense_backend_inner(
         let d4_hca_rows = (start_pos + batch) / 128;
         let d4_comp_selected = d4_hca_rows.max(d4_top_k);
         let d4_gather_rows = d4_raw_rows + d4_comp_selected;
-        let d4_gather = g.internal(f16d((d4_gather_rows * c.head_dim).max(1)));
+        let d4_gather = if c.deepseek4 {
+            g.internal(f16d((d4_gather_rows * c.head_dim).max(1)))
+        } else {
+            g.internal(f16d(1))
+        };
         // deepseek32 lightning-indexer scratch. All f32: the k row is LayerNormed (so it never
         // leaves f16 range) but staying f32 also keeps the `Rope → WriteKv` peephole off it —
         // that fusion only fires on an f16 rope dst, and its fused kernels have no NEOX build.
@@ -4545,18 +5435,31 @@ fn generate_dense_backend_inner(
         let actbuf = g.internal(f32d(batch * nff));
         let sub = g.internal(f32d(batch * ne));
         // E2B per-layer embed scratch: gate `[npl]` and projected `[ne]`.
-        let plg = g.internal(f32d(batch * npl.max(1)));
-        let plp = g.internal(f32d(batch * ne));
+        let (plg, plp) = if e2b {
+            (
+                g.internal(f32d(batch * npl.max(1))),
+                g.internal(f32d(batch * ne)),
+            )
+        } else {
+            (g.internal(f32d(1)), g.internal(f32d(1)))
+        };
 
         // diffusion-gemma dual-FFN scratch (see docs/diffusion-gemma.md's FFN wiring): the dense
         // branch's own output (`d_out`, before summing with the MoE branch), the router's own
         // input row (`router_tmp` — a DIFFERENT normalization of `attn_out` than either FFN
-        // branch reads), the MoE branch's input (`moe_in`) and raw output (`moe_out`). Harmlessly
-        // allocated (but unused) on every other arch, like the E2B/qwen35 scratch above.
-        let d_out = g.internal(f32d(batch * ne));
-        let router_tmp = g.internal(f32d(batch * ne));
-        let moe_in = g.internal(f32d(batch * ne));
-        let moe_out = g.internal(f32d(batch * ne));
+        // branch reads), the MoE branch's input (`moe_in`) and raw output (`moe_out`). `d_out` and
+        // `moe_out` are also used by ordinary MoE layers with a shared expert; only `router_tmp`
+        // and `moe_in` are exclusive to dual-MoE.
+        let dual = c.dual_moe();
+        let shared_expert = lw.iter().any(|layer| layer.ffn.has_shared_expert());
+        // `d_out` and `moe_out` are also the dense-shared/routed branch outputs for ordinary MoE
+        // layers with a shared expert (Qwen3.8, Qwen3.6 MoE and Llama 4), not DiffusionGemma-only
+        // scratch. Both must remain full rows whenever `FfnW::Moe::shexp` is present.
+        let branch_outputs = dual || shared_expert;
+        let d_out = g.internal(f32d(if branch_outputs { batch * ne } else { 1 }));
+        let router_tmp = g.internal(f32d(if dual { batch * ne } else { 1 }));
+        let moe_in = g.internal(f32d(if dual { batch * ne } else { 1 }));
+        let moe_out = g.internal(f32d(if branch_outputs { batch * ne } else { 1 }));
         // qwen35moe shared-expert gate scratch: one raw (pre-sigmoid) logit per token, the
         // `Op::Linear(out_f=1)` output that `Op::MoeSharedExpertAdd` sigmoids — see its doc.
         // Harmlessly allocated (but unused) on every other arch, like the scratch above.
@@ -4581,18 +5484,26 @@ fn generate_dense_backend_inner(
         let q35_nv = c.q35_num_v_heads();
         let q35_vd = c.q35_head_v_dim();
         let q35_keydim = q35_nk * q35_kd;
+        // Keep the recurrent mixer's simultaneously-live rows distinct. The layer-major graph can
+        // split around routed-expert work, so reusing HC or attention TensorIds here is not merely
+        // a byte-range alias: it changes the boundary/liveness identity seen by the pipeline.
         let dn_qkvbuf = g.internal(f32d(batch * q35_cc.max(1)));
         let dn_zbuf = g.internal(f32d(batch * q35_di.max(1)));
         let dn_convout = g.internal(f32d(batch * q35_cc.max(1)));
+        let q35_vdim = q35_nv * q35_vd;
         let dn_qbuf = g.internal(f32d(batch * q35_keydim.max(1)));
         let dn_kbuf = g.internal(f32d(batch * q35_keydim.max(1)));
-        let dn_vbuf = g.internal(f32d(batch * (q35_nv * q35_vd).max(1)));
+        let dn_vbuf = g.internal(f32d(batch * q35_vdim.max(1)));
         let dn_bbuf = g.internal(f32d(batch * q35_nv.max(1)));
         let dn_abuf = g.internal(f32d(batch * q35_nv.max(1)));
-        let dn_out = g.internal(f32d(batch * (q35_nv * q35_vd).max(1)));
+        let dn_out = g.internal(f32d(batch * q35_vdim.max(1)));
         // Ling KDA adds a vector forget projection, while its MLA layers add one gate scalar per
         // head. Both are shared scratch across mutually-exclusive layer mixer arms.
-        let kda_forget = g.internal(f32d(batch * c.ssm_d_inner.max(1)));
+        let kda_forget = if c.bailingmoe3 {
+            g.internal(f32d(batch * c.ssm_d_inner.max(1)))
+        } else {
+            g.internal(f32d(1))
+        };
         let mla_gate = g.internal(f32d(batch * c.n_head.max(1)));
 
         // Qwen3.8 HC/PLE scratch. The wide residual itself is caller-owned (`qwen_wide`); these
@@ -4662,67 +5573,102 @@ fn generate_dense_backend_inner(
                 n_embd: ne as u32,
             });
         };
-        let qwen_hc_mix = |g: &mut Graph, t: &QwenHcW, res: TensorId, dst: TensorId| {
-            let ones = qwen_hc_ones.expect("qwen4exp build always declares qwen_hc_ones");
-            g.push(Op::RmsNorm {
-                x: res,
-                weight: ones,
-                dst: qwen_normed,
-                rows: (batch * c.hc_mult) as u32,
-                dim: ne as u32,
-                eps,
-            });
-            g.push(Op::MulVec {
-                x: qwen_normed,
-                vec: t.norm,
-                dst: qwen_normed,
-                rows: batch as u32,
-                n: hcw as u32,
-            });
-            g.push(Op::Linear {
-                x: qwen_normed,
-                weight: t.down,
-                dst: qwen_low,
-                m: batch as u32,
-                in_f: hcw as u32,
-                out_f: c.hc_low_rank as u32,
-                w_off: 0,
-            });
-            g.push(Op::Silu {
-                x: qwen_low,
-                dst: qwen_low,
-                n: (batch * c.hc_low_rank) as u32,
-                scale: 1.0 / c.hc_mult as f32,
-            });
-            g.push(Op::Linear {
-                x: qwen_low,
-                weight: t.up,
-                dst: qwen_gate,
-                m: batch as u32,
-                in_f: c.hc_low_rank as u32,
-                out_f: hcw as u32,
-                w_off: 0,
-            });
-            g.push(Op::QwenHcMix {
-                x: qwen_normed,
-                gate: qwen_gate,
-                dst,
-                rows: batch as u32,
-                hc: c.hc_mult as u32,
-                n_embd: ne as u32,
-            });
-            if let Some(inject) = t.inject {
+        let qwen_hc_mix =
+            |g: &mut Graph,
+             t: &QwenHcW,
+             res: TensorId,
+             dst: TensorId,
+             injection: Option<(TensorId, TensorId, TensorId)>| {
+                if let Some((residual, block, gate)) = injection {
+                    g.push(Op::QwenHcInjectNorm {
+                        residual,
+                        block,
+                        gate,
+                        norm: t.norm,
+                        residual_dst: res,
+                        normed_dst: qwen_normed,
+                        rows: batch as u32,
+                        hc: c.hc_mult as u32,
+                        n_embd: ne as u32,
+                        eps,
+                    });
+                } else {
+                    g.push(Op::QwenHcNorm {
+                        x: res,
+                        norm: t.norm,
+                        dst: qwen_normed,
+                        rows: batch as u32,
+                        hc: c.hc_mult as u32,
+                        n_embd: ne as u32,
+                        eps,
+                    });
+                }
+                let inject = t.inject;
+                let fused_down_inject = fuse_qwen_hc_down_inject
+                    && batch == 1
+                    && inject.is_some_and(|inject| {
+                        g.desc(t.down).dtype == DType::Q8_0
+                            && matches!(g.desc(inject).dtype, DType::F32 | DType::Q8_0)
+                            && hcw.is_multiple_of(32)
+                    });
+                if let Some(inject) = inject.filter(|_| fused_down_inject) {
+                    g.push(Op::QwenHcDownInject {
+                        x: qwen_normed,
+                        down_weight: t.down,
+                        inject_weight: inject,
+                        low_dst: qwen_low,
+                        inject_dst: qwen_inject,
+                        in_f: hcw as u32,
+                        low_rank: c.hc_low_rank as u32,
+                        hc: c.hc_mult as u32,
+                        silu_scale: 1.0 / c.hc_mult as f32,
+                    });
+                } else {
+                    g.push(Op::Linear {
+                        x: qwen_normed,
+                        weight: t.down,
+                        dst: qwen_low,
+                        m: batch as u32,
+                        in_f: hcw as u32,
+                        out_f: c.hc_low_rank as u32,
+                        w_off: 0,
+                    });
+                    g.push(Op::Silu {
+                        x: qwen_low,
+                        dst: qwen_low,
+                        n: (batch * c.hc_low_rank) as u32,
+                        scale: 1.0 / c.hc_mult as f32,
+                    });
+                }
                 g.push(Op::Linear {
-                    x: qwen_normed,
-                    weight: inject,
-                    dst: qwen_inject,
+                    x: qwen_low,
+                    weight: t.up,
+                    dst: qwen_gate,
                     m: batch as u32,
-                    in_f: hcw as u32,
-                    out_f: c.hc_mult as u32,
+                    in_f: c.hc_low_rank as u32,
+                    out_f: hcw as u32,
                     w_off: 0,
                 });
-            }
-        };
+                g.push(Op::QwenHcMix {
+                    x: qwen_normed,
+                    gate: qwen_gate,
+                    dst,
+                    rows: batch as u32,
+                    hc: c.hc_mult as u32,
+                    n_embd: ne as u32,
+                });
+                if let Some(inject) = inject.filter(|_| !fused_down_inject) {
+                    g.push(Op::Linear {
+                        x: qwen_normed,
+                        weight: inject,
+                        dst: qwen_inject,
+                        m: batch as u32,
+                        in_f: hcw as u32,
+                        out_f: c.hc_mult as u32,
+                        w_off: 0,
+                    });
+                }
+            };
 
         // Everything from here to the layer loop is the PROLOGUE: it produces the layer stack's
         // input from the token ids, so it belongs to the span that starts at layer 0. A later span
@@ -4981,7 +5927,6 @@ fn generate_dense_backend_inner(
                 let wide = qwen_wide.expect("a qwen4exp PLE layer needs qwen_wide");
                 let embd = ple_embd.expect("a qwen4exp PLE layer needs ple_embd");
                 let state = ple_state.expect("a qwen4exp PLE layer needs ple_state");
-                let ones = qwen_hc_ones.expect("qwen4exp build always declares qwen_hc_ones");
                 let ple_in = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram * c.ple_head_dim;
                 g.push(Op::Linear {
                     x: embd,
@@ -5001,35 +5946,23 @@ fn generate_dense_backend_inner(
                     out_f: ne as u32,
                     w_off: 0,
                 });
-                g.push(Op::RmsNorm {
+                g.push(Op::QwenHcNorm {
                     x: ple_key,
-                    weight: ones,
-                    dst: ple_key,
-                    rows: (batch * c.hc_mult) as u32,
-                    dim: ne as u32,
-                    eps,
-                });
-                g.push(Op::MulVec {
-                    x: ple_key,
-                    vec: pw.norm_key,
+                    norm: pw.norm_key,
                     dst: ple_key,
                     rows: batch as u32,
-                    n: hcw as u32,
+                    hc: c.hc_mult as u32,
+                    n_embd: ne as u32,
+                    eps,
                 });
-                g.push(Op::RmsNorm {
+                g.push(Op::QwenHcNorm {
                     x: wide,
-                    weight: ones,
-                    dst: ple_query,
-                    rows: (batch * c.hc_mult) as u32,
-                    dim: ne as u32,
-                    eps,
-                });
-                g.push(Op::MulVec {
-                    x: ple_query,
-                    vec: pw.norm_query,
+                    norm: pw.norm_query,
                     dst: ple_query,
                     rows: batch as u32,
-                    n: hcw as u32,
+                    hc: c.hc_mult as u32,
+                    n_embd: ne as u32,
+                    eps,
                 });
                 g.push(Op::QwenPleGate {
                     key: ple_key,
@@ -5042,20 +5975,14 @@ fn generate_dense_backend_inner(
                 });
                 // Preserve the unnormalised gated value for the residual add; ple_key is dead
                 // after the gate reduction and can hold the convolution input.
-                g.push(Op::RmsNorm {
+                g.push(Op::QwenHcNorm {
                     x: ple_gated,
-                    weight: ones,
-                    dst: ple_key,
-                    rows: (batch * c.hc_mult) as u32,
-                    dim: ne as u32,
-                    eps,
-                });
-                g.push(Op::MulVec {
-                    x: ple_key,
-                    vec: pw.norm_conv,
+                    norm: pw.norm_conv,
                     dst: ple_key,
                     rows: batch as u32,
-                    n: hcw as u32,
+                    hc: c.hc_mult as u32,
+                    n_embd: ne as u32,
+                    eps,
                 });
                 g.push(Op::Conv1dSilu {
                     x: ple_key,
@@ -5139,7 +6066,7 @@ fn generate_dense_backend_inner(
             // `hc_mult` streams into `hn`, and `attn_norm` then normalises that.
             let attn_in = if let Some(hcl) = &lw.qwen_hc {
                 let wide = qwen_wide.expect("qwen4exp layer needs qwen_wide");
-                qwen_hc_mix(&mut g, &hcl.attn, wide, hn);
+                qwen_hc_mix(&mut g, &hcl.attn, wide, hn, None);
                 hn
             } else if let Some(hcl) = &lw.hc {
                 hc_wrap_pre(&mut g, &hcl.attn, hcr[0], hn);
@@ -5231,24 +6158,37 @@ fn generate_dense_backend_inner(
                         n: (q35_nv * q35_vd) as u32,
                     });
                 }
-                g.push(Op::Linear {
-                    x: hn,
-                    weight: dw.beta,
-                    dst: dn_bbuf,
-                    m: batch as u32,
-                    in_f: ne as u32,
-                    out_f: q35_nv as u32,
-                    w_off: 0,
-                });
-                g.push(Op::Linear {
-                    x: hn,
-                    weight: dw.alpha,
-                    dst: dn_abuf,
-                    m: batch as u32,
-                    in_f: ne as u32,
-                    out_f: q35_nv as u32,
-                    w_off: 0,
-                });
+                if delta_ab_pair_for_batch(fuse_delta_ab, batch, g.desc(dw.beta).dtype) {
+                    g.push(Op::LinearPair {
+                        x: hn,
+                        weight_a: dw.beta,
+                        weight_b: dw.alpha,
+                        dst_a: dn_bbuf,
+                        dst_b: dn_abuf,
+                        m: batch as u32,
+                        in_f: ne as u32,
+                        out_f: q35_nv as u32,
+                    });
+                } else {
+                    g.push(Op::Linear {
+                        x: hn,
+                        weight: dw.beta,
+                        dst: dn_bbuf,
+                        m: batch as u32,
+                        in_f: ne as u32,
+                        out_f: q35_nv as u32,
+                        w_off: 0,
+                    });
+                    g.push(Op::Linear {
+                        x: hn,
+                        weight: dw.alpha,
+                        dst: dn_abuf,
+                        m: batch as u32,
+                        in_f: ne as u32,
+                        out_f: q35_nv as u32,
+                        w_off: 0,
+                    });
+                }
                 let (q_src, k_src, v_src) = if delta_strided {
                     (dn_convout, dn_convout, dn_convout)
                 } else {
@@ -5273,11 +6213,10 @@ fn generate_dense_backend_inner(
                     eps: 1e-6,
                     src_stride: 0,
                 });
-                // silu-gated RMSNorm per v-head: rmsnorm(out, ssm_norm) then * silu(z). Fused into
-                // ONE dispatch when the backend supports it (see `fuse_gated_rmsnorm`'s doc) — the
-                // split form's GatedAct reads QkNorm's freshly-written `dn_out`, a real
-                // read-after-write hazard the fusion removes.
-                if fuse_gated_rmsnorm && !c.qwen4exp {
+                // Gated RMSNorm per v-head: qwen35 uses SiLU and qwen4exp uses Sigmoid. Fuse the
+                // norm and gate into one dispatch when supported, removing the split form's
+                // read-after-write hazard on `dn_out`.
+                if fuse_gated_rmsnorm {
                     g.push(Op::GatedRmsNorm {
                         x: dn_out,
                         weight: dw.ssm_norm,
@@ -5287,6 +6226,11 @@ fn generate_dense_backend_inner(
                         n_head: q35_nv as u32,
                         head_dim: q35_vd as u32,
                         eps,
+                        act: if c.qwen4exp {
+                            Activation::Sigmoid
+                        } else {
+                            Activation::Silu
+                        },
                     });
                 } else {
                     g.push(Op::QkNorm {
@@ -6644,37 +7588,24 @@ fn generate_dense_backend_inner(
                         .expect("a qwen4exp full-attention layer declares a QSA key cache");
                     let block_cache = qsa_block_cache[l]
                         .expect("a qwen4exp full-attention layer declares a QSA block cache");
-                    g.push(Op::Linear {
-                        x: hn,
-                        weight: qw.k_proj,
-                        dst: qsa_raw_k,
-                        m: batch as u32,
-                        in_f: ne as u32,
-                        out_f: c.indexer_head_size as u32,
-                        w_off: 0,
-                    });
-                    g.push(Op::WriteKv {
-                        src: qsa_raw_k,
-                        cache,
-                        rows: batch as u32,
-                        row_stride: c.indexer_head_size as u32,
-                        pos: start_pos as u32,
-                    });
-                    g.push(Op::Linear {
-                        x: hn,
-                        weight: qw.q_proj,
-                        dst: qsa_q,
-                        m: batch as u32,
-                        in_f: ne as u32,
-                        out_f: (c.indexer_n_head * c.indexer_head_size) as u32,
-                        w_off: 0,
-                    });
-                    if let Some(pos4) = positions4 {
-                        g.push(Op::QkNormMrope {
-                            x: qsa_q,
-                            weight: qw.q_norm,
-                            positions4: pos4,
-                            dst: qsa_q16,
+                    if qw.fused_prepare {
+                        let q_width = c.indexer_n_head * c.indexer_head_size;
+                        g.push(Op::Linear {
+                            x: hn,
+                            weight: qw.q_proj,
+                            dst: qsa_q,
+                            m: batch as u32,
+                            in_f: ne as u32,
+                            out_f: (q_width + c.indexer_head_size) as u32,
+                            w_off: 0,
+                        });
+                        g.push(Op::QsaPrepare {
+                            qk: qsa_q,
+                            q_norm: qw.q_norm,
+                            positions,
+                            positions4,
+                            k_cache: cache,
+                            q_dst: qsa_q16,
                             rows: batch as u32,
                             n_head: c.indexer_n_head as u32,
                             head_dim: c.indexer_head_size as u32,
@@ -6682,23 +7613,65 @@ fn generate_dense_backend_inner(
                             theta,
                             eps,
                             sections: c.rope_sections,
-                            x_stride: 0,
+                            pos: start_pos as u32,
                         });
                     } else {
-                        g.push(Op::QkNormRope {
-                            x: qsa_q,
-                            weight: qw.q_norm,
-                            positions,
-                            dst: qsa_q16,
-                            rows: batch as u32,
-                            n_head: c.indexer_n_head as u32,
-                            head_dim: c.indexer_head_size as u32,
-                            rope_dim: c.rope_dim as u32,
-                            theta,
-                            eps,
-                            freq_factors: layer_ff,
-                            x_stride: 0,
+                        g.push(Op::Linear {
+                            x: hn,
+                            weight: qw.k_proj,
+                            dst: qsa_raw_k,
+                            m: batch as u32,
+                            in_f: ne as u32,
+                            out_f: c.indexer_head_size as u32,
+                            w_off: 0,
                         });
+                        g.push(Op::WriteKv {
+                            src: qsa_raw_k,
+                            cache,
+                            rows: batch as u32,
+                            row_stride: c.indexer_head_size as u32,
+                            pos: start_pos as u32,
+                        });
+                        g.push(Op::Linear {
+                            x: hn,
+                            weight: qw.q_proj,
+                            dst: qsa_q,
+                            m: batch as u32,
+                            in_f: ne as u32,
+                            out_f: (c.indexer_n_head * c.indexer_head_size) as u32,
+                            w_off: 0,
+                        });
+                        if let Some(pos4) = positions4 {
+                            g.push(Op::QkNormMrope {
+                                x: qsa_q,
+                                weight: qw.q_norm,
+                                positions4: pos4,
+                                dst: qsa_q16,
+                                rows: batch as u32,
+                                n_head: c.indexer_n_head as u32,
+                                head_dim: c.indexer_head_size as u32,
+                                rope_dim: c.rope_dim as u32,
+                                theta,
+                                eps,
+                                sections: c.rope_sections,
+                                x_stride: 0,
+                            });
+                        } else {
+                            g.push(Op::QkNormRope {
+                                x: qsa_q,
+                                weight: qw.q_norm,
+                                positions,
+                                dst: qsa_q16,
+                                rows: batch as u32,
+                                n_head: c.indexer_n_head as u32,
+                                head_dim: c.indexer_head_size as u32,
+                                rope_dim: c.rope_dim as u32,
+                                theta,
+                                eps,
+                                freq_factors: layer_ff,
+                                x_stride: 0,
+                            });
+                        }
                     }
                     Some((qsa_q16, cache, block_cache, qw.k_norm))
                 } else {
@@ -6876,16 +7849,13 @@ fn generate_dense_backend_inner(
             // boundary. The FFN's own wrap then collapses the NEW stream into `hn`.
             if let Some(hcl) = &lw.qwen_hc {
                 let wide = qwen_wide.expect("qwen4exp layer needs qwen_wide");
-                g.push(Op::QwenHcInject {
-                    residual: wide,
-                    block: sub,
-                    gate: qwen_inject,
-                    dst: qwen_alt,
-                    rows: batch as u32,
-                    hc: c.hc_mult as u32,
-                    n_embd: ne as u32,
-                });
-                qwen_hc_mix(&mut g, &hcl.ffn, qwen_alt, hn);
+                qwen_hc_mix(
+                    &mut g,
+                    &hcl.ffn,
+                    qwen_alt,
+                    hn,
+                    Some((wide, sub, qwen_inject)),
+                );
             } else if let Some(hcl) = &lw.hc {
                 g.push(Op::HyperConnectPost {
                     x: sub,
@@ -7521,11 +8491,12 @@ fn generate_dense_backend_inner(
         if l_end == c.n_layer {
             if let Some(t) = &qwen_hc_head {
                 let wide = qwen_wide.expect("qwen4exp model head needs qwen_wide");
-                qwen_hc_mix(&mut g, t, wide, hn);
+                qwen_hc_mix(&mut g, t, wide, hn, None);
             }
         }
         // LM-head tail — skipped entirely for headless builds (`logits_rows == 0`, the batched
         // prefill chunks: see `logits`' declaration above).
+        let mut penalty_io = None;
         let (h_out, tok_id, u_in) = if let Some(logits) = logits {
             if !c.qwen4exp {
                 g.push(Op::RmsNorm {
@@ -7537,23 +8508,7 @@ fn generate_dense_backend_inner(
                     eps,
                 });
             }
-            // For batch > 1 with logits_rows == 1: the LM head runs only on the LAST token's
-            // hidden state — extract it via Op::Copy before the projection so the logits output is
-            // [vocab]. Speculative verify passes logits_rows == batch and runs the head over every
-            // row instead (no Copy).
-            let lm_in = if batch > 1 && logits_rows == 1 {
-                let hn_last = g.internal(f32d(ne));
-                g.push(Op::Copy {
-                    src: hn,
-                    src_off: ((batch - 1) * ne) as u32,
-                    dst: hn_last,
-                    dst_off: 0,
-                    n: ne as u32,
-                });
-                hn_last
-            } else {
-                hn
-            };
+            let lm_in = lm_head_sampling_input(&mut g, hn, batch, logits_rows, ne);
             // MTP Phase 1 (issue #33): `lm_in` IS the tap target — exactly the rows `logits` is about
             // to be computed from, one op earlier (the reference's `res->t_h_nextn`, captured right
             // after `output_norm` in `qwen35.cpp`). A plain Copy into a fresh Output, so this never
@@ -7580,15 +8535,31 @@ fn generate_dense_backend_inner(
             } else {
                 None
             };
+            let lm_logits = parallel_lm_head_target(
+                &mut g,
+                logits,
+                logits_rows,
+                c.vocab,
+                independent_rows && !mtp_verify,
+            );
             g.push(Op::Linear {
                 x: lm_in,
                 weight: w_lm,
-                dst: logits,
+                dst: lm_logits,
                 m: logits_rows as u32,
                 in_f: ne as u32,
                 out_f: c.vocab as u32,
                 w_off: 0,
             });
+            if lm_logits != logits {
+                g.push(Op::Copy {
+                    src: lm_logits,
+                    src_off: 0,
+                    dst: logits,
+                    dst_off: 0,
+                    n: (logits_rows * c.vocab) as u32,
+                });
+            }
             if c.final_softcap > 0.0 {
                 g.push(Op::Softcap {
                     x: logits,
@@ -7603,6 +8574,18 @@ fn generate_dense_backend_inner(
             // host-drawn uniform read from the 1-float `u_in` Input. `logits_rows > 1` with
             // `gpu_argmax` is the MTP speculative-verify accept (issue #31): one per-row argmax,
             // m ids read back instead of m×vocab logits.
+            if gpu_penalty_graph && !mtp_verify && !denoise && (gpu_argmax || gpu_sample) {
+                let counts = g.input(f32d(batch * c.vocab));
+                let control = g.input(f32d(logits_rows * 4));
+                g.push(Op::SamplingPenalty {
+                    x: logits,
+                    counts,
+                    control,
+                    n: c.vocab as u32,
+                    rows: logits_rows as u32,
+                });
+                penalty_io = Some((counts, control));
+            }
             let (tok_id, u_in) = if gpu_argmax {
                 let tid = g.output(f32d(logits_rows));
                 g.push(Op::Argmax {
@@ -7651,6 +8634,7 @@ fn generate_dense_backend_inner(
                 tok_ids,
                 u_in,
                 tok_id,
+                penalty_io,
                 qwen_wide,
                 ple_embd,
                 ple_state,
@@ -7679,7 +8663,10 @@ fn generate_dense_backend_inner(
             .map(|tokens| tokens.len().saturating_sub(1))
             .collect::<Vec<_>>();
         let mut cursors = starts.clone();
-        let ubatch = crate::seam::ubatch_rows(ec).max(lanes);
+        let max_ubatch = crate::seam::ubatch_rows(ec).max(lanes);
+        let mut planned_group = Vec::new();
+        let mut ubatch = max_ubatch;
+        let mut prefill_runtime_reserve = None;
         let ple_row = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram * c.ple_head_dim;
         let qsa_ratio = c.compress_ratios.iter().copied().max().unwrap_or(4).max(1);
         let qsa_threshold = c.indexer_top_k + qsa_ratio - 1;
@@ -7706,6 +8693,60 @@ fn generate_dense_backend_inner(
         {
             if crate::sampling::abort_requested(req) {
                 break;
+            }
+            let timeline_positions = prefill_lanes
+                .iter()
+                .map(|&lane| cursors[lane])
+                .collect::<Vec<_>>();
+            let _timeline_prefill_chunk = infr_core::timeline::begin_step(&timeline_positions);
+            let timeline_gate_wait = infr_core::timeline::span("prefill_gate_wait");
+            let _gp = req.and_then(|request| request.gate_pass());
+            drop(timeline_gate_wait);
+            let timeline_plan = infr_core::timeline::span("prefill_plan");
+            // Prefill may borrow every uncommitted future KV segment. Materialize the selected
+            // slot's complete prompt depth before its first chunk so the ring is built around the
+            // exact live footprint. Other slots remain at their current committed depth until the
+            // serial scheduler selects them; their first growth retires and rebuilds the ring.
+            for &lane in &prefill_lanes {
+                if lane == 0 {
+                    ensure_kv_depth!(targets[lane]);
+                } else {
+                    parallel.peers[lane - 1].ensure_segmented_depth(be, c, targets[lane])?;
+                }
+            }
+            let prefill_target = prefill_lanes
+                .iter()
+                .map(|&lane| targets[lane] + 1)
+                .max()
+                .unwrap_or(1);
+            let remaining = prefill_lanes
+                .iter()
+                .map(|&lane| targets[lane].saturating_sub(cursors[lane]))
+                .sum();
+            if be.moe_paged()
+                && planned_group != prefill_lanes
+                && prefill_uses_layer_ring(c, remaining, max_ubatch)
+            {
+                let candidates = prefill_runtime_candidates(
+                    c,
+                    ec,
+                    &caps,
+                    max_ctx,
+                    prefill_target,
+                    kv_ring,
+                    max_ubatch,
+                    k_fmt,
+                    v_fmt,
+                );
+                let selected = be.prepare_prefill(&candidates)?;
+                ubatch = selected.unwrap_or(max_ubatch).max(prefill_lanes.len());
+                prefill_runtime_reserve = selected.and_then(|rows| {
+                    candidates
+                        .iter()
+                        .find(|&&(candidate, _)| candidate == rows)
+                        .map(|&(_, reserve)| reserve)
+                });
+                planned_group.clone_from(&prefill_lanes);
             }
             let final_ranges = prefill_lanes
                 .iter()
@@ -7750,6 +8791,14 @@ fn generate_dense_backend_inner(
             }
             let batch_lanes = prefill_lanes.clone();
             let ranges = prefill_ranges.clone();
+            let mut cursors_after = cursors.clone();
+            for (&lane, range) in prefill_lanes.iter().zip(&prefill_ranges) {
+                cursors_after[lane] = range.end;
+            }
+            let prefill_next_chunk = ec.paging.prefill_cross_chunk
+                && parallel_prefill_group(&cursors_after, &targets, qsa_threshold).is_some_and(
+                    |(_, next_lanes)| next_lanes.iter().all(|lane| prefill_lanes.contains(lane)),
+                );
             let mut spans = Vec::with_capacity(batch_lanes.len());
             let mut row_start = 0usize;
             for range in &ranges {
@@ -7766,7 +8815,6 @@ fn generate_dense_backend_inner(
             // the parallel scheduler. Keeping it on the single-sequence graph also preserves the
             // sparse-QSA gather path used by a final one-row prefill tail.
             let independent_rows = batch_lanes.len() > 1;
-            let _gp = req.and_then(|request| request.gate_pass());
             for (&lane, range) in batch_lanes.iter().zip(&ranges) {
                 if lane == 0 {
                     ensure_kv_depth!(range.end);
@@ -7774,7 +8822,9 @@ fn generate_dense_backend_inner(
                     parallel.peers[lane - 1].ensure_segmented_depth(be, c, range.end)?;
                 }
             }
+            drop(timeline_plan);
 
+            let timeline_materialize = infr_core::timeline::span("prefill_materialize");
             let mut ids = Vec::with_capacity(batch);
             let mut positions = Vec::with_capacity(batch);
             let worker = ple_worker
@@ -7815,8 +8865,10 @@ fn generate_dense_backend_inner(
                 .map_err(|error| anyhow!("{error}"))?;
             be.upload(pos_batch.as_ref(), bytemuck::cast_slice(&positions))
                 .map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_materialize);
 
-            let (g0, h0) = build(
+            let timeline_l0_build = infr_core::timeline::span("prefill_l0_build");
+            let (mut g0, h0) = build(
                 batch,
                 ranges[0].start,
                 0,
@@ -7832,7 +8884,13 @@ fn generate_dense_backend_inner(
                 independent_rows.then_some(spans.as_slice()),
                 Some(0..1),
             );
+            g0.prefill_target_tokens = Some(prefill_target);
+            g0.prefill_runtime_reserve_bytes = prefill_runtime_reserve;
+            drop(timeline_l0_build);
+            let timeline_l0_compile = infr_core::timeline::span("prefill_l0_compile");
             let plan0 = be.compile(&g0).map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_l0_compile);
+            let timeline_l0_bind = infr_core::timeline::span("prefill_l0_bind");
             let mut bindings0 = Bindings::new();
             bindings0.bind(
                 h0.tok_ids.expect("GPU embedding needs token ids"),
@@ -7856,15 +8914,19 @@ fn generate_dense_backend_inner(
                 qwen_wide_buf,
                 ple_embd_buf,
                 ple_state_buf,
-                wide_batch.as_ref(),
+                Some(wide_batch.as_ref()),
                 None,
                 &*parallel.peers,
                 Some(&batch_lanes),
                 independent_rows,
             );
+            drop(timeline_l0_bind);
+            let timeline_l0_execute = infr_core::timeline::span("prefill_l0_execute");
             be.execute(plan0.as_ref(), &bindings0)
                 .map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_l0_execute);
 
+            let timeline_ple_wait = infr_core::timeline::span("prefill_ple_wait");
             let mut ple_rows = Vec::with_capacity(batch * ple_row);
             for (ticket, range) in tickets.into_iter().zip(&ranges) {
                 let rows = ticket.wait()?;
@@ -7877,10 +8939,14 @@ fn generate_dense_backend_inner(
                 }
                 ple_rows.extend_from_slice(rows.as_slice());
             }
+            drop(timeline_ple_wait);
+            let timeline_ple_upload = infr_core::timeline::span("prefill_ple_upload");
             be.upload(ple_batch.as_ref(), bytemuck::cast_slice(&ple_rows))
                 .map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_ple_upload);
 
-            let (g1, h1) = build(
+            let timeline_main_build = infr_core::timeline::span("prefill_main_build");
+            let (mut g1, h1) = build(
                 batch,
                 ranges[0].start,
                 0,
@@ -7896,7 +8962,14 @@ fn generate_dense_backend_inner(
                 independent_rows.then_some(spans.as_slice()),
                 Some(1..c.n_layer),
             );
+            g1.prefill_next_chunk = prefill_next_chunk;
+            g1.prefill_target_tokens = Some(prefill_target);
+            g1.prefill_runtime_reserve_bytes = prefill_runtime_reserve;
+            drop(timeline_main_build);
+            let timeline_main_compile = infr_core::timeline::span("prefill_main_compile");
             let plan1 = be.compile(&g1).map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_main_compile);
+            let timeline_main_bind = infr_core::timeline::span("prefill_main_bind");
             let mut bindings1 = Bindings::new();
             bindings1.bind(h1.hidden, hidden_batch.as_ref());
             bindings1.bind(h1.positions, pos_batch.as_ref());
@@ -7916,15 +8989,19 @@ fn generate_dense_backend_inner(
                 qwen_wide_buf,
                 ple_embd_buf,
                 ple_state_buf,
-                wide_batch.as_ref(),
+                Some(wide_batch.as_ref()),
                 Some(ple_batch.as_ref()),
                 &*parallel.peers,
                 Some(&batch_lanes),
                 independent_rows,
             );
+            drop(timeline_main_bind);
+            let timeline_main_execute = infr_core::timeline::span("prefill_main_execute");
             be.execute(plan1.as_ref(), &bindings1)
                 .map_err(|error| anyhow!("{error}"))?;
+            drop(timeline_main_execute);
 
+            let timeline_tail = infr_core::timeline::span("prefill_tail");
             for (&lane, range) in prefill_lanes.iter().zip(&prefill_ranges) {
                 cursors[lane] = range.end;
                 for (index, boundary) in prepared[lane].checkpoint_boundaries.iter().enumerate() {
@@ -7970,6 +9047,7 @@ fn generate_dense_backend_inner(
                     }
                 }
             }
+            drop(timeline_tail);
         }
 
         let elapsed = t0.elapsed().as_secs_f64();
@@ -8449,11 +9527,11 @@ fn generate_dense_backend_inner(
             has_multimodal_lane == mm.is_some(),
             "a multimodal parallel MTP cohort must place a multimodal lane first"
         );
-        let rows_per_lane = crate::mtp::DRAFT_TOKENS;
+        let rows_per_lane = parallel.rows_per_lane;
         let batch = lanes * rows_per_lane;
         anyhow::ensure!(
             mtp_trace == Some((rows_per_lane, rows_per_lane - 1)),
-            "primary MTP recurrent trace was not armed for four rows"
+            "primary target Verify recurrent trace was not armed for {rows_per_lane} rows"
         );
         for (lane, peer) in parallel.peers.iter_mut().enumerate() {
             anyhow::ensure!(
@@ -8468,11 +9546,12 @@ fn generate_dense_backend_inner(
         anyhow::ensure!(
             fixed.ids.len_bytes() >= batch * 4
                 && fixed.positions4.len_bytes() >= batch * 4 * 4
-                && fixed.h_out.len_bytes() >= batch * c.hc_mult * ne * 4,
+                && fixed.h_out.len_bytes() >= batch * super::target_verify_hidden_width(c) * 4,
             "parallel MTP VERIFY primary slot lacks {batch}-row fixed buffers"
         );
-        let h_width = c.hc_mult * ne;
-        let ple_row = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram * c.ple_head_dim;
+        let h_width = super::target_verify_hidden_width(c);
+        let ple_row = super::target_verify_ple_row(c);
+        let has_ple = ple_row > 0;
         let mut ids = Vec::with_capacity(batch);
         let mut positions = Vec::with_capacity(batch);
         let mut positions4 = Vec::with_capacity(batch * 4);
@@ -8493,9 +9572,15 @@ fn generate_dense_backend_inner(
         } else {
             None
         };
-        let worker = ple_worker
-            .as_ref()
-            .ok_or_else(|| anyhow!("parallel MTP VERIFY has no PLE worker"))?;
+        let worker = if has_ple {
+            Some(
+                ple_worker
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("parallel target Verify has no PLE worker"))?,
+            )
+        } else {
+            None
+        };
         for lane in 0..lanes {
             let start_pos = parallel.prepared[lane].start;
             let end = start_pos + rows_per_lane;
@@ -8519,12 +9604,14 @@ fn generate_dense_backend_inner(
                 rows: rows_per_lane as u32,
                 start_pos: start_pos as u32,
             });
-            tickets.push(worker.submit_range(
-                &parallel.feeds[lane],
-                start_pos,
-                rows_per_lane,
-                c.ple_ngram_size,
-            )?);
+            if let Some(worker) = worker {
+                tickets.push(worker.submit_range(
+                    &parallel.feeds[lane],
+                    start_pos,
+                    rows_per_lane,
+                    c.ple_ngram_size,
+                )?);
+            }
         }
         be.upload(fixed.ids.as_ref(), bytemuck::cast_slice(&ids))
             .map_err(|e| anyhow!("{e}"))?;
@@ -8536,68 +9623,70 @@ fn generate_dense_backend_inner(
         }
         let independent = lanes > 1;
         let spans = independent.then_some(spans.as_slice());
-        let (g0, h0) = build(
-            batch,
-            parallel.prepared[0].start,
-            0,
-            false,
-            None,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            independent,
-            spans,
-            Some(0..1),
-        );
-        let plan0 = be.compile(&g0).map_err(|e| anyhow!("{e}"))?;
-        let mut bindings0 = Bindings::new();
-        bindings0.bind(h0.tok_ids.expect("MTP GPU embedding"), fixed.ids.as_ref());
-        bindings0.bind(h0.hidden, fixed.hidden.as_ref());
-        bindings0.bind(h0.positions, fixed.positions.as_ref());
-        if let Some(id) = h0.positions4 {
-            bindings0.bind(id, fixed.positions4.as_ref());
-        }
-        bind_parallel_layer_io(
-            &mut bindings0,
-            &h0,
-            c.n_layer,
-            rf_buf,
-            yff_buf,
-            &kbufs[..],
-            &vbufs[..],
-            &qsa_kbufs[..],
-            &qsa_cbufs[..],
-            &mrope_history_buf,
-            peer_mrope_history_bufs.as_deref(),
-            &wbufs[..],
-            qwen_wide_buf,
-            ple_embd_buf,
-            ple_state_buf,
-            fixed.wide.as_ref(),
-            None,
-            &*parallel.peers,
-            None,
-            independent,
-        );
-        bind_parallel_mtp_traces(&mut bindings0, &h0, mtp_delta_ckpt, parallel.peers);
-        be.execute(plan0.as_ref(), &bindings0)
-            .map_err(|e| anyhow!("{e}"))?;
+        if has_ple {
+            let (g0, h0) = build(
+                batch,
+                parallel.prepared[0].start,
+                0,
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                independent,
+                spans,
+                Some(0..1),
+            );
+            let plan0 = be.compile(&g0).map_err(|e| anyhow!("{e}"))?;
+            let mut bindings0 = Bindings::new();
+            bindings0.bind(h0.tok_ids.expect("MTP GPU embedding"), fixed.ids.as_ref());
+            bindings0.bind(h0.hidden, fixed.hidden.as_ref());
+            bindings0.bind(h0.positions, fixed.positions.as_ref());
+            if let Some(id) = h0.positions4 {
+                bindings0.bind(id, fixed.positions4.as_ref());
+            }
+            bind_parallel_layer_io(
+                &mut bindings0,
+                &h0,
+                c.n_layer,
+                rf_buf,
+                yff_buf,
+                &kbufs[..],
+                &vbufs[..],
+                &qsa_kbufs[..],
+                &qsa_cbufs[..],
+                &mrope_history_buf,
+                peer_mrope_history_bufs.as_deref(),
+                &wbufs[..],
+                qwen_wide_buf,
+                ple_embd_buf,
+                ple_state_buf,
+                Some(fixed.wide.as_ref()),
+                None,
+                &*parallel.peers,
+                None,
+                independent,
+            );
+            bind_parallel_mtp_traces(&mut bindings0, &h0, mtp_delta_ckpt, parallel.peers);
+            be.execute(plan0.as_ref(), &bindings0)
+                .map_err(|e| anyhow!("{e}"))?;
 
-        let mut ple_rows = Vec::with_capacity(batch * ple_row);
-        for ticket in tickets {
-            let rows = ticket.wait()?;
-            ple_rows.extend_from_slice(rows.as_slice());
+            let mut ple_rows = Vec::with_capacity(batch * ple_row);
+            for ticket in tickets {
+                let rows = ticket.wait()?;
+                ple_rows.extend_from_slice(rows.as_slice());
+            }
+            anyhow::ensure!(
+                ple_rows.len() == batch * ple_row,
+                "parallel MTP PLE produced {} rows, expected {batch}",
+                ple_rows.len() / ple_row
+            );
+            be.upload(fixed.ple.as_ref(), bytemuck::cast_slice(&ple_rows))
+                .map_err(|e| anyhow!("{e}"))?;
         }
-        anyhow::ensure!(
-            ple_rows.len() == batch * ple_row,
-            "parallel MTP PLE produced {} rows, expected {batch}",
-            ple_rows.len() / ple_row
-        );
-        be.upload(fixed.ple.as_ref(), bytemuck::cast_slice(&ple_rows))
-            .map_err(|e| anyhow!("{e}"))?;
         let gpu_ids = caps.argmax_rows && ec.spec.gpu_argmax && ec.spec.gpu_mtp_accept;
         let (g1, h1) = build(
             batch,
@@ -8606,17 +9695,20 @@ fn generate_dense_backend_inner(
             false,
             None,
             false,
-            true,
+            parallel.want_hidden,
             gpu_ids,
             false,
-            false,
+            !has_ple,
             true,
             independent,
             spans,
-            Some(1..c.n_layer),
+            if has_ple { Some(1..c.n_layer) } else { None },
         );
         let plan1 = be.compile(&g1).map_err(|e| anyhow!("{e}"))?;
         let mut bindings1 = Bindings::new();
+        if let Some(id) = h1.tok_ids {
+            bindings1.bind(id, fixed.ids.as_ref());
+        }
         bindings1.bind(h1.hidden, fixed.hidden.as_ref());
         bindings1.bind(h1.positions, fixed.positions.as_ref());
         if let Some(id) = h1.positions4 {
@@ -8638,15 +9730,17 @@ fn generate_dense_backend_inner(
             qwen_wide_buf,
             ple_embd_buf,
             ple_state_buf,
-            fixed.wide.as_ref(),
-            Some(fixed.ple.as_ref()),
+            Some(fixed.wide.as_ref()),
+            has_ple.then_some(fixed.ple.as_ref()),
             &*parallel.peers,
             None,
             independent,
         );
         bind_parallel_mtp_traces(&mut bindings1, &h1, mtp_delta_ckpt, parallel.peers);
         bindings1.bind(h1.logits.expect("MTP VERIFY logits"), fixed.logits.as_ref());
-        bindings1.bind(h1.h_out.expect("MTP VERIFY hidden"), fixed.h_out.as_ref());
+        if let Some(id) = h1.h_out {
+            bindings1.bind(id, fixed.h_out.as_ref());
+        }
         if let Some(id) = h1.tok_id {
             bindings1.bind(id, fixed.out_ids.as_ref());
         }
@@ -8680,15 +9774,31 @@ fn generate_dense_backend_inner(
             )
             .map_err(|e| anyhow!("{e}"))?;
             for (row, id) in all_ids.iter_mut().enumerate() {
-                *id = crate::mtp::argmax_row(&all_logits[row * c.vocab..(row + 1) * c.vocab]);
+                *id = crate::mtp::argmax_row(&all_logits[row * c.vocab..(row + 1) * c.vocab])?;
             }
         }
-        let mut all_hidden = vec![0.0f32; batch * h_width];
-        be.download(
-            fixed.h_out.as_ref(),
-            bytemuck::cast_slice_mut(&mut all_hidden),
-        )
-        .map_err(|e| anyhow!("{e}"))?;
+        for (row, id) in all_ids.iter_mut().enumerate() {
+            *id = crate::sampling::ensure_sampled_token(
+                *id,
+                c.vocab,
+                &format!("parallel MTP verify row {row}"),
+            )?;
+        }
+        for row in 0..(all_logits.len() / c.vocab) {
+            crate::sampling::ensure_finite_logits(
+                &all_logits[row * c.vocab..(row + 1) * c.vocab],
+                &format!("parallel MTP verify logits row {row}"),
+            )?;
+        }
+        let mut all_hidden = Vec::new();
+        if parallel.want_hidden {
+            all_hidden.resize(batch * h_width, 0.0f32);
+            be.download(
+                fixed.h_out.as_ref(),
+                bytemuck::cast_slice_mut(&mut all_hidden),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        }
         parallel.ids.clear();
         parallel.logits.clear();
         parallel.hidden.clear();
@@ -8702,9 +9812,14 @@ fn generate_dense_backend_inner(
             } else {
                 all_logits[row * c.vocab..(row + rows_per_lane) * c.vocab].to_vec()
             });
-            parallel
-                .hidden
-                .push(all_hidden[row * h_width..(row + rows_per_lane) * h_width].to_vec());
+            parallel.hidden.push(if parallel.want_hidden {
+                take_verify_hidden_rows(
+                    &mut all_hidden,
+                    row * h_width..(row + rows_per_lane) * h_width,
+                )
+            } else {
+                Vec::new()
+            });
         }
         cached.extend_from_slice(&parallel.feeds[0][parallel.prepared[0].start..]);
         for (lane, peer) in parallel.peers.iter_mut().enumerate() {
@@ -8723,7 +9838,7 @@ fn generate_dense_backend_inner(
             }
             let verify_t0 = std::time::Instant::now();
             let m = prompt.len() - start;
-            let logits_rows = if verify_frontier_only { 1 } else { m };
+            let logits_rows = m;
             if let Some((verify_rows, _)) = mtp_trace {
                 anyhow::ensure!(
                     verify_rows == m,
@@ -8967,19 +10082,6 @@ fn generate_dense_backend_inner(
             }
 
             let vf_t0 = std::time::Instant::now();
-            let ple_rows = ticket.wait()?;
-            if ple_rows.len() != m * ple_row {
-                return Err(anyhow!(
-                    "qwen4exp verify PLE produced {} values, expected {}",
-                    ple_rows.len(),
-                    m * ple_row
-                ));
-            }
-            be.upload(ple_buf, bytemuck::cast_slice(ple_rows.as_slice()))
-                .map_err(|e| anyhow!("{e}"))?;
-
-            let vf_ple = vf_t0.elapsed();
-            let vf_t0 = std::time::Instant::now();
             // With overlap enabled, layer 0 has already initialized hidden/wide state while the
             // PLE worker gathered these rows. The tail starts at the first PLE-bearing layer.
             let (vg, vh) = build(
@@ -9042,6 +10144,22 @@ fn generate_dense_backend_inner(
                 vb.bind(id, buf);
             }
             vf_build += vf_t0.elapsed();
+            // Graph preparation and binding do not read PLE contents. Let the worker finish
+            // during that CPU work, then validate and upload before the first tail execution.
+            let vf_t0 = std::time::Instant::now();
+            let ple_rows = ticket.wait()?;
+            if ple_rows.len() != m * ple_row {
+                return Err(anyhow!(
+                    "qwen4exp verify PLE produced {} values, expected {}",
+                    ple_rows.len(),
+                    m * ple_row
+                ));
+            }
+            be.upload(ple_buf, bytemuck::cast_slice(ple_rows.as_slice()))
+                .map_err(|e| anyhow!("{e}"))?;
+
+            let vf_ple = vf_t0.elapsed();
+
             let vf_t0 = std::time::Instant::now();
             be.execute(vplan.as_ref(), &vb)
                 .map_err(|e| anyhow!("{e}"))?;
@@ -9263,8 +10381,10 @@ fn generate_dense_backend_inner(
 
     // ── drive ───────────────────────────────────────────────────────────────────────
     if let Some(parallel) = parallel_decode {
-        if !c.qwen4exp {
-            return Err(anyhow!("parallel decode currently supports qwen4exp only"));
+        if !c.supports_parallel_token_rows() {
+            return Err(anyhow!(
+                "parallel decode does not support this model's persistent row state"
+            ));
         }
         if !gpu_embed {
             return Err(anyhow!("parallel decode requires Vulkan GPU embedding"));
@@ -9361,8 +10481,12 @@ fn generate_dense_backend_inner(
         let profile_layers_before =
             profile_cohort.then(infr_core::pager_profile::paged_moe_layer_snapshot);
         let profile_once_t0 = profile_cohort.then(std::time::Instant::now);
-        let ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
-        let ple_row = ple_heads * c.ple_head_dim;
+        let ple_row = c.qwen4exp.then(|| {
+            c.ple_ngram_size
+                .saturating_sub(1)
+                .saturating_mul(c.ple_heads_per_ngram)
+                .saturating_mul(c.ple_head_dim)
+        });
         let peer_mrope_history_bufs = if has_multimodal_lane {
             let _gp = req.and_then(|request| request.gate_pass());
             let mut buffers = Vec::with_capacity(lanes.saturating_sub(1));
@@ -9404,13 +10528,31 @@ fn generate_dense_backend_inner(
                     .map_err(|e| anyhow!("{e}"))?,
                 be.alloc(lanes * 4, BufferUsage::Staging)
                     .map_err(|e| anyhow!("{e}"))?,
-                be.alloc_uninit(lanes * c.hc_mult * ne * 4, BufferUsage::Activations)
+                c.qwen4exp
+                    .then(|| be.alloc_uninit(lanes * c.hc_mult * ne * 4, BufferUsage::Activations))
+                    .transpose()
                     .map_err(|e| anyhow!("{e}"))?,
-                be.alloc(lanes * ple_row * 4, BufferUsage::Staging)
+                ple_row
+                    .map(|row| be.alloc(lanes * row * 4, BufferUsage::Staging))
+                    .transpose()
                     .map_err(|e| anyhow!("{e}"))?,
             )
         };
         let capture_hidden = parallel.hidden.is_some();
+        let gpu_penalty_buffers = if gpu_penalty_graph {
+            Some(GpuPenaltyBuffers::new(
+                be,
+                c.vocab,
+                &parallel
+                    .samplers
+                    .iter()
+                    .map(|s| s.penalties())
+                    .collect::<Vec<_>>(),
+            )?)
+        } else {
+            None
+        };
+        let mut penalty_previous = vec![None; lanes];
         let hidden_width = c.hc_mult * ne;
         let hidden_out = if capture_hidden {
             Some(
@@ -9439,60 +10581,71 @@ fn generate_dense_backend_inner(
         let mut profile_steps = 0usize;
         let mut profile_decode_rows = 0usize;
         let mut profile_prefill_rows = 0usize;
-        for step in 0..max_new {
-            let step_t0 = std::time::Instant::now();
-            let profile_front_t0 = profile_cohort.then(std::time::Instant::now);
-            let _gp = req.and_then(|request| request.gate_pass());
-            let positions = lane_starts
+        let prompt_ends_for_plans = parallel.prompt_ends.to_vec();
+        struct PreparedParallelDecodePlans {
+            first: Option<(Box<dyn Plan>, DecodeHandles)>,
+            main: (Box<dyn Plan>, DecodeHandles),
+            logits_rows: usize,
+            batch_argmax: bool,
+            batch_gpu_sample: bool,
+            full_graph: bool,
+        }
+        let argmax_capable = parallel
+            .samplers
+            .iter()
+            .map(|lane| {
+                lane.can_gpu_argmax() && (gpu_penalty_backend || lane.penalties().is_none())
+            })
+            .collect::<Vec<_>>();
+        let gpu_sample_capable = parallel
+            .samplers
+            .iter()
+            .map(|lane| {
+                lane.can_gpu_sample_with(sampler)
+                    && (gpu_penalty_backend || lane.penalties().is_none())
+            })
+            .collect::<Vec<_>>();
+        let prepare_ahead =
+            ec.device.decode_prepare_ahead && be.supports_async_compile() && max_new > 1;
+        let command_ahead = prepare_ahead
+            && !ec.spec.mtp
+            && !capture_hidden
+            && (lanes == 1 || command_ahead_cohort_ready(&lane_starts, &prompt_ends_for_plans))
+            && ec.device.decode_command_ahead
+            && be.supports_execution_lookahead();
+        let prepare_decode_plans = |plan_step: usize| -> AResult<PreparedParallelDecodePlans> {
+            let plan_positions = lane_starts
                 .iter()
-                .map(|&lane_start| lane_start + step)
+                .map(|&lane_start| lane_start + plan_step)
                 .collect::<Vec<_>>();
-            let sample_from = sampling_suffix_start(&positions, parallel.prompt_ends)?;
-            let logits_rows = lanes - sample_from;
-            let batch_argmax = logits_rows > 0
+            let plan_sample_from = sampling_suffix_start(&plan_positions, &prompt_ends_for_plans)?;
+            let plan_logits_rows = lanes - plan_sample_from;
+            let plan_batch_argmax = plan_logits_rows > 0
                 && caps.argmax_rows
                 && ec.spec.gpu_argmax
-                && parallel.samplers[sample_from..]
+                && argmax_capable[plan_sample_from..]
                     .iter()
-                    .all(crate::sampling::ParallelSampler::can_gpu_argmax);
-            let batch_gpu_sample = logits_rows > 0
-                && (logits_rows == 1 || caps.sample_rows)
+                    .all(|&value| value);
+            let plan_batch_gpu_sample = plan_logits_rows > 0
+                && (plan_logits_rows == 1 || caps.sample_rows)
                 && caps.gpu_sample
                 && ec.spec.gpu_sample
                 && (2..=infr_vulkan::Recorder::SAMPLE_KMAX).contains(&sampler.top_k)
-                && parallel.samplers[sample_from..]
+                && gpu_sample_capable[plan_sample_from..]
                     .iter()
-                    .all(|lane| lane.can_gpu_sample_with(sampler));
-            ensure_kv_depth!(positions[0] + 1);
-            for (peer, &position) in parallel.peers.iter_mut().zip(&positions[1..]) {
-                peer.ensure_segmented_depth(be, c, position + 1)?;
-            }
-            let ids = curs
-                .iter()
-                .zip(&positions)
-                .map(|(tokens, &position)| tokens[position] as i32)
-                .collect::<Vec<_>>();
-            let position_rows = positions
-                .iter()
-                .zip(parallel.mrope_plans)
-                .map(|(&position, plan)| mrope_token_position(*plan, position))
-                .collect::<AResult<Vec<_>>>()?;
-            be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
-                .map_err(|e| anyhow!("{e}"))?;
-            be.upload(pos_batch.as_ref(), bytemuck::cast_slice(&position_rows))
-                .map_err(|e| anyhow!("{e}"))?;
-
-            let worker = ple_worker
-                .as_ref()
-                .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?;
-            let ple_ticket = worker.submit_batch(
-                curs.iter()
-                    .zip(&positions)
-                    .map(|(tokens, &position)| (tokens.as_slice(), position)),
-                c.ple_ngram_size,
-            )?;
-            let sequence_spans = independent_rows.then(|| {
-                positions
+                    .all(|&value| value);
+            let plan_full_graph = resident_full_graph_decode(
+                c,
+                ec,
+                be.name(),
+                lanes,
+                plan_sample_from,
+                capture_hidden,
+                has_multimodal_lane,
+                plan_positions.iter().copied().max().unwrap_or(0) + 1,
+            );
+            let plan_spans = independent_rows.then(|| {
+                plan_positions
                     .iter()
                     .enumerate()
                     .map(|(row, &position)| SequenceSpan {
@@ -9502,294 +10655,755 @@ fn generate_dense_backend_inner(
                     })
                     .collect::<Vec<_>>()
             });
-
-            let (g0, h0) = build(
-                lanes,
-                positions[0],
-                0,
-                false,
-                None,
-                false,
-                false,
-                false,
-                false,
-                true,
-                false,
-                independent_rows,
-                sequence_spans.as_deref(),
-                Some(0..1),
-            );
-            let plan0 = be.compile(&g0).map_err(|e| anyhow!("{e}"))?;
-            let mut b0 = Bindings::new();
-            b0.bind(
-                h0.tok_ids.expect("GPU embedding needs ids"),
-                ids_buf.as_ref(),
-            );
-            b0.bind(h0.hidden, hidden_batch.as_ref());
-            b0.bind(h0.positions, pos_batch.as_ref());
-            bind_parallel_layer_io(
-                &mut b0,
-                &h0,
-                c.n_layer,
-                rf_buf,
-                yff_buf,
-                &kbufs[..],
-                &vbufs[..],
-                &qsa_kbufs[..],
-                &qsa_cbufs[..],
-                &mrope_history_buf,
-                peer_mrope_history_bufs.as_deref(),
-                &wbufs[..],
-                qwen_wide_buf,
-                ple_embd_buf,
-                ple_state_buf,
-                wide_batch.as_ref(),
-                None,
-                &*parallel.peers,
-                None,
-                independent_rows,
-            );
-            if let Some(t0) = profile_front_t0 {
-                profile_front += t0.elapsed();
-            }
-            let profile_layer0_t0 = profile_cohort.then(std::time::Instant::now);
-            be.execute(plan0.as_ref(), &b0)
-                .map_err(|e| anyhow!("{e}"))?;
-            if let Some(t0) = profile_layer0_t0 {
-                profile_layer0 += t0.elapsed();
-            }
-
-            let profile_ple_wait_t0 = profile_cohort.then(std::time::Instant::now);
-            let ple_rows = ple_ticket.wait()?;
-            if let Some(t0) = profile_ple_wait_t0 {
-                profile_ple_wait += t0.elapsed();
-            }
-            let expected_ple_values = lanes * ple_row;
-            if ple_rows.len() != expected_ple_values {
-                return Err(anyhow!(
-                    "parallel PLE produced {} values, expected {expected_ple_values}",
-                    ple_rows.len()
-                ));
-            }
-            let profile_ple_upload_t0 = profile_cohort.then(std::time::Instant::now);
-            be.upload(
-                ple_batch.as_ref(),
-                bytemuck::cast_slice(ple_rows.as_slice()),
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            if let Some(t0) = profile_ple_upload_t0 {
-                profile_ple_upload += t0.elapsed();
-            }
-
-            let profile_main_setup_t0 = profile_cohort.then(std::time::Instant::now);
+            let first = if plan_full_graph {
+                None
+            } else {
+                let (g0, h0) = build(
+                    lanes,
+                    plan_positions[0],
+                    0,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    independent_rows,
+                    plan_spans.as_deref(),
+                    Some(0..1),
+                );
+                let plan0 = be.compile(&g0).map_err(|e| anyhow!("{e}"))?;
+                if prepare_ahead {
+                    plan0.prepare().map_err(|e| anyhow!("{e}"))?;
+                }
+                Some((plan0, h0))
+            };
             let (g1, h1) = build(
                 lanes,
-                positions[0],
-                logits_rows,
+                plan_positions[0],
+                plan_logits_rows,
                 false,
                 None,
                 false,
                 capture_hidden,
-                batch_argmax,
-                batch_gpu_sample,
-                false,
+                plan_batch_argmax,
+                plan_batch_gpu_sample,
+                plan_full_graph,
                 false,
                 independent_rows,
-                sequence_spans.as_deref(),
-                Some(1..c.n_layer),
+                plan_spans.as_deref(),
+                Some(usize::from(!plan_full_graph)..c.n_layer),
             );
             let plan1 = be.compile(&g1).map_err(|e| anyhow!("{e}"))?;
-            let mut b1 = Bindings::new();
-            b1.bind(h1.hidden, hidden_batch.as_ref());
-            b1.bind(h1.positions, pos_batch.as_ref());
-            bind_parallel_layer_io(
-                &mut b1,
-                &h1,
-                c.n_layer,
-                rf_buf,
-                yff_buf,
-                &kbufs[..],
-                &vbufs[..],
-                &qsa_kbufs[..],
-                &qsa_cbufs[..],
-                &mrope_history_buf,
-                peer_mrope_history_bufs.as_deref(),
-                &wbufs[..],
-                qwen_wide_buf,
-                ple_embd_buf,
-                ple_state_buf,
-                wide_batch.as_ref(),
-                Some(ple_batch.as_ref()),
-                &*parallel.peers,
-                None,
-                independent_rows,
-            );
-            if logits_rows > 0 {
-                b1.bind(
-                    h1.logits.expect("parallel token build has logits"),
-                    logits_batch.as_ref(),
-                );
+            if prepare_ahead {
+                plan1.prepare().map_err(|e| anyhow!("{e}"))?;
             }
-            if batch_argmax {
-                b1.bind(
-                    h1.tok_id.expect("parallel greedy token step has ids"),
-                    ids_out.as_ref(),
-                );
-            }
-            if batch_gpu_sample {
-                let uniforms = parallel.samplers[sample_from..]
-                    .iter_mut()
-                    .map(crate::sampling::ParallelSampler::next_uniform)
-                    .collect::<Vec<_>>();
-                be.upload(sample_u.as_ref(), bytemuck::cast_slice(&uniforms))
-                    .map_err(|e| anyhow!("{e}"))?;
-                b1.bind(
-                    h1.u_in
-                        .expect("parallel stochastic token step has a uniform"),
-                    sample_u.as_ref(),
-                );
-                b1.bind(
-                    h1.tok_id.expect("parallel stochastic token step has an id"),
-                    ids_out.as_ref(),
-                );
-            }
-            if let (Some(id), Some(buffer)) = (h1.h_out, hidden_out.as_deref()) {
-                b1.bind(id, buffer);
-            }
-            if let Some(t0) = profile_main_setup_t0 {
-                profile_main_setup += t0.elapsed();
-            }
-            let profile_main_execute_t0 = profile_cohort.then(std::time::Instant::now);
-            be.execute(plan1.as_ref(), &b1)
-                .map_err(|e| anyhow!("{e}"))?;
-            if let Some(t0) = profile_main_execute_t0 {
-                profile_main_execute += t0.elapsed();
-            }
-
-            let profile_tail_t0 = profile_cohort.then(std::time::Instant::now);
-            if let (Some(buffer), Some(hidden)) =
-                (hidden_out.as_deref(), parallel.hidden.as_deref_mut())
-            {
-                be.download(buffer, bytemuck::cast_slice_mut(&mut hidden_step))
-                    .map_err(|e| anyhow!("{e}"))?;
-                for (lane, rows) in hidden.iter_mut().enumerate() {
-                    let start = lane * hidden_width;
-                    rows.extend_from_slice(&hidden_step[start..start + hidden_width]);
+            Ok(PreparedParallelDecodePlans {
+                first,
+                main: (plan1, h1),
+                logits_rows: plan_logits_rows,
+                batch_argmax: plan_batch_argmax,
+                batch_gpu_sample: plan_batch_gpu_sample,
+                full_graph: plan_full_graph,
+            })
+        };
+        type RetiredDecodePlans = (Option<Box<dyn Plan>>, Box<dyn Plan>);
+        struct RetiredPlans<'a> {
+            plans: Option<RetiredDecodePlans>,
+            request: Option<&'a crate::sampling::RequestCtx>,
+        }
+        impl Drop for RetiredPlans<'_> {
+            fn drop(&mut self) {
+                if self.plans.is_some() {
+                    // Result/prepare errors and unwinds must obey the same queue ownership as
+                    // normal teardown: a previously executed plan can own recorded GPU commands.
+                    let _gate = self.request.and_then(|request| request.gate_pass());
+                    drop(self.plans.take());
                 }
             }
-            let mut next = vec![0u32; logits_rows];
-            if batch_argmax || batch_gpu_sample {
-                be.download(ids_out.as_ref(), bytemuck::cast_slice_mut(&mut next))
-                    .map_err(|e| anyhow!("{e}"))?;
-                let needs_reasoning_repair = next.iter().enumerate().any(|(row, &token)| {
-                    parallel.reasoning_guards[sample_from + row].blocks(
-                        c,
-                        token,
-                        ec.sampling.ignore_eos,
-                    )
-                });
-                if needs_reasoning_repair {
-                    let mut logits = vec![0f32; logits_rows * c.vocab];
-                    be.download(logits_batch.as_ref(), bytemuck::cast_slice_mut(&mut logits))
-                        .map_err(|e| anyhow!("{e}"))?;
-                    for row in 0..logits_rows {
-                        let lane = sample_from + row;
-                        if !parallel.reasoning_guards[lane].blocks(
-                            c,
-                            next[row],
-                            ec.sampling.ignore_eos,
-                        ) {
-                            continue;
+        }
+        let mut prepared_decode_plans = Some(prepare_decode_plans(0)?);
+        let mut retired_decode_plans = RetiredPlans {
+            plans: None,
+            request: req,
+        };
+        infr_core::step_pipeline::with_step_preparation(
+            prepare_ahead,
+            |(step, context): (usize, Option<infr_core::timeline::Context>)| {
+                let _context = infr_core::timeline::scoped_context(context);
+                let _prepare = infr_core::timeline::span("decode_prepare_next");
+                prepare_decode_plans(step)
+            },
+            |pipeline| -> AResult<()> {
+                let mut next_ple_ticket = None;
+                let command_ahead = command_ahead && pipeline.is_async();
+                let mut ready = GatedDecodeCandidate {
+                    candidate: command_ahead.then(|| prepare_decode_plans(1)),
+                    request: req,
+                };
+                for step in 0..max_new {
+                    if parallel_decode_should_stop(req, false, parallel.yield_requested) {
+                        break;
+                    }
+                    let step_t0 = std::time::Instant::now();
+                    let profile_front_t0 = profile_cohort.then(std::time::Instant::now);
+                    let _gp = req.and_then(|request| request.gate_pass());
+                    // Cancellation may arrive while this cohort waits for the GPU baton.
+                    if parallel_decode_should_stop(req, false, parallel.yield_requested) {
+                        break;
+                    }
+                    let positions = lane_starts
+                        .iter()
+                        .map(|&lane_start| lane_start + step)
+                        .collect::<Vec<_>>();
+                    let sample_from = sampling_suffix_start(&positions, parallel.prompt_ends)?;
+                    let _timeline_step = if sample_from == 0 {
+                        infr_core::timeline::begin_step(&positions)
+                    } else {
+                        None
+                    };
+                    let timeline_front = infr_core::timeline::span("step_front");
+                    let logits_rows = lanes - sample_from;
+                    let batch_argmax = logits_rows > 0
+                        && caps.argmax_rows
+                        && ec.spec.gpu_argmax
+                        && parallel.samplers[sample_from..].iter().all(|lane| {
+                            lane.can_gpu_argmax()
+                                && (gpu_penalty_backend || lane.penalties().is_none())
+                        });
+                    let batch_gpu_sample = logits_rows > 0
+                        && (logits_rows == 1 || caps.sample_rows)
+                        && caps.gpu_sample
+                        && ec.spec.gpu_sample
+                        && (2..=infr_vulkan::Recorder::SAMPLE_KMAX).contains(&sampler.top_k)
+                        && parallel.samplers[sample_from..].iter().all(|lane| {
+                            lane.can_gpu_sample_with(sampler)
+                                && (gpu_penalty_backend || lane.penalties().is_none())
+                        });
+                    let mut current_plans = match prepared_decode_plans.take() {
+                        Some(plans) => plans,
+                        None if command_ahead => ready
+                            .candidate
+                            .take()
+                            .expect("command lookahead has the current candidate")?,
+                        None => {
+                            let _wait = infr_core::timeline::span("decode_prepare_wait");
+                            pipeline.take(step)??
                         }
-                        let blocked = next[row];
-                        let logits = &mut logits[row * c.vocab..(row + 1) * c.vocab];
-                        parallel.reasoning_guards[lane].mask_eos(c, logits);
-                        next[row] = parallel.samplers[lane].sample(logits);
-                        tracing::warn!(
+                    };
+                    if command_ahead && step + 1 < max_new {
+                        if ready.candidate.is_none() {
+                            let _wait = infr_core::timeline::span("decode_prepare_wait");
+                            ready.candidate = Some(match pipeline.pending_step() {
+                                Some(pending) => pipeline
+                                    .take(pending)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|candidate| candidate),
+                                None => prepare_decode_plans(step + 1),
+                            });
+                        }
+                        if step + 2 < max_new && ready.candidate.as_ref().is_some_and(Result::is_ok)
+                        {
+                            // Only CPU plans run two steps ahead. A failed submission is retried
+                            // synchronously if that future step is actually needed.
+                            let _ = pipeline
+                                .schedule(step + 2, (step + 2, infr_core::timeline::context()));
+                        }
+                    }
+                    if current_plans.logits_rows != logits_rows
+                        || current_plans.batch_argmax != batch_argmax
+                        || current_plans.batch_gpu_sample != batch_gpu_sample
+                    {
+                        return Err(anyhow!(
+                            "prepared Decode sampling shape changed unexpectedly"
+                        ));
+                    }
+                    ensure_kv_depth!(positions[0] + 1);
+                    for (peer, &position) in parallel.peers.iter_mut().zip(&positions[1..]) {
+                        peer.ensure_segmented_depth(be, c, position + 1)?;
+                    }
+                    let ids = curs
+                        .iter()
+                        .zip(&positions)
+                        .map(|(tokens, &position)| tokens[position] as i32)
+                        .collect::<Vec<_>>();
+                    let position_rows = positions
+                        .iter()
+                        .zip(parallel.mrope_plans)
+                        .map(|(&position, plan)| mrope_token_position(*plan, position))
+                        .collect::<AResult<Vec<_>>>()?;
+                    be.upload(ids_buf.as_ref(), bytemuck::cast_slice(&ids))
+                        .map_err(|e| anyhow!("{e}"))?;
+                    be.upload(pos_batch.as_ref(), bytemuck::cast_slice(&position_rows))
+                        .map_err(|e| anyhow!("{e}"))?;
+
+                    let mut ple_ticket = if c.qwen4exp {
+                        let ticket = next_ple_ticket.take().unwrap_or_else(|| {
+                            ple_ticket_carry::Ticket::new(
+                                step,
+                                submit_ple_batch(
+                                    ple_worker.as_deref(),
+                                    &curs,
+                                    positions.iter().copied(),
+                                    c.ple_ngram_size,
+                                ),
+                                drain_ple_ticket,
+                            )
+                        });
+                        Some(ticket.validate(step)?)
+                    } else {
+                        None
+                    };
+                    let full_graph = resident_full_graph_decode(
+                        c,
+                        ec,
+                        be.name(),
+                        lanes,
+                        sample_from,
+                        capture_hidden,
+                        has_multimodal_lane,
+                        positions.iter().copied().max().unwrap_or(0) + 1,
+                    );
+                    if current_plans.full_graph != full_graph {
+                        return Err(anyhow!("prepared Decode graph mode changed unexpectedly"));
+                    }
+                    let mut first_layer = if full_graph {
+                        if current_plans.first.is_some() {
+                            return Err(anyhow!(
+                                "prepared split Decode L0 plan for a full-graph step"
+                            ));
+                        }
+                        None
+                    } else {
+                        let (plan0, h0) = current_plans
+                            .first
+                            .take()
+                            .ok_or_else(|| anyhow!("missing prepared Decode L0 plan"))?;
+                        let mut b0 = Bindings::new();
+                        b0.bind(
+                            h0.tok_ids.expect("GPU embedding needs ids"),
+                            ids_buf.as_ref(),
+                        );
+                        b0.bind(h0.hidden, hidden_batch.as_ref());
+                        b0.bind(h0.positions, pos_batch.as_ref());
+                        bind_parallel_layer_io(
+                            &mut b0,
+                            &h0,
+                            c.n_layer,
+                            rf_buf,
+                            yff_buf,
+                            &kbufs[..],
+                            &vbufs[..],
+                            &qsa_kbufs[..],
+                            &qsa_cbufs[..],
+                            &mrope_history_buf,
+                            peer_mrope_history_bufs.as_deref(),
+                            &wbufs[..],
+                            qwen_wide_buf,
+                            ple_embd_buf,
+                            ple_state_buf,
+                            wide_batch.as_deref(),
+                            None,
+                            &*parallel.peers,
+                            None,
+                            independent_rows,
+                        );
+                        Some((plan0, b0))
+                    };
+                    if let Some(t0) = profile_front_t0 {
+                        profile_front += t0.elapsed();
+                    }
+                    drop(timeline_front);
+                    let (plan1, h1) = current_plans.main;
+                    let profile_main_setup_t0 = profile_cohort.then(std::time::Instant::now);
+                    let mut b1 = Bindings::new();
+                    if full_graph {
+                        b1.bind(
+                            h1.tok_ids.expect("full Decode graph embeds token ids"),
+                            ids_buf.as_ref(),
+                        );
+                    }
+                    b1.bind(h1.hidden, hidden_batch.as_ref());
+                    b1.bind(h1.positions, pos_batch.as_ref());
+                    bind_parallel_layer_io(
+                        &mut b1,
+                        &h1,
+                        c.n_layer,
+                        rf_buf,
+                        yff_buf,
+                        &kbufs[..],
+                        &vbufs[..],
+                        &qsa_kbufs[..],
+                        &qsa_cbufs[..],
+                        &mrope_history_buf,
+                        peer_mrope_history_bufs.as_deref(),
+                        &wbufs[..],
+                        qwen_wide_buf,
+                        ple_embd_buf,
+                        ple_state_buf,
+                        wide_batch.as_deref(),
+                        ple_batch.as_deref(),
+                        &*parallel.peers,
+                        None,
+                        independent_rows,
+                    );
+                    if logits_rows > 0 {
+                        b1.bind(
+                            h1.logits.expect("parallel token build has logits"),
+                            logits_batch.as_ref(),
+                        );
+                    }
+                    if let Some(buffers) = gpu_penalty_buffers
+                        .as_ref()
+                        .filter(|_| h1.penalty_io.is_some())
+                    {
+                        buffers.upload(
+                            be,
+                            (sample_from..lanes).map(|lane| {
+                                GpuPenaltyBuffers::control_row(
+                                    parallel.samplers[lane].penalties(),
+                                    penalty_previous[lane],
+                                    lane,
+                                )
+                            }),
+                        )?;
+                        buffers.bind(&mut b1, &h1);
+                    }
+                    if batch_argmax {
+                        b1.bind(
+                            h1.tok_id.expect("parallel greedy token step has ids"),
+                            ids_out.as_ref(),
+                        );
+                    }
+                    if batch_gpu_sample {
+                        let uniforms = parallel.samplers[sample_from..]
+                            .iter_mut()
+                            .map(crate::sampling::ParallelSampler::next_uniform)
+                            .collect::<Vec<_>>();
+                        be.upload(sample_u.as_ref(), bytemuck::cast_slice(&uniforms))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        b1.bind(
+                            h1.u_in
+                                .expect("parallel stochastic token step has a uniform"),
+                            sample_u.as_ref(),
+                        );
+                        b1.bind(
+                            h1.tok_id.expect("parallel stochastic token step has an id"),
+                            ids_out.as_ref(),
+                        );
+                    }
+                    if let (Some(id), Some(buffer)) = (h1.h_out, hidden_out.as_deref()) {
+                        b1.bind(id, buffer);
+                    }
+                    if let Some(t0) = profile_main_setup_t0 {
+                        profile_main_setup += t0.elapsed();
+                    }
+                    let profile_main_execute_t0 = profile_cohort.then(std::time::Instant::now);
+                    let profile_excluded_before =
+                        profile_layer0 + profile_ple_wait + profile_ple_upload;
+                    let previously_retired = retired_decode_plans.plans.take();
+                    let execute_trace_context = infr_core::timeline::context();
+                    let mut execute_forward = |next: Option<(&dyn Plan, &Bindings, &[usize])>,
+                                               next_stages: Option<ExecutionLookahead<'_>>|
+                     -> AResult<()> {
+                        let first = first_layer
+                            .as_ref()
+                            .map(|(plan, bindings)| ExecutionStage::new(plan.as_ref(), bindings));
+                        let mut layer0_started = None;
+                        let mut input_ready = |stage| -> infr_core::error::Result<()> {
+                            if first.is_some() && stage == 0 {
+                                layer0_started = Some(std::time::Instant::now());
+                                return Ok(());
+                            }
+                            if let Some(started) = layer0_started {
+                                if profile_cohort {
+                                    profile_layer0 += started.elapsed();
+                                }
+                            }
+                            let result = (|| -> AResult<()> {
+                                if let Some(ticket) = ple_ticket.take() {
+                                    let wait_started = profile_cohort.then(std::time::Instant::now);
+                                    let timeline_wait = infr_core::timeline::span("PLE_wait");
+                                    let ple_rows = ticket.take().wait()?;
+                                    if let Some(started) = wait_started {
+                                        profile_ple_wait += started.elapsed();
+                                    }
+                                    drop(timeline_wait);
+                                    let expected = lanes * ple_row.expect("Qwen3.8 has a PLE row");
+                                    anyhow::ensure!(
+                                        ple_rows.len() == expected,
+                                        "parallel PLE produced {} values, expected {expected}",
+                                        ple_rows.len()
+                                    );
+                                    let upload_started =
+                                        profile_cohort.then(std::time::Instant::now);
+                                    let upload_span = infr_core::timeline::span("PLE_upload");
+                                    be.upload(
+                                        ple_batch
+                                            .as_deref()
+                                            .expect("Qwen3.8 parallel Decode has a PLE buffer"),
+                                        bytemuck::cast_slice(ple_rows.as_slice()),
+                                    )
+                                    .map_err(|e| anyhow!("{e}"))?;
+                                    drop(upload_span);
+                                    if let Some(started) = upload_started {
+                                        profile_ple_upload += started.elapsed();
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            result.map_err(|error| infr_core::error::backend(error.to_string()))
+                        };
+                        let main = ExecutionStage::new(plan1.as_ref(), &b1);
+                        let main =
+                            if c.qwen4exp && first.is_some() && !ec.spec.mtp && !capture_hidden {
+                                main.with_independent_host_inputs(h1.ple_embd.as_slice())
+                            } else {
+                                main
+                            };
+                        execute_parallel_token_forward(
+                            be,
+                            c.qwen4exp,
+                            ec.spec.mtp || capture_hidden,
+                            first,
+                            main,
+                            &mut input_ready,
+                            next,
+                            next_stages,
+                        )
+                        .map_err(|e| anyhow!("{e}"))
+                    };
+                    if command_ahead {
+                        let next = ready.candidate.as_ref().and_then(|candidate| {
+                            let candidate = candidate.as_ref().ok()?;
+                            if lanes > 1
+                                && (candidate.logits_rows != lanes
+                                    || !command_ahead_cohort_ready(
+                                        &positions,
+                                        parallel.prompt_ends,
+                                    ))
+                            {
+                                return None;
+                            }
+                            let (plan, handles) = if candidate.full_graph {
+                                &candidate.main
+                            } else {
+                                candidate.first.as_ref()?
+                            };
+                            let bind_future = |handles: &DecodeHandles, is_main: bool| {
+                                if full_graph
+                                    && candidate.full_graph
+                                    && candidate.logits_rows == logits_rows
+                                    && candidate.batch_argmax == batch_argmax
+                                    && candidate.batch_gpu_sample == batch_gpu_sample
+                                    && handles == &h1
+                                {
+                                    return b1.clone();
+                                }
+                                let mut bindings = Bindings::new();
+                                if let Some(id) = handles.tok_ids {
+                                    bindings.bind(id, ids_buf.as_ref());
+                                }
+                                bindings.bind(handles.hidden, hidden_batch.as_ref());
+                                bindings.bind(handles.positions, pos_batch.as_ref());
+                                bind_parallel_layer_io(
+                                    &mut bindings,
+                                    handles,
+                                    c.n_layer,
+                                    rf_buf,
+                                    yff_buf,
+                                    &kbufs[..],
+                                    &vbufs[..],
+                                    &qsa_kbufs[..],
+                                    &qsa_cbufs[..],
+                                    &mrope_history_buf,
+                                    peer_mrope_history_bufs.as_deref(),
+                                    &wbufs[..],
+                                    qwen_wide_buf,
+                                    ple_embd_buf,
+                                    ple_state_buf,
+                                    wide_batch.as_deref(),
+                                    if is_main { ple_batch.as_deref() } else { None },
+                                    &*parallel.peers,
+                                    None,
+                                    independent_rows,
+                                );
+                                if is_main {
+                                    if let Some(id) = handles.logits {
+                                        bindings.bind(id, logits_batch.as_ref());
+                                    }
+                                    if let Some(id) = handles.tok_id {
+                                        bindings.bind(id, ids_out.as_ref());
+                                    }
+                                    if let Some(id) = handles.u_in {
+                                        bindings.bind(id, sample_u.as_ref());
+                                    }
+                                    if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+                                        buffers.bind(&mut bindings, handles);
+                                    }
+                                    if let (Some(id), Some(buffer)) =
+                                        (handles.h_out, hidden_out.as_deref())
+                                    {
+                                        bindings.bind(id, buffer);
+                                    }
+                                }
+                                bindings
+                            };
+                            let bindings = bind_future(handles, candidate.full_graph);
+                            let positions = positions
+                                .iter()
+                                .map(|&pos| pos.checked_add(1))
+                                .collect::<Option<Vec<_>>>()?;
+                            let tail = (c.qwen4exp
+                                && !full_graph
+                                && !candidate.full_graph
+                                && sample_from == 0
+                                && candidate.logits_rows == lanes
+                                && !ec.spec.mtp
+                                && !capture_hidden
+                                && paged_decode_stages_enabled(be, false))
+                            .then(|| {
+                                (
+                                    candidate.main.0.as_ref(),
+                                    bind_future(&candidate.main.1, true),
+                                )
+                            });
+                            Some((plan.as_ref(), bindings, positions, tail))
+                        });
+                        let next_stages = next.as_ref().and_then(|(plan, bindings, _, tail)| {
+                            tail.as_ref().map(|(tail, tail_bindings)| {
+                                [
+                                    ExecutionStage::new(*plan, bindings),
+                                    ExecutionStage::new(*tail, tail_bindings),
+                                ]
+                            })
+                        });
+                        let next_bundle = next_stages.as_ref().zip(next.as_ref()).map(
+                            |(stages, (_, _, positions, _))| {
+                                ExecutionLookahead::new(stages, positions)
+                            },
+                        );
+                        execute_forward(
+                            next.as_ref().map(|(plan, bindings, positions, _)| {
+                                (*plan, bindings, positions.as_slice())
+                            }),
+                            next_bundle,
+                        )?;
+                        drop(next);
+                        drop(previously_retired);
+                    } else if pipeline.is_async() {
+                        if step + 1 < max_new {
+                            pipeline.schedule(step + 1, (step + 1, execute_trace_context))?;
+                        }
+                        execute_forward(None, None)?;
+                        // Executed plans may own replay commands: retire them under the execution gate,
+                        // never on the CPU-only preparation worker while another execute uses the queue.
+                        drop(previously_retired);
+                    } else {
+                        let (execute_result, next_plans_result) = rayon::join(
+                            || {
+                                let _trace_context =
+                                    infr_core::timeline::scoped_context(execute_trace_context);
+                                execute_forward(None, None)
+                            },
+                            || {
+                                if step + 1 < max_new {
+                                    prepare_decode_plans(step + 1).map(Some)
+                                } else {
+                                    Ok(None)
+                                }
+                            },
+                        );
+                        execute_result?;
+                        drop(previously_retired);
+                        prepared_decode_plans = next_plans_result?;
+                    }
+                    let retired_first = first_layer.take().map(|(plan, bindings)| {
+                        drop(bindings);
+                        plan
+                    });
+                    retired_decode_plans.plans = Some((retired_first, plan1));
+                    if let Some(t0) = profile_main_execute_t0 {
+                        let excluded = profile_layer0 + profile_ple_wait + profile_ple_upload
+                            - profile_excluded_before;
+                        profile_main_execute += t0.elapsed().saturating_sub(excluded);
+                    }
+
+                    let profile_tail_t0 = profile_cohort.then(std::time::Instant::now);
+                    let _timeline_tail = infr_core::timeline::span("step_tail");
+                    let timeline_readback = infr_core::timeline::span("decode_result_readback");
+                    if let (Some(buffer), Some(hidden)) =
+                        (hidden_out.as_deref(), parallel.hidden.as_deref_mut())
+                    {
+                        be.download(buffer, bytemuck::cast_slice_mut(&mut hidden_step))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        for (lane, rows) in hidden.iter_mut().enumerate() {
+                            let start = lane * hidden_width;
+                            rows.extend_from_slice(&hidden_step[start..start + hidden_width]);
+                        }
+                    }
+                    let mut next = vec![0u32; logits_rows];
+                    if batch_argmax || batch_gpu_sample {
+                        be.download(ids_out.as_ref(), bytemuck::cast_slice_mut(&mut next))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        for (row, token) in next.iter_mut().enumerate() {
+                            *token = crate::sampling::ensure_sampled_token(
+                                *token,
+                                c.vocab,
+                                &format!("parallel GPU sample row {row}"),
+                            )?;
+                        }
+                        let needs_reasoning_repair =
+                            next.iter().enumerate().any(|(row, &token)| {
+                                parallel.reasoning_guards[sample_from + row].blocks(
+                                    c,
+                                    token,
+                                    ec.sampling.ignore_eos,
+                                )
+                            });
+                        if needs_reasoning_repair {
+                            let mut logits = vec![0f32; logits_rows * c.vocab];
+                            be.download(
+                                logits_batch.as_ref(),
+                                bytemuck::cast_slice_mut(&mut logits),
+                            )
+                            .map_err(|e| anyhow!("{e}"))?;
+                            for row in 0..logits_rows {
+                                let lane = sample_from + row;
+                                let row_logits = &mut logits[row * c.vocab..(row + 1) * c.vocab];
+                                crate::sampling::ensure_finite_logits(
+                                    row_logits,
+                                    &format!("parallel EOS repair row {row}"),
+                                )?;
+                                if !parallel.reasoning_guards[lane].blocks(
+                                    c,
+                                    next[row],
+                                    ec.sampling.ignore_eos,
+                                ) {
+                                    continue;
+                                }
+                                let blocked = next[row];
+                                parallel.reasoning_guards[lane].mask_eos(c, row_logits);
+                                next[row] = parallel.samplers[lane].sample_penalized(row_logits);
+                                tracing::warn!(
                             lane,
                             blocked_token = blocked,
                             replacement_token = next[row],
                             "Qwen3.8 suppressed premature EOS inside an open reasoning block"
                         );
-                    }
-                }
-            } else if logits_rows > 0 {
-                let mut logits = vec![0f32; logits_rows * c.vocab];
-                be.download(logits_batch.as_ref(), bytemuck::cast_slice_mut(&mut logits))
-                    .map_err(|e| anyhow!("{e}"))?;
-                for row in 0..logits_rows {
-                    let lane = sample_from + row;
-                    let logits = &mut logits[row * c.vocab..(row + 1) * c.vocab];
-                    if !ec.sampling.ignore_eos {
-                        parallel.reasoning_guards[lane].mask_eos(c, logits);
-                    }
-                    next[row] = parallel.samplers[lane].sample(logits);
-                }
-            }
-            for (written, &position) in last_written.iter_mut().zip(&positions) {
-                *written = Some(position);
-            }
-            for lane in 0..lanes {
-                for (index, boundary) in parallel.checkpoint_boundaries[lane].iter().enumerate() {
-                    if Some(positions[lane] + 1) == *boundary {
-                        if lane == 0 {
-                            if let Some(checkpoint) = turn_recurrent_ckpts[index].as_mut() {
-                                checkpoint.snapshot_all(
-                                    be,
-                                    &kbufs[..],
-                                    &vbufs[..],
-                                    ple_state_buf.as_deref(),
-                                )?;
                             }
-                        } else {
-                            let slot = &mut parallel.peers[lane - 1];
-                            if let Some(checkpoint) = slot.turn_recurrent_ckpts[index].as_mut() {
-                                checkpoint.snapshot_all(
-                                    be,
-                                    &slot.kbufs,
-                                    &slot.vbufs,
-                                    slot.ple_state_buf.as_deref(),
-                                )?;
+                        }
+                        for (row, &token) in next.iter().enumerate() {
+                            let lane = sample_from + row;
+                            parallel.samplers[lane].observe(token);
+                            penalty_previous[lane] = Some(token);
+                        }
+                    } else if logits_rows > 0 {
+                        let mut logits = vec![0f32; logits_rows * c.vocab];
+                        be.download(logits_batch.as_ref(), bytemuck::cast_slice_mut(&mut logits))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        for row in 0..logits_rows {
+                            let lane = sample_from + row;
+                            let logits = &mut logits[row * c.vocab..(row + 1) * c.vocab];
+                            crate::sampling::ensure_finite_logits(
+                                logits,
+                                &format!("parallel host sample row {row}"),
+                            )?;
+                            if !ec.sampling.ignore_eos {
+                                parallel.reasoning_guards[lane].mask_eos(c, logits);
+                            }
+                            next[row] = parallel.samplers[lane].sample(logits);
+                        }
+                    }
+                    drop(timeline_readback);
+                    let timeline_state = infr_core::timeline::span("decode_result_state_update");
+                    for (written, &position) in last_written.iter_mut().zip(&positions) {
+                        *written = Some(position);
+                    }
+                    for lane in 0..lanes {
+                        for (index, boundary) in
+                            parallel.checkpoint_boundaries[lane].iter().enumerate()
+                        {
+                            if Some(positions[lane] + 1) == *boundary {
+                                if lane == 0 {
+                                    if let Some(checkpoint) = turn_recurrent_ckpts[index].as_mut() {
+                                        checkpoint.snapshot_all(
+                                            be,
+                                            &kbufs[..],
+                                            &vbufs[..],
+                                            ple_state_buf.as_deref(),
+                                        )?;
+                                    }
+                                } else {
+                                    let slot = &mut parallel.peers[lane - 1];
+                                    if let Some(checkpoint) =
+                                        slot.turn_recurrent_ckpts[index].as_mut()
+                                    {
+                                        checkpoint.snapshot_all(
+                                            be,
+                                            &slot.kbufs,
+                                            &slot.vbufs,
+                                            slot.ple_state_buf.as_deref(),
+                                        )?;
+                                    }
+                                }
                             }
                         }
                     }
+                    let step_secs = step_t0.elapsed().as_secs_f64();
+                    for lane in 0..sample_from {
+                        prompt_secs[lane] += step_secs;
+                    }
+                    for lane in sample_from..lanes {
+                        decode_secs[lane] += step_secs;
+                    }
+                    drop(timeline_state);
+                    let timeline_output = infr_core::timeline::span("decode_output_ack");
+                    let should_stop = deliver_parallel_token_step(
+                        c,
+                        ec.sampling.ignore_eos,
+                        sample_from,
+                        &next,
+                        &mut generated,
+                        &mut curs,
+                        parallel.reasoning_guards,
+                        &mut parallel.on_token,
+                        req,
+                        parallel.yield_requested,
+                    );
+                    drop(timeline_output);
+                    if c.qwen4exp && !should_stop && step + 1 < max_new {
+                        let _timeline_ple_submit =
+                            infr_core::timeline::span("decode_next_ple_submit");
+                        // All lane ACKs are resolved; only host gathering runs ahead of the next step.
+                        next_ple_ticket = Some(ple_ticket_carry::Ticket::new(
+                            step + 1,
+                            submit_ple_batch(
+                                ple_worker.as_deref(),
+                                &curs,
+                                positions.iter().map(|&position| position + 1),
+                                c.ple_ngram_size,
+                            ),
+                            drain_ple_ticket,
+                        ));
+                    }
+                    if let Some(t0) = profile_tail_t0 {
+                        profile_tail += t0.elapsed();
+                    }
+                    profile_steps += 1;
+                    profile_decode_rows += logits_rows;
+                    profile_prefill_rows += sample_from;
+                    if should_stop {
+                        break;
+                    }
                 }
-            }
-            let step_secs = step_t0.elapsed().as_secs_f64();
-            for lane in 0..sample_from {
-                prompt_secs[lane] += step_secs;
-            }
-            for lane in sample_from..lanes {
-                decode_secs[lane] += step_secs;
-            }
-            let mut stop_batch = false;
-            for (row, &token) in next.iter().enumerate() {
-                let lane = sample_from + row;
-                generated[lane].push(token);
-                parallel.reasoning_guards[lane].observe(c, token);
-                let is_eos =
-                    !ec.sampling.ignore_eos && (c.eos_ids.contains(&token) || token == c.eos);
-                let keep_going = !is_eos && (parallel.on_token)(lane, token);
-                if keep_going {
-                    curs[lane].push(token);
-                } else {
-                    stop_batch = true;
-                }
-            }
-            let should_stop = stop_batch
-                || parallel
-                    .yield_requested
-                    .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire));
-            if let Some(t0) = profile_tail_t0 {
-                profile_tail += t0.elapsed();
-            }
-            profile_steps += 1;
-            profile_decode_rows += logits_rows;
-            profile_prefill_rows += sample_from;
-            if should_stop {
-                break;
-            }
-        }
+                let _gate = req.and_then(|request| request.gate_pass());
+                drop(retired_decode_plans.plans.take());
+                Ok(())
+            },
+        )?;
 
         let profile_teardown_t0 = profile_cohort.then(std::time::Instant::now);
         *cached = resident_after_gen(&curs[0], last_written[0]);
@@ -10030,6 +11644,67 @@ fn generate_dense_backend_inner(
                     before.backend_setup_paged_moe_scan_ns
                 )),
             );
+            let prefetch_ram_bytes = delta(
+                after.decode_prefetch_ram_bytes,
+                before.decode_prefetch_ram_bytes,
+            );
+            let prefetch_ram_ns =
+                delta(after.decode_prefetch_ram_ns, before.decode_prefetch_ram_ns);
+            tracing::info!(
+                "[parallel-token-prefetch] calibrations={} candidates={} resident={} loading={} ram_experts={} ram={:.1}MiB/{:.1}ms effective_bw={:.2}GiB/s deadline_stops={} overruns={} target_finishes={} finish_wall={:.1}ms quiesce_lock={}({:.1}ms)",
+                delta(
+                    after.decode_prefetch_calibrations,
+                    before.decode_prefetch_calibrations
+                ),
+                delta(
+                    after.decode_prefetch_candidates,
+                    before.decode_prefetch_candidates
+                ),
+                delta(
+                    after.decode_prefetch_vram_resident,
+                    before.decode_prefetch_vram_resident
+                ),
+                delta(
+                    after.decode_prefetch_host_loading,
+                    before.decode_prefetch_host_loading
+                ),
+                delta(
+                    after.decode_prefetch_ram_experts,
+                    before.decode_prefetch_ram_experts
+                ),
+                mib(prefetch_ram_bytes),
+                ns_ms(prefetch_ram_ns),
+                if prefetch_ram_ns == 0 {
+                    0.0
+                } else {
+                    prefetch_ram_bytes as f64 * 1e9
+                        / ((1u64 << 30) as f64 * prefetch_ram_ns as f64)
+                },
+                delta(
+                    after.decode_prefetch_deadline_stops,
+                    before.decode_prefetch_deadline_stops
+                ),
+                delta(
+                    after.decode_prefetch_overruns,
+                    before.decode_prefetch_overruns
+                ),
+                delta(
+                    after.decode_prefetch_target_finishes,
+                    before.decode_prefetch_target_finishes
+                ),
+                ns_ms(delta(
+                    after.decode_prefetch_target_finish_ns,
+                    before.decode_prefetch_target_finish_ns
+                )),
+                delta(
+                    after.decode_prefetch_quiesce_lock_waits,
+                    before.decode_prefetch_quiesce_lock_waits
+                ),
+                ns_ms(delta(
+                    after.decode_prefetch_quiesce_lock_wait_ns,
+                    before.decode_prefetch_quiesce_lock_wait_ns
+                )),
+            );
             for (layer, layer_after) in layers_after.into_iter().enumerate() {
                 let layer_before = layers_before.get(layer).copied().unwrap_or_default();
                 let stats = layer_after.saturating_sub(layer_before);
@@ -10110,6 +11785,13 @@ fn generate_dense_backend_inner(
     // Positions monotonically increase and are consumed before their slot wraps (mod 64), so no
     // read ever observes a stale draw from 64 tokens ago within the active window.
     let mut u_ring_host = [0f32; 64];
+    let gpu_penalty_buffers = if gpu_penalty_graph && (gpu_argmax || gpu_sample) {
+        let _gp = req.and_then(|r| r.gate_pass());
+        Some(GpuPenaltyBuffers::new(be, c.vocab, &[penalties.as_ref()])?)
+    } else {
+        None
+    };
+    let mut penalty_previous = None;
     // Chained decode: when the graph both GATHERS from an id input and SAMPLES an id output,
     // bind them to the SAME buffer — within one iteration the gather reads before the sampler
     // writes, and across chained iterations the sampler's id feeds the next gather directly
@@ -10153,6 +11835,7 @@ fn generate_dense_backend_inner(
     let report_progress =
         |phase: infr_core::GenerationPhase, prefill_tokens: usize, completion_tokens: usize| {
             if let Some(req) = req {
+                let _progress = infr_core::timeline::span("token_progress_callback");
                 let context_tokens = match phase {
                     infr_core::GenerationPhase::Prefill => {
                         start.saturating_add(prefill_tokens).min(prompt.len())
@@ -10253,12 +11936,36 @@ fn generate_dense_backend_inner(
         // chunk as a single request (2048 ordinary, 4096 aggressive); INFR_UBATCH_PARALLEL remains
         // the explicit latency-oriented cap. Yield the baton between chunks so the round-robin can
         // interleave prefill with other sequences' decode steps.
-        let ubatch: usize = if req.is_some_and(crate::sampling::RequestCtx::shares_gpu) {
+        let mut ubatch: usize = if req.is_some_and(crate::sampling::RequestCtx::shares_gpu) {
             crate::seam::ubatch_rows(ec).min(crate::seam::ubatch_rows_parallel(ec))
         } else {
             crate::seam::ubatch_rows(ec)
         };
         let pf_end = prompt.len() - 1;
+        let mut prefill_runtime_reserve = None;
+        if be.moe_paged() && prefill_uses_layer_ring(c, pf_end.saturating_sub(start), ubatch) {
+            let _gp = req.and_then(|request| request.gate_pass());
+            ensure_kv_depth!(pf_end);
+            let candidates = prefill_runtime_candidates(
+                c,
+                ec,
+                &caps,
+                max_ctx,
+                prompt.len(),
+                kv_ring,
+                ubatch,
+                k_fmt,
+                v_fmt,
+            );
+            let selected = be.prepare_prefill(&candidates)?;
+            ubatch = selected.unwrap_or(ubatch);
+            prefill_runtime_reserve = selected.and_then(|rows| {
+                candidates
+                    .iter()
+                    .find(|&&(candidate, _)| candidate == rows)
+                    .map(|&(_, reserve)| reserve)
+            });
+        }
         // ── prefill work list: (layer span, chunk), in EXECUTION order ───────────────────────
         // Chunk-major is one whole-model span per chunk, so every chunk drags the entire weight
         // set past the pager again — free when the weights are resident, and the whole prefill
@@ -10287,16 +11994,7 @@ fn generate_dense_backend_inner(
             let mut v = Vec::new();
             let mut cs = start;
             while cs < pf_end {
-                let mut ce = (cs + ubatch).min(pf_end);
-                if let Some(boundary) = turn_checkpoint_boundaries
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&boundary| cs < boundary && boundary < ce)
-                    .min()
-                {
-                    ce = boundary;
-                }
+                let ce = prefill_chunk_end(cs, pf_end, ubatch, &turn_checkpoint_boundaries);
                 v.push((cs, ce));
                 cs = ce;
             }
@@ -10364,6 +12062,12 @@ fn generate_dense_backend_inner(
                         if crate::sampling::abort_requested(req) {
                             anyhow::bail!("aborted: shutdown requested");
                         }
+                        let _timeline_prefill_chunk = if materialize_only {
+                            None
+                        } else {
+                            infr_core::timeline::begin_step(&[cstart])
+                        };
+                        let timeline_ple_wait = infr_core::timeline::span("prefill_ple_wait");
                         let ple_rows = if c.qwen4exp && live[ci].is_none() {
                             let worker = ple_worker
                                 .as_ref()
@@ -10395,13 +12099,16 @@ fn generate_dense_backend_inner(
                         } else {
                             None
                         };
+                        drop(timeline_ple_wait);
                         // One dispatch = one turn on the GPU. Dropped at the end of the iteration, handing
                         // the baton to whichever sequence has been waiting longest.
+                        let timeline_gate_wait = infr_core::timeline::span("prefill_gate_wait");
                         let _gp = if materialize_only {
                             None
                         } else {
                             req.and_then(|r| r.gate_pass())
                         };
+                        drop(timeline_gate_wait);
                         ensure_kv_depth!(cend);
                         let pf_m = cend - cstart;
                         let chunk_has_image = mm.is_some_and(|plan| {
@@ -10410,6 +12117,7 @@ fn generate_dense_backend_inner(
                             })
                         });
                         let gpu_embed_chunk = gpu_embed && !chunk_has_image;
+                        let timeline_materialize = infr_core::timeline::span("prefill_materialize");
                         if live[ci].is_none() {
                             // GPU embed gather: upload the chunk's token IDS (4*pf_m bytes) — the graph's
                             // Op::EmbedGather dequantizes the rows on-device. Host-embed fallback keeps
@@ -10562,6 +12270,7 @@ fn generate_dense_backend_inner(
                                 ple_embd,
                             });
                         }
+                        drop(timeline_materialize);
                         // Claim every long-lived buffer in this group before the first execute lets
                         // the expert pager lay its asynchronous Prefill ring over the elastic arena.
                         // The buffers were already included in placement; this preserves a contiguous
@@ -10573,6 +12282,7 @@ fn generate_dense_backend_inner(
                             .as_ref()
                             .expect("the chunk's buffers were just materialized");
                         let pf_t0 = std::time::Instant::now();
+                        let timeline_build = infr_core::timeline::span("prefill_build");
                         // HEADLESS build (`logits_rows == 0`, task #27): nothing ever consumes a prefill
                         // chunk's logits — the decode loop below feeds the LAST prompt token itself and
                         // samples from its own fresh logits — so the LM-head tail (whole-chunk
@@ -10583,7 +12293,7 @@ fn generate_dense_backend_inner(
                         // never taps `h`. The MTP catch-up driver needs `h` for EVERY prefill row; wiring
                         // that requires this path to carry `logits_rows == pf_m` on demand, which Phase 2
                         // will add alongside the actual head forward.
-                        let (pf_g, pf_h) = build(
+                        let (mut pf_g, pf_h) = build(
                             ch.m,
                             cstart,
                             0,
@@ -10601,9 +12311,17 @@ fn generate_dense_backend_inner(
                             None,  // independent spans
                             Some(span.clone()),
                         );
+                        pf_g.prefill_next_chunk =
+                            ec.paging.prefill_cross_chunk && !layer_major && ci + 1 < chunks.len();
+                        pf_g.prefill_target_tokens = Some(prompt.len());
+                        pf_g.prefill_runtime_reserve_bytes = prefill_runtime_reserve;
                         let t_build = pf_t0.elapsed();
+                        drop(timeline_build);
+                        let timeline_compile = infr_core::timeline::span("prefill_compile");
                         let pf_plan = be.compile(&pf_g).map_err(|e| anyhow!("{e}"))?;
                         let t_compile = pf_t0.elapsed();
+                        drop(timeline_compile);
+                        let timeline_bind = infr_core::timeline::span("prefill_bind");
                         let mut pf_b = Bindings::new();
                         if let Some(ids) = pf_h.tok_ids {
                             pf_b.bind(ids, ch.input.as_ref());
@@ -10650,8 +12368,59 @@ fn generate_dense_backend_inner(
                             pf_h.logits.is_none(),
                             "headless prefill build has no logits"
                         );
+                        drop(timeline_bind);
+                        let timeline_execute = infr_core::timeline::span("prefill_execute");
                         be.execute(pf_plan.as_ref(), &pf_b)
                             .map_err(|e| anyhow!("{e}"))?;
+                        let t_target_execute = pf_t0.elapsed();
+                        drop(timeline_execute);
+                        // The MTP head needs the completed wide residual, but none of the target
+                        // graph's scratch. Release the compiled Prefill plan before compiling the
+                        // catch-up graph; otherwise both plans coexist in LlmRuntime and can exceed
+                        // the frozen arena corridor even though they execute serially.
+                        drop(pf_b);
+                        drop(pf_plan);
+                        drop(pf_g);
+                        if si + 1 == spans.len() {
+                            if let Some(sink) = mtp_prefill_sink.as_deref_mut() {
+                                // Paged Vulkan retains a same-phase Prefill high-water arena after
+                                // execute. The detached MTP head is a different graph family and
+                                // runs strictly after the target, so let it reuse that workspace
+                                // instead of growing beside several GiB of dead target scratch.
+                                be.release_transient_runtime();
+                                // Keep only the tapped residual alive across the handoff. The
+                                // chunk's ids, positions, PLE rows and narrow residual are dead
+                                // after the final target span and would needlessly compete with
+                                // the MTP catch-up workspace.
+                                let mut completed = live[ci]
+                                    .take()
+                                    .expect("the completed Prefill chunk is live");
+                                let target_hidden =
+                                    completed.qwen_wide.take().ok_or_else(|| {
+                                        anyhow!("MTP Prefill tap requires Qwen3.8 wide residual")
+                                    })?;
+                                drop(completed);
+                                sink.consume(
+                                    be,
+                                    &prompt[cstart..cend],
+                                    target_hidden.as_ref(),
+                                    cstart,
+                                    mm,
+                                    (
+                                        (
+                                            wbufs[mtp_token_embd_index].as_ref(),
+                                            wspecs[mtp_token_embd_index].0,
+                                            wspecs[mtp_token_embd_index].1,
+                                        ),
+                                        (
+                                            wbufs[mtp_lm_head_index].as_ref(),
+                                            wspecs[mtp_lm_head_index].0,
+                                            wspecs[mtp_lm_head_index].1,
+                                        ),
+                                    ),
+                                )?;
+                            }
+                        }
                         for (index, boundary) in turn_checkpoint_boundaries.iter().enumerate() {
                             if Some(cend) == *boundary {
                                 let Some(ck) = turn_recurrent_ckpts[index].as_mut() else {
@@ -10680,12 +12449,12 @@ fn generate_dense_backend_inner(
                         if ec.prof.stages {
                             tracing::info!(
                             "[pf prof] m={} l={}..{} build={:.1}ms compile={:.1}ms execute={:.1}ms",
-                            ch.m,
+                            pf_m,
                             span.start,
                             span.end,
                             t_build.as_secs_f64() * 1e3,
                             (t_compile - t_build).as_secs_f64() * 1e3,
-                            (pf_t0.elapsed() - t_compile).as_secs_f64() * 1e3,
+                            (t_target_execute - t_compile).as_secs_f64() * 1e3,
                         );
                         }
                         prompt_t += pf_t0.elapsed();
@@ -10833,6 +12602,9 @@ fn generate_dense_backend_inner(
         if let Some(uin) = h.u_in {
             b.bind(uin, u_buf.as_ref());
         }
+        if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+            buffers.bind(&mut b, &h);
+        }
         Some((plan, b))
     } else {
         None
@@ -10857,7 +12629,9 @@ fn generate_dense_backend_inner(
     // exclusion matters only here (not for `gpu_argmax`): a decline mid-flight would have already
     // drawn+uploaded this chunk's uniforms from the host RNG stream, desyncing it from the
     // per-token fallback's draws for the SAME tokens (argmax draws nothing, so it's harmless there).
+    // Counts advance from host-confirmed commits, so a penalty graph replays one token at a time.
     let can_chain = gpu_embed
+        && gpu_penalty_buffers.is_none()
         && (gpu_argmax || gpu_sample)
         && ro.is_some()
         && chain_n >= 2
@@ -10871,582 +12645,1014 @@ fn generate_dense_backend_inner(
     // (`start`) plus the batched prefill (which fills through `plen-2`), so the highest is
     // `decode_start - 1` (`None` when nothing is resident yet). Bumped after every executed step.
     let mut last_written: Option<usize> = decode_start.checked_sub(1);
-    while pos < end {
-        // `max_new == 0` (prefill-only: bench pp, session cache warming) must still FEED the
-        // prompt: models without a batched-prefill path (MoE with non-Q4_K expert banks, E2B
-        // short suffixes) do their entire prefill in this loop — breaking before the prompt is
-        // consumed skips their KV fill and reports a zero prompt time (bench pp printed 512e9
-        // t/s for qwen35moe UD quants). Only break once every prompt position but the frontier
-        // has been processed (the frontier token stays un-fed at max_new == 0, matching the
-        // batched-prefill path's plen-1 contract).
-        if out.len() >= max_new && pos + 1 >= prompt.len() {
-            break;
-        }
-        // Shutdown (SIGINT/SIGTERM), polled at the TOP of the loop as well as at the existing
-        // bottom-of-loop stop checks. The bottom checks only run on a step that SAMPLED, so the
-        // per-token PROMPT-feed steps this loop also does (MoE / gemma-E2B / short suffixes, which
-        // have no batched-prefill path) had no stop check at all — a Ctrl-C during one of those
-        // prefills would have fed the whole prompt, one submit at a time, before anything noticed.
-        // Whatever partial output was already streamed stands; the caller reports it.
-        if crate::sampling::abort_requested(req) {
-            break;
-        }
-        // ONE turn on the GPU per loop iteration — a single decode step, or one chained chunk of
-        // `chain_n` steps (the `can_chain` branch below submits them as one recording). Dropped at
-        // the end of the iteration (including on `continue`, `break`, and `?`), handing the baton
-        // to the longest-waiting sequence. THIS is the token-granularity round-robin: no request
-        // can be head-of-line blocked behind another's whole generation, only behind one step of it.
-        // `req` None (run/bench/tests) constructs nothing.
-        let _gp = req.and_then(|r| r.gate_pass());
-        ensure_kv_depth!(pos + 1);
-        if can_chain && pos + 1 >= prompt.len() && pos + 1 == cur.len() && logits_out.is_none() {
-            // Clamped by the backend's watchdog budget too: a chain is one submit of `n` decode
-            // steps, and on a slow device that submit has to stay short (see
-            // `Backend::max_decode_chain`). Clamped HERE, before the per-step sampling uniforms
-            // below are drawn, so the RNG stream advances by exactly the steps we run.
-            let n = chain_n
-                .min(max_new - out.len())
-                .min(64)
-                .min(be.max_decode_chain());
-            if n >= 2 {
-                let step_t0 = std::time::Instant::now();
-                // Seed the shared id slot with the token to feed (the previous chunk's last
-                // sampled id is already there device-side, but forced/first tokens aren't) and
-                // the position (read ONCE, at replay-record time — the chain may be the very
-                // first decode step, before the per-token path ever wrote pos_buf).
-                be.upload(
-                    dec_ids_buf.as_ref(),
-                    bytemuck::cast_slice(&[cur[pos] as i32]),
-                )
-                .map_err(|e| anyhow!("{e}"))?;
-                be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[pos as i32]))
-                    .map_err(|e| anyhow!("{e}"))?;
-                // GPU stochastic sampling: draw this chunk's `n` uniforms from the SAME xorshift
-                // stream the per-token path consumes (one per frontier token, in order) and seed
-                // the ring slots the chained replay will read. Replay `j` (1-indexed within this
-                // chunk) feeds the token at sequence position `pos+j-1` (replay 1 feeds THIS
-                // iteration's frontier token, `cur[pos]`, just uploaded above) and its
-                // `params_advance` lands on the adapter's `p0+j` where `p0 = pos-1` (the runner's
-                // `pos` tracks one AHEAD of the device's pre-call `params[0]`, matching
-                // `execute_chain`'s own `p0+1..=p0+n` accounting) — so replay `j`'s ring slot is
-                // `(p0+j)&63 = (pos+j-1)&63`, i.e. slots `pos .. pos+n-1` for `i in 0..n`.
-                if gpu_sample {
-                    for i in 0..n {
-                        u_ring_host[(pos + i) & 63] = crate::sampling::next_uniform(&mut rng);
-                    }
-                    be.upload(u_buf.as_ref(), bytemuck::cast_slice(&u_ring_host))
-                        .map_err(|e| anyhow!("{e}"))?;
-                }
-                let (plan, b) = ro.as_ref().expect("can_chain implies record-once");
-                if let Some(ids) = be
-                    .execute_chain(plan.as_ref(), b, n)
-                    .map_err(|e| anyhow!("{e}"))?
-                {
-                    let mut stop = false;
-                    let mut fed = 0usize;
-                    for &id in &ids {
-                        out.push(id);
-                        decode_n += 1;
-                        fed += 1;
-                        let is_eos = !ignore_eos && (c.eos_ids.contains(&id) || id == c.eos);
-                        if is_eos {
-                            stop = true;
-                            break;
-                        }
-                        on_token(id);
-                        cur.push(id);
-                        // `abort_requested` was NOT polled here before (pre-existing bug, reported):
-                        // the chained path is the DEFAULT decode fast path (greedy + gpu_embed), so
-                        // an `infr serve` request with a `stop` sequence kept generating all the way
-                        // to `max_tokens` after its stop had already fired. The client's TEXT was
-                        // right (StopMatcher suppresses emission after a hit) but the server burned
-                        // the whole budget on tokens nobody would ever see — and, now, held a slot
-                        // other requests were queued behind. Same shape as the EOS/max_new checks.
-                        if out.len() >= max_new || crate::sampling::abort_requested(req) {
-                            stop = true;
-                            break;
-                        }
-                    }
-                    decode_t += step_t0.elapsed();
-                    // The chain fed positions `pos..pos+fed-1` with kept tokens (`cur[pos]` then
-                    // each accepted sampled id); the final sampled id was pushed but never fed, so
-                    // its row isn't written — `pos + fed - 1` is the last materialized position.
-                    // Matches the old `prompt ++ out[..out.len()-1]` teardown on every chain case.
-                    if fed > 0 {
-                        last_written = Some(pos + fed - 1);
-                    }
-                    report_progress(infr_core::GenerationPhase::Decode, prompt_work, decode_n);
-                    if stop {
-                        break;
-                    }
-                    pos += fed;
-                    continue;
-                }
-                // Backend declined (e.g. adapter fell back to static) — per-token path below.
-            }
-        }
-        // Sample only after prefill, at a drained single-sequence decode boundary.
-        if profile_single && pos + 1 >= prompt.len() && decode_profile_before.is_none() {
-            decode_profile_before = Some((
-                infr_core::pager_profile::snapshot(),
-                infr_core::pager_profile::device_timeline_snapshot(),
-                infr_core::pager_profile::paged_moe_layer_snapshot(),
-            ));
-            tracing::info!("[single-decode-begin] pos={pos} max_new={max_new}");
-        }
-        let step_t0 = std::time::Instant::now();
-        let tok = cur[pos] as usize;
-        let image_row = mm.and_then(|plan| {
-            plan.spans.iter().find_map(|span| {
-                (pos >= span.start && pos < span.start + span.n_tokens)
-                    .then_some((&span.embeds, (pos - span.start) * ne))
-            })
-        });
-        let gpu_embed_tok = gpu_embed && image_row.is_none();
-        // The 4-byte token id, uploaded whenever the graph declared the ids Input: for the embed
-        // gather (`gpu_embed`), and for a deepseek4 hash-routed layer's `ffn_gate_tid2eid`
-        // selection gather (`hash_ids`), which needs it independently of how the embedding was
-        // produced. Not a round trip — this is the id the host already fed this step.
-        if gpu_embed_tok || hash_ids {
-            be.upload(dec_ids_buf.as_ref(), bytemuck::cast_slice(&[tok as i32]))
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-        if !gpu_embed_tok {
-            // Host embed (gemma scales by √n_embd; qwen3/llama identity). At the identity scale the
-            // table slice is already the row to upload — hand it straight to the backend rather
-            // than allocating a throwaway `Vec<f32>` per token to copy it.
-            let table = token_embd.get()?;
-            let row = match image_row {
-                Some((embeds, offset)) => &embeds[offset..offset + ne],
-                None => &table[tok * ne..tok * ne + ne],
-            };
-            if embed_scale == 1.0 {
-                be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(row))
-                    .map_err(|e| anyhow!("{e}"))?;
-            } else {
-                let emb: Vec<f32> = row.iter().map(|&x| x * embed_scale).collect();
-                be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(&emb))
-                    .map_err(|e| anyhow!("{e}"))?;
-            }
-        }
-        let rope_pos = mrope_positions
-            .as_deref()
-            .map_or(pos as i32, |table| table[pos * 4]);
-        be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[rope_pos]))
-            .map_err(|e| anyhow!("{e}"))?;
-        if let (Some(plan), Some(buffer)) = (mm, &pos4_buf) {
-            let row: [i32; 4] = if pos < prompt.len() {
-                plan.prompt_pos4[pos * 4..pos * 4 + 4]
-                    .try_into()
-                    .expect("validated multimodal prompt position row")
-            } else {
-                let delta = i32::try_from(pos - prompt.len())
-                    .map_err(|_| anyhow!("multimodal decode position exceeds i32"))?;
-                let value = plan
-                    .decode_base
-                    .checked_add(delta)
-                    .ok_or_else(|| anyhow!("multimodal decode position overflow"))?;
-                [value, value, value, 0]
-            };
-            be.upload(buffer.as_ref(), bytemuck::cast_slice(&row))
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-
-        // gemma4 E2B host ipl path: this token's per-layer TOKEN embedding row (gather+dequant
-        // only). `ipl_buf` is None under `gpu_ple` — the graph gathers on-device.
-        if let (Some(ple), Some(ipl_buf)) = (ple, &ipl_buf) {
-            let ipl = e2b_ipl_rows(g, ple, &[tok as u32])?;
-            be.upload(ipl_buf.as_ref(), bytemuck::cast_slice(&ipl))
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-
-        // Only sample once we're past the prompt (decode position = last prompt token onward).
-        let is_decode = pos + 1 >= prompt.len();
-        // GPU stochastic sampling: draw this step's uniform from the SAME xorshift stream the
-        // host sampler would consume. Record-once (`ro.is_some()`, `RopeMode::Dynamic`) seeds the
-        // ring slot `pos & 63` — the in-graph `Op::Sample` reads `u_buf[params[0] & 63]`, matching
-        // the chained fast-path's geometry above, since this iteration's dispatch advances
-        // `params[0]` to `pos` whether it's replayed singly here or folded into an
-        // `execute_chain` chunk (see `Recorder::sample_topk_chain`). The classic per-execute
-        // rebuild (`ro` is `None`, `RopeMode::Static`) has no ring — its kernel always reads
-        // `u_buf[0]`, so pin the write there. Only frontier rows sample, matching the host path's
-        // rng consumption exactly.
-        if gpu_sample && is_decode && pos + 1 == cur.len() {
-            let slot = if ro.is_some() { pos & 63 } else { 0 };
-            u_ring_host[slot] = crate::sampling::next_uniform(&mut rng);
-            be.upload(u_buf.as_ref(), bytemuck::cast_slice(&u_ring_host))
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-        // Sample only at the FRONTIER (this position's token is the newest one fed). A constrained
-        // step can emit several deterministically-forced tokens at once — they're queued onto
-        // `cur` and the following iterations just feed them (no sampling) until the frontier.
-        let at_frontier = pos + 1 == cur.len();
-        // MTP Phase 1 h-tap (issue #33): only the frontier row is ever sampled/downloaded as
-        // logits — same row `h_out` (when requested) captures. `dyn_replay` already excludes
-        // `h_out.is_some()` (see its doc), so this is always the rebuild (`else`) branch below.
-        let want_h = h_out.is_some() && is_decode && at_frontier;
-        let h_width = ne * if c.qwen4exp { c.hc_mult } else { 1 };
-        let h_tap_buf = if want_h {
-            Some(
-                be.alloc(h_width * 4, BufferUsage::Staging)
-                    .map_err(|e| anyhow!("{e}"))?,
+    use self::serial_decode_preparation::Shape;
+    struct PreparedSerialDecodePlans {
+        first: Option<(Box<dyn Plan>, DecodeHandles)>,
+        main: (Box<dyn Plan>, DecodeHandles),
+        full_graph: bool,
+    }
+    let prepare_ahead = ro.is_none()
+        && ec.device.decode_prepare_ahead
+        && be.supports_async_compile()
+        && max_new > 1;
+    let command_ahead =
+        prepare_ahead && ec.device.decode_command_ahead && be.supports_execution_lookahead();
+    let captures_hidden = h_out.is_some();
+    let serial_full_graph = |shape: Shape| {
+        c.qwen4exp
+            && shape.gpu_embed_tok
+            && resident_full_graph_decode(
+                c,
+                ec,
+                be.name(),
+                1,
+                0,
+                shape.want_h || captures_hidden,
+                mm.is_some(),
+                shape.pos + 1,
             )
+    };
+    // Only immutable graph metadata reaches this closure: no bindings, buffers or token history.
+    let prepare_decode_plan =
+        |shape: Shape, first: bool| -> AResult<(Box<dyn Plan>, DecodeHandles)> {
+            let full_graph = serial_full_graph(shape);
+            let span = c.qwen4exp.then_some(if first {
+                0..1
+            } else {
+                usize::from(!full_graph)..c.n_layer
+            });
+            let (g, h) = build(
+                1,
+                shape.pos,
+                usize::from(!first),
+                false,
+                None,
+                false,
+                !first && shape.want_h,
+                !first && gpu_argmax,
+                !first && gpu_sample,
+                (!c.qwen4exp || first || full_graph) && shape.gpu_embed_tok,
+                false, // mtp_verify: ordinary per-token decode
+                false, // independent_rows: ordinary single-session decode
+                None,
+                span,
+            );
+            let plan = be.compile(&g).map_err(|e| anyhow!("{e}"))?;
+            if prepare_ahead {
+                plan.prepare().map_err(|e| anyhow!("{e}"))?;
+            }
+            Ok((plan, h))
+        };
+    let prepare_decode_plans = |shape: Shape| -> AResult<PreparedSerialDecodePlans> {
+        let full_graph = serial_full_graph(shape);
+        let first = if c.qwen4exp && !full_graph {
+            Some(prepare_decode_plan(shape, true)?)
         } else {
             None
         };
-        let t_setup = std::time::Instant::now();
-        let (setup_el, exec_el);
-        let mut layer0_el = std::time::Duration::ZERO;
-        let mut ple_el = std::time::Duration::ZERO;
-        if let Some((plan, b)) = &ro {
-            // Record-once path: reuse the single compiled plan + bindings (no per-token rebuild).
-            setup_el = t_setup.elapsed();
-            let t_exec = std::time::Instant::now();
-            be.execute(plan.as_ref(), b).map_err(|e| anyhow!("{e}"))?;
-            exec_el = t_exec.elapsed();
-        } else if c.qwen4exp {
-            // Start the mmap/SSD PLE gather before layer 0. The first GPU plan initializes the
-            // four-stream residual and executes layer 0 while this CPU worker hashes/dequants the
-            // 16 selected rows; the second plan starts at the PLE-bearing layer 1.
-            let ticket = ple_worker
-                .as_ref()
-                .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?
-                .submit(&cur, pos, c.ple_ngram_size)?;
-
-            let (g0, h0) = build(
-                1,
-                pos,
-                0,
-                false,
-                None,
-                false,
-                false,
-                false,
-                false,
-                gpu_embed_tok,
-                false,
-                false,
-                None,
-                Some(0..1),
-            );
-            let plan0 = be.compile(&g0).map_err(|e| anyhow!("{e}"))?;
-            let mut b0 = Bindings::new();
-            if let Some(ids) = h0.tok_ids {
-                b0.bind(ids, dec_ids_buf.as_ref());
-            }
-            // A partial span exposes hidden as an Input even when EmbedGather writes it.
-            b0.bind(h0.hidden, hidden_buf.as_ref());
-            b0.bind(h0.positions, pos_buf.as_ref());
-            if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
-                b0.bind(id, buf.as_ref());
-            }
-            bind_layer_io(
-                &mut b0,
-                &h0,
-                c.n_layer,
-                rf_buf,
-                yff_buf,
-                &kbufs[..],
-                &vbufs[..],
-                &qsa_kbufs[..],
-                &qsa_cbufs[..],
-                &mrope_history_buf,
-                &wbufs[..],
-                qwen_wide_buf,
-                ple_embd_buf,
-                ple_state_buf,
-            );
-            let mut setup_total = t_setup.elapsed();
-            let t_exec0 = std::time::Instant::now();
-            be.execute(plan0.as_ref(), &b0)
-                .map_err(|e| anyhow!("{e}"))?;
-            let exec0 = t_exec0.elapsed();
-            layer0_el = exec0;
-
-            let t_setup1 = std::time::Instant::now();
-            let ple_rows = ticket.wait()?;
-            let ple_buf = ple_embd_buf
-                .as_ref()
-                .ok_or_else(|| anyhow!("qwen4exp session has no PLE staging buffer"))?;
-            if ple_rows.len() * 4 != ple_buf.len_bytes() {
-                return Err(anyhow!(
-                    "qwen4exp PLE worker produced {} bytes, staging buffer has {}",
-                    ple_rows.len() * 4,
-                    ple_buf.len_bytes()
-                ));
-            }
-            let upload_t0 = infr_core::pager_profile::start();
-            be.upload(ple_buf.as_ref(), bytemuck::cast_slice(ple_rows.as_slice()))
-                .map_err(|e| anyhow!("{e}"))?;
-            if let Some(elapsed) = infr_core::pager_profile::elapsed(upload_t0) {
-                infr_core::pager_profile::record_ple_upload(ple_rows.len() * 4, elapsed);
-            }
-            if profile_single {
-                ple_el = t_setup1.elapsed();
-            }
-
-            let (g1, h1) = build(
-                1,
-                pos,
-                1,
-                false,
-                None,
-                false,
-                want_h,
-                gpu_argmax,
-                gpu_sample,
-                false,
-                false,
-                false,
-                None,
-                Some(1..c.n_layer),
-            );
-            let plan1 = be.compile(&g1).map_err(|e| anyhow!("{e}"))?;
-            let mut b1 = Bindings::new();
-            b1.bind(h1.hidden, hidden_buf.as_ref());
-            b1.bind(h1.positions, pos_buf.as_ref());
-            if let (Some(id), Some(buf)) = (h1.positions4, &pos4_buf) {
-                b1.bind(id, buf.as_ref());
-            }
-            bind_layer_io(
-                &mut b1,
-                &h1,
-                c.n_layer,
-                rf_buf,
-                yff_buf,
-                &kbufs[..],
-                &vbufs[..],
-                &qsa_kbufs[..],
-                &qsa_cbufs[..],
-                &mrope_history_buf,
-                &wbufs[..],
-                qwen_wide_buf,
-                ple_embd_buf,
-                ple_state_buf,
-            );
-            b1.bind(
-                h1.logits.expect("qwen4exp tail build has logits"),
-                logits_buf.as_ref(),
-            );
-            if let Some(tid) = h1.tok_id {
-                b1.bind(tid, id_out);
-            }
-            if let Some(uin) = h1.u_in {
-                b1.bind(uin, u_buf.as_ref());
-            }
-            if let (Some(ho), Some(hb)) = (h1.h_out, &h_tap_buf) {
-                b1.bind(ho, hb.as_ref());
-            }
-            setup_total += t_setup1.elapsed();
-            let t_exec1 = std::time::Instant::now();
-            be.execute(plan1.as_ref(), &b1)
-                .map_err(|e| anyhow!("{e}"))?;
-            setup_el = setup_total;
-            exec_el = exec0 + t_exec1.elapsed();
-        } else {
-            let (g, h) = build(
-                1, pos, 1, false, None, false, want_h, gpu_argmax, gpu_sample, gpu_embed,
-                false, // mtp_verify: ordinary per-token decode, not MTP verify
-                false, // independent_rows: ordinary single-session decode
-                None,  // independent spans
-                None,  // span: the whole model in one graph
-            );
-            let plan = be.compile(&g).map_err(|e| anyhow!("{e}"))?;
-            let mut b = Bindings::new();
-            bind_step_input(
-                &mut b,
-                &h,
-                gpu_embed,
-                dec_ids_buf.as_ref(),
-                hidden_buf.as_ref(),
-            );
-            b.bind(h.positions, pos_buf.as_ref());
-            if let (Some(pid), Some(ib)) = (h.pl_tok_in, &ipl_buf) {
-                b.bind(pid, ib.as_ref());
-            }
-            bind_layer_io(
-                &mut b,
-                &h,
-                c.n_layer,
-                rf_buf,
-                yff_buf,
-                &kbufs[..],
-                &vbufs[..],
-                &qsa_kbufs[..],
-                &qsa_cbufs[..],
-                &mrope_history_buf,
-                &wbufs[..],
-                qwen_wide_buf,
-                ple_embd_buf,
-                ple_state_buf,
-            );
-            b.bind(
-                h.logits.expect("decode build has logits"),
-                logits_buf.as_ref(),
-            );
-            if let Some(tid) = h.tok_id {
-                b.bind(tid, id_out);
-            }
-            if let Some(uin) = h.u_in {
-                b.bind(uin, u_buf.as_ref());
-            }
-            if let (Some(ho), Some(hb)) = (h.h_out, &h_tap_buf) {
-                b.bind(ho, hb.as_ref());
-            }
-            setup_el = t_setup.elapsed();
-            let t_exec = std::time::Instant::now();
-            be.execute(plan.as_ref(), &b).map_err(|e| anyhow!("{e}"))?;
-            exec_el = t_exec.elapsed();
-        }
-        // This step wrote `cur[pos]`'s KV row (a prompt token, a fed generated token, or a fed
-        // grammar-forced token — all kept). The final sampled token and any forced tokens queued
-        // past the frontier are pushed AFTER this and never re-enter the loop, so they stay
-        // excluded from `last_written` — the fix for the `max_new==0` frontier and the
-        // constrained-break unfed-forced-token cache-corruption cases.
-        last_written = Some(pos);
-        for (index, boundary) in turn_checkpoint_boundaries.iter().enumerate() {
-            if Some(pos + 1) == *boundary {
-                if let Some(ck) = turn_recurrent_ckpts[index].as_mut() {
-                    ck.snapshot_all(be, &kbufs[..], &vbufs[..], ple_state_buf.as_deref())?;
+        Ok(PreparedSerialDecodePlans {
+            first,
+            main: prepare_decode_plan(shape, false)?,
+            full_graph,
+        })
+    };
+    infr_core::step_pipeline::with_step_preparation(
+        prepare_ahead,
+        |(shape, context): (Shape, Option<infr_core::timeline::Context>)| {
+            let _context = infr_core::timeline::scoped_context(context);
+            let _prepare = infr_core::timeline::span("decode_prepare_next");
+            // Keep errors inside the candidate until the main thread validates its shape.
+            (shape, prepare_decode_plans(shape))
+        },
+        |pipeline| -> AResult<()> {
+            let mut next_ple_ticket = None;
+            let command_ahead = command_ahead && pipeline.is_async();
+            let mut ready: GatedDecodeCandidate<'_, (Shape, AResult<PreparedSerialDecodePlans>)> =
+                GatedDecodeCandidate {
+                    candidate: None,
+                    request: req,
+                };
+            let mut command_pending_shape: Option<Shape> = None;
+            while pos < end {
+                // `max_new == 0` (prefill-only: bench pp, session cache warming) must still FEED the
+                // prompt: models without a batched-prefill path (MoE with non-Q4_K expert banks, E2B
+                // short suffixes) do their entire prefill in this loop — breaking before the prompt is
+                // consumed skips their KV fill and reports a zero prompt time (bench pp printed 512e9
+                // t/s for qwen35moe UD quants). Only break once every prompt position but the frontier
+                // has been processed (the frontier token stays un-fed at max_new == 0, matching the
+                // batched-prefill path's plen-1 contract).
+                if out.len() >= max_new && pos + 1 >= prompt.len() {
+                    break;
                 }
-            }
-        }
-        if prof_dec && pos + 1 >= prompt.len() {
-            dec_setup += setup_el;
-            dec_exec += exec_el;
-            dec_layer0 += layer0_el;
-            dec_ple += ple_el;
-            if profile_single {
-                tracing::info!(
+                // Shutdown (SIGINT/SIGTERM), polled at the TOP of the loop as well as at the existing
+                // bottom-of-loop stop checks. The bottom checks only run on a step that SAMPLED, so the
+                // per-token PROMPT-feed steps this loop also does (MoE / gemma-E2B / short suffixes, which
+                // have no batched-prefill path) had no stop check at all — a Ctrl-C during one of those
+                // prefills would have fed the whole prompt, one submit at a time, before anything noticed.
+                // Whatever partial output was already streamed stands; the caller reports it.
+                if crate::sampling::abort_requested(req) {
+                    break;
+                }
+                // ONE turn on the GPU per loop iteration — a single decode step, or one chained chunk of
+                // `chain_n` steps (the `can_chain` branch below submits them as one recording). Dropped at
+                // the end of the iteration (including on `continue`, `break`, and `?`), handing the baton
+                // to the longest-waiting sequence. THIS is the token-granularity round-robin: no request
+                // can be head-of-line blocked behind another's whole generation, only behind one step of it.
+                // `req` None (run/bench/tests) constructs nothing.
+                let _gp = req.and_then(|r| r.gate_pass());
+                ensure_kv_depth!(pos + 1);
+                if can_chain
+                    && pos + 1 >= prompt.len()
+                    && pos + 1 == cur.len()
+                    && logits_out.is_none()
+                {
+                    // Clamped by the backend's watchdog budget too: a chain is one submit of `n` decode
+                    // steps, and on a slow device that submit has to stay short (see
+                    // `Backend::max_decode_chain`). Clamped HERE, before the per-step sampling uniforms
+                    // below are drawn, so the RNG stream advances by exactly the steps we run.
+                    let n = chain_n
+                        .min(max_new - out.len())
+                        .min(64)
+                        .min(be.max_decode_chain());
+                    if n >= 2 {
+                        let step_t0 = std::time::Instant::now();
+                        // Seed the shared id slot with the token to feed (the previous chunk's last
+                        // sampled id is already there device-side, but forced/first tokens aren't) and
+                        // the position (read ONCE, at replay-record time — the chain may be the very
+                        // first decode step, before the per-token path ever wrote pos_buf).
+                        be.upload(
+                            dec_ids_buf.as_ref(),
+                            bytemuck::cast_slice(&[cur[pos] as i32]),
+                        )
+                        .map_err(|e| anyhow!("{e}"))?;
+                        be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[pos as i32]))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        // GPU stochastic sampling: draw this chunk's `n` uniforms from the SAME xorshift
+                        // stream the per-token path consumes (one per frontier token, in order) and seed
+                        // the ring slots the chained replay will read. Replay `j` (1-indexed within this
+                        // chunk) feeds the token at sequence position `pos+j-1` (replay 1 feeds THIS
+                        // iteration's frontier token, `cur[pos]`, just uploaded above) and its
+                        // `params_advance` lands on the adapter's `p0+j` where `p0 = pos-1` (the runner's
+                        // `pos` tracks one AHEAD of the device's pre-call `params[0]`, matching
+                        // `execute_chain`'s own `p0+1..=p0+n` accounting) — so replay `j`'s ring slot is
+                        // `(p0+j)&63 = (pos+j-1)&63`, i.e. slots `pos .. pos+n-1` for `i in 0..n`.
+                        if gpu_sample {
+                            for i in 0..n {
+                                u_ring_host[(pos + i) & 63] =
+                                    crate::sampling::next_uniform(&mut rng);
+                            }
+                            be.upload(u_buf.as_ref(), bytemuck::cast_slice(&u_ring_host))
+                                .map_err(|e| anyhow!("{e}"))?;
+                        }
+                        let (plan, b) = ro.as_ref().expect("can_chain implies record-once");
+                        if let Some(ids) = be
+                            .execute_chain(plan.as_ref(), b, n)
+                            .map_err(|e| anyhow!("{e}"))?
+                        {
+                            let mut stop = false;
+                            let mut fed = 0usize;
+                            for &id in &ids {
+                                out.push(id);
+                                decode_n += 1;
+                                fed += 1;
+                                let is_eos =
+                                    !ignore_eos && (c.eos_ids.contains(&id) || id == c.eos);
+                                if is_eos {
+                                    stop = true;
+                                    break;
+                                }
+                                on_token(id);
+                                cur.push(id);
+                                // `abort_requested` was NOT polled here before (pre-existing bug, reported):
+                                // the chained path is the DEFAULT decode fast path (greedy + gpu_embed), so
+                                // an `infr serve` request with a `stop` sequence kept generating all the way
+                                // to `max_tokens` after its stop had already fired. The client's TEXT was
+                                // right (StopMatcher suppresses emission after a hit) but the server burned
+                                // the whole budget on tokens nobody would ever see — and, now, held a slot
+                                // other requests were queued behind. Same shape as the EOS/max_new checks.
+                                if out.len() >= max_new || crate::sampling::abort_requested(req) {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            decode_t += step_t0.elapsed();
+                            // The chain fed positions `pos..pos+fed-1` with kept tokens (`cur[pos]` then
+                            // each accepted sampled id); the final sampled id was pushed but never fed, so
+                            // its row isn't written — `pos + fed - 1` is the last materialized position.
+                            // Matches the old `prompt ++ out[..out.len()-1]` teardown on every chain case.
+                            if fed > 0 {
+                                last_written = Some(pos + fed - 1);
+                            }
+                            report_progress(
+                                infr_core::GenerationPhase::Decode,
+                                prompt_work,
+                                decode_n,
+                            );
+                            if stop {
+                                break;
+                            }
+                            pos += fed;
+                            continue;
+                        }
+                        // Backend declined (e.g. adapter fell back to static) — per-token path below.
+                    }
+                }
+                // Sample only after prefill, at a drained single-sequence decode boundary.
+                if profile_single && pos + 1 >= prompt.len() && decode_profile_before.is_none() {
+                    decode_profile_before = Some((
+                        infr_core::pager_profile::snapshot(),
+                        infr_core::pager_profile::device_timeline_snapshot(),
+                        infr_core::pager_profile::paged_moe_layer_snapshot(),
+                    ));
+                    tracing::info!("[single-decode-begin] pos={pos} max_new={max_new}");
+                }
+                let step_t0 = std::time::Instant::now();
+                let _timeline_step = if pos + 1 >= prompt.len() {
+                    infr_core::timeline::begin_step(&[pos])
+                } else {
+                    None
+                };
+                let tok = cur[pos] as usize;
+                let image_row = mm.and_then(|plan| {
+                    plan.spans.iter().find_map(|span| {
+                        (pos >= span.start && pos < span.start + span.n_tokens)
+                            .then_some((&span.embeds, (pos - span.start) * ne))
+                    })
+                });
+                let gpu_embed_tok = gpu_embed && image_row.is_none();
+                // The 4-byte token id, uploaded whenever the graph declared the ids Input: for the embed
+                // gather (`gpu_embed`), and for a deepseek4 hash-routed layer's `ffn_gate_tid2eid`
+                // selection gather (`hash_ids`), which needs it independently of how the embedding was
+                // produced. Not a round trip — this is the id the host already fed this step.
+                if gpu_embed_tok || hash_ids {
+                    be.upload(dec_ids_buf.as_ref(), bytemuck::cast_slice(&[tok as i32]))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                if !gpu_embed_tok {
+                    // Host embed (gemma scales by √n_embd; qwen3/llama identity). At the identity scale the
+                    // table slice is already the row to upload — hand it straight to the backend rather
+                    // than allocating a throwaway `Vec<f32>` per token to copy it.
+                    let table = token_embd.get()?;
+                    let row = match image_row {
+                        Some((embeds, offset)) => &embeds[offset..offset + ne],
+                        None => &table[tok * ne..tok * ne + ne],
+                    };
+                    if embed_scale == 1.0 {
+                        be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(row))
+                            .map_err(|e| anyhow!("{e}"))?;
+                    } else {
+                        let emb: Vec<f32> = row.iter().map(|&x| x * embed_scale).collect();
+                        be.upload(hidden_buf.as_ref(), bytemuck::cast_slice(&emb))
+                            .map_err(|e| anyhow!("{e}"))?;
+                    }
+                }
+                let rope_pos = mrope_positions
+                    .as_deref()
+                    .map_or(pos as i32, |table| table[pos * 4]);
+                be.upload(pos_buf.as_ref(), bytemuck::cast_slice(&[rope_pos]))
+                    .map_err(|e| anyhow!("{e}"))?;
+                if let (Some(plan), Some(buffer)) = (mm, &pos4_buf) {
+                    let row: [i32; 4] = if pos < prompt.len() {
+                        plan.prompt_pos4[pos * 4..pos * 4 + 4]
+                            .try_into()
+                            .expect("validated multimodal prompt position row")
+                    } else {
+                        let delta = i32::try_from(pos - prompt.len())
+                            .map_err(|_| anyhow!("multimodal decode position exceeds i32"))?;
+                        let value = plan
+                            .decode_base
+                            .checked_add(delta)
+                            .ok_or_else(|| anyhow!("multimodal decode position overflow"))?;
+                        [value, value, value, 0]
+                    };
+                    be.upload(buffer.as_ref(), bytemuck::cast_slice(&row))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+
+                // gemma4 E2B host ipl path: this token's per-layer TOKEN embedding row (gather+dequant
+                // only). `ipl_buf` is None under `gpu_ple` — the graph gathers on-device.
+                if let (Some(ple), Some(ipl_buf)) = (ple, &ipl_buf) {
+                    let ipl = e2b_ipl_rows(g, ple, &[tok as u32])?;
+                    be.upload(ipl_buf.as_ref(), bytemuck::cast_slice(&ipl))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+
+                // Only sample once we're past the prompt (decode position = last prompt token onward).
+                let is_decode = pos + 1 >= prompt.len();
+                // GPU stochastic sampling: draw this step's uniform from the SAME xorshift stream the
+                // host sampler would consume. Record-once (`ro.is_some()`, `RopeMode::Dynamic`) seeds the
+                // ring slot `pos & 63` — the in-graph `Op::Sample` reads `u_buf[params[0] & 63]`, matching
+                // the chained fast-path's geometry above, since this iteration's dispatch advances
+                // `params[0]` to `pos` whether it's replayed singly here or folded into an
+                // `execute_chain` chunk (see `Recorder::sample_topk_chain`). The classic per-execute
+                // rebuild (`ro` is `None`, `RopeMode::Static`) has no ring — its kernel always reads
+                // `u_buf[0]`, so pin the write there. Only frontier rows sample, matching the host path's
+                // rng consumption exactly.
+                if gpu_sample && is_decode && pos + 1 == cur.len() {
+                    let slot = if ro.is_some() { pos & 63 } else { 0 };
+                    u_ring_host[slot] = crate::sampling::next_uniform(&mut rng);
+                    be.upload(u_buf.as_ref(), bytemuck::cast_slice(&u_ring_host))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                // Sample only at the FRONTIER (this position's token is the newest one fed). A constrained
+                // step can emit several deterministically-forced tokens at once — they're queued onto
+                // `cur` and the following iterations just feed them (no sampling) until the frontier.
+                let at_frontier = pos + 1 == cur.len();
+                if is_decode && at_frontier {
+                    if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+                        buffers.upload(
+                            be,
+                            std::iter::once(GpuPenaltyBuffers::control_row(
+                                penalties.as_ref(),
+                                penalty_previous,
+                                0,
+                            )),
+                        )?;
+                    }
+                }
+                // MTP Phase 1 h-tap (issue #33): only the frontier row is ever sampled/downloaded as
+                // logits — same row `h_out` (when requested) captures. `dyn_replay` already excludes
+                // `h_out.is_some()` (see its doc), so this is always the rebuild (`else`) branch below.
+                let want_h = h_out.is_some() && is_decode && at_frontier;
+                let h_width = ne * if c.qwen4exp { c.hc_mult } else { 1 };
+                let h_tap_buf = if want_h {
+                    Some(
+                        be.alloc(h_width * 4, BufferUsage::Staging)
+                            .map_err(|e| anyhow!("{e}"))?,
+                    )
+                } else {
+                    None
+                };
+                let t_setup = std::time::Instant::now();
+                let (setup_el, exec_el);
+                let mut layer0_el = std::time::Duration::ZERO;
+                let mut ple_el = std::time::Duration::ZERO;
+                // Preserve the PLE handoff: submit before waiting for plans or executing layer 0.
+                let ple_ticket = if ro.is_none() && c.qwen4exp {
+                    let ticket = next_ple_ticket.take().unwrap_or_else(|| {
+                        ple_ticket_carry::Ticket::new(
+                            pos,
+                            submit_ple_token(ple_worker.as_deref(), &cur, pos, c.ple_ngram_size),
+                            drain_ple_ticket,
+                        )
+                    });
+                    Some(ticket.validate(pos)?)
+                } else {
+                    None
+                };
+                let shape = Shape {
+                    pos,
+                    gpu_embed_tok,
+                    want_h,
+                };
+                let mut prepared = if command_ahead {
+                    ready
+                        .candidate
+                        .take()
+                        .and_then(|candidate| shape.select(candidate))
+                        .transpose()?
+                } else if let Some(step) = pipeline.pending_step() {
+                    let _wait = infr_core::timeline::span("decode_prepare_wait");
+                    // A forced span can change the frontier/head-tap shape. Discard even an error for
+                    // that unused shape; only a matching candidate's error belongs to this step.
+                    shape.select(pipeline.take(step)?).transpose()?
+                } else {
+                    None
+                };
+                let next_shape = if pipeline.is_async() && ro.is_none() && is_decode {
+                    let next_is_image = mm.is_some_and(|plan| {
+                        plan.spans.iter().any(|span| {
+                            pos + 1 >= span.start && pos + 1 < span.start + span.n_tokens
+                        })
+                    });
+                    Shape::next(
+                        pos,
+                        prompt.len(),
+                        end,
+                        max_new.saturating_sub(out.len()),
+                        cur.len(),
+                        gpu_embed && !next_is_image,
+                        h_out.is_some() && !want_h,
+                    )
+                } else {
+                    None
+                };
+                if command_ahead && is_decode {
+                    if prepared.is_none() {
+                        prepared = Some(prepare_decode_plans(shape)?);
+                    }
+                    if let Some(next) = next_shape {
+                        let candidate = if let Some(pending) = pipeline.pending_step() {
+                            let _wait = infr_core::timeline::span("decode_prepare_wait");
+                            let predicted = command_pending_shape
+                                .take()
+                                .expect("command lookahead tracks its pending shape");
+                            let candidate = pipeline
+                                .take(pending)
+                                .unwrap_or_else(|error| (predicted, Err(anyhow!("{error}"))));
+                            // Forced spans can invalidate this second prediction too, including errors.
+                            next.select(candidate)
+                        } else {
+                            None
+                        };
+                        ready.candidate = Some((
+                            next,
+                            candidate.unwrap_or_else(|| prepare_decode_plans(next)),
+                        ));
+                        if ready
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|(_, candidate)| candidate.is_ok())
+                        {
+                            let next_is_image = mm.is_some_and(|plan| {
+                                plan.spans.iter().any(|span| {
+                                    next.pos + 1 >= span.start
+                                        && next.pos + 1 < span.start + span.n_tokens
+                                })
+                            });
+                            if let Some(future) = Shape::next(
+                                next.pos,
+                                prompt.len(),
+                                end,
+                                max_new.saturating_sub(out.len() + usize::from(at_frontier)),
+                                cur.len() + usize::from(at_frontier),
+                                gpu_embed && !next_is_image,
+                                h_out.is_some() && !want_h && !next.want_h,
+                            ) {
+                                if pipeline
+                                    .schedule(future.pos, (future, infr_core::timeline::context()))
+                                    .is_ok()
+                                {
+                                    command_pending_shape = Some(future);
+                                }
+                            }
+                        }
+                    }
+                }
+                let execute_decode =
+                    |main: ExecutionStage<'_>,
+                     first: Option<ExecutionStage<'_>>,
+                     input_ready: &mut dyn FnMut(usize) -> infr_core::error::Result<()>|
+                     -> AResult<()> {
+                        if !command_ahead || !is_decode {
+                            return execute_decode_stages(
+                                be,
+                                paged_decode_stages_enabled(be, ec.spec.mtp),
+                                first,
+                                main,
+                                input_ready,
+                                None,
+                                None,
+                            )
+                            .map_err(|e| anyhow!("{e}"));
+                        }
+                        let next = ready.candidate.as_ref().and_then(|(shape, candidate)| {
+                            let candidate = candidate.as_ref().ok()?;
+                            let first = candidate.first.as_ref();
+                            // The main plan's hidden tap is allocated by its actual step, not speculatively.
+                            if first.is_none() && shape.want_h {
+                                return None;
+                            }
+                            let bind_future = |handles: &DecodeHandles, is_first: bool| {
+                                let mut bindings = Bindings::new();
+                                bind_step_input(
+                                    &mut bindings,
+                                    handles,
+                                    shape.gpu_embed_tok
+                                        && (!c.qwen4exp || is_first || candidate.full_graph),
+                                    dec_ids_buf.as_ref(),
+                                    hidden_buf.as_ref(),
+                                );
+                                if is_first || candidate.full_graph {
+                                    bindings.bind(handles.hidden, hidden_buf.as_ref());
+                                }
+                                bindings.bind(handles.positions, pos_buf.as_ref());
+                                if let (Some(id), Some(buf)) = (handles.positions4, &pos4_buf) {
+                                    bindings.bind(id, buf.as_ref());
+                                }
+                                if let (Some(id), Some(buf)) = (handles.pl_tok_in, &ipl_buf) {
+                                    bindings.bind(id, buf.as_ref());
+                                }
+                                bind_layer_io(
+                                    &mut bindings,
+                                    handles,
+                                    c.n_layer,
+                                    rf_buf,
+                                    yff_buf,
+                                    &kbufs[..],
+                                    &vbufs[..],
+                                    &qsa_kbufs[..],
+                                    &qsa_cbufs[..],
+                                    &mrope_history_buf,
+                                    &wbufs[..],
+                                    qwen_wide_buf,
+                                    ple_embd_buf,
+                                    ple_state_buf,
+                                );
+                                if let Some(id) = handles.logits {
+                                    bindings.bind(id, logits_buf.as_ref());
+                                }
+                                if let Some(id) = handles.tok_id {
+                                    bindings.bind(id, id_out);
+                                }
+                                if let Some(id) = handles.u_in {
+                                    bindings.bind(id, u_buf.as_ref());
+                                }
+                                if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+                                    buffers.bind(&mut bindings, handles);
+                                }
+                                bindings
+                            };
+                            let (plan, handles) = first.unwrap_or(&candidate.main);
+                            let bindings = bind_future(handles, first.is_some());
+                            let tail = (first.is_some()
+                                && c.qwen4exp
+                                && !ec.spec.mtp
+                                && !shape.want_h
+                                && h_out.is_none()
+                                && paged_decode_stages_enabled(be, ec.spec.mtp))
+                            .then(|| {
+                                (
+                                    candidate.main.0.as_ref(),
+                                    bind_future(&candidate.main.1, false),
+                                )
+                            });
+                            Some((plan.as_ref(), bindings, [shape.pos], tail))
+                        });
+                        // Bindings own only buffer references; construct borrowed stage views last.
+                        let next_stages = next.as_ref().and_then(|(plan, bindings, _, tail)| {
+                            tail.as_ref().map(|(tail, tail_bindings)| {
+                                [
+                                    ExecutionStage::new(*plan, bindings),
+                                    ExecutionStage::new(*tail, tail_bindings),
+                                ]
+                            })
+                        });
+                        let next_bundle = next_stages.as_ref().zip(next.as_ref()).map(
+                            |(stages, (_, _, positions, _))| {
+                                ExecutionLookahead::new(stages, positions)
+                            },
+                        );
+                        execute_decode_stages(
+                            be,
+                            paged_decode_stages_enabled(be, ec.spec.mtp),
+                            first,
+                            main,
+                            input_ready,
+                            next.as_ref().map(|(plan, bindings, positions, _)| {
+                                (*plan, bindings, positions.as_slice())
+                            }),
+                            next_bundle,
+                        )
+                        .map_err(|e| anyhow!("{e}"))
+                    };
+                if let Some((plan, b)) = &ro {
+                    // Record-once path: reuse the single compiled plan + bindings (no per-token rebuild).
+                    setup_el = t_setup.elapsed();
+                    let t_exec = std::time::Instant::now();
+                    be.execute(plan.as_ref(), b).map_err(|e| anyhow!("{e}"))?;
+                    exec_el = t_exec.elapsed();
+                } else if c.qwen4exp {
+                    // Use the same full-graph admission as the token-row service. Ineligible
+                    // steps retain the L0/PLE split; full graphs consume PLE before submitting.
+                    let full_graph = serial_full_graph(shape);
+                    if prepared
+                        .as_ref()
+                        .is_some_and(|plans| plans.full_graph != full_graph)
+                    {
+                        return Err(anyhow!(
+                            "prepared serial Decode graph mode changed unexpectedly"
+                        ));
+                    }
+                    let first_layer = if full_graph {
+                        None
+                    } else {
+                        let (plan0, h0) =
+                            match prepared.as_mut().and_then(|plans| plans.first.take()) {
+                                Some(first) => first,
+                                None => prepare_decode_plan(shape, true)?,
+                            };
+                        let mut b0 = Bindings::new();
+                        if let Some(ids) = h0.tok_ids {
+                            b0.bind(ids, dec_ids_buf.as_ref());
+                        }
+                        // Partial spans expose hidden even when EmbedGather writes it.
+                        b0.bind(h0.hidden, hidden_buf.as_ref());
+                        b0.bind(h0.positions, pos_buf.as_ref());
+                        if let (Some(id), Some(buf)) = (h0.positions4, &pos4_buf) {
+                            b0.bind(id, buf.as_ref());
+                        }
+                        bind_layer_io(
+                            &mut b0,
+                            &h0,
+                            c.n_layer,
+                            rf_buf,
+                            yff_buf,
+                            &kbufs[..],
+                            &vbufs[..],
+                            &qsa_kbufs[..],
+                            &qsa_cbufs[..],
+                            &mrope_history_buf,
+                            &wbufs[..],
+                            qwen_wide_buf,
+                            ple_embd_buf,
+                            ple_state_buf,
+                        );
+                        Some((plan0, b0))
+                    };
+                    let ple_buf = ple_embd_buf
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("qwen4exp session has no PLE staging buffer"))?;
+                    // Both plans and bindings must exist before the backend admits the whole
+                    // forward. GPU resources are prepared there, before L0 can submit anything.
+                    let (plan1, h1) = match prepared.take() {
+                        Some(plans) => plans.main,
+                        None => prepare_decode_plan(shape, false)?,
+                    };
+                    let mut b1 = Bindings::new();
+                    if let Some(ids) = h1.tok_ids {
+                        b1.bind(ids, dec_ids_buf.as_ref());
+                    }
+                    b1.bind(h1.hidden, hidden_buf.as_ref());
+                    b1.bind(h1.positions, pos_buf.as_ref());
+                    if let (Some(id), Some(buf)) = (h1.positions4, &pos4_buf) {
+                        b1.bind(id, buf.as_ref());
+                    }
+                    bind_layer_io(
+                        &mut b1,
+                        &h1,
+                        c.n_layer,
+                        rf_buf,
+                        yff_buf,
+                        &kbufs[..],
+                        &vbufs[..],
+                        &qsa_kbufs[..],
+                        &qsa_cbufs[..],
+                        &mrope_history_buf,
+                        &wbufs[..],
+                        qwen_wide_buf,
+                        ple_embd_buf,
+                        ple_state_buf,
+                    );
+                    b1.bind(
+                        h1.logits.expect("qwen4exp tail build has logits"),
+                        logits_buf.as_ref(),
+                    );
+                    if let Some(tid) = h1.tok_id {
+                        b1.bind(tid, id_out);
+                    }
+                    if let Some(uin) = h1.u_in {
+                        b1.bind(uin, u_buf.as_ref());
+                    }
+                    if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+                        buffers.bind(&mut b1, &h1);
+                    }
+                    if let (Some(ho), Some(hb)) = (h1.h_out, &h_tap_buf) {
+                        b1.bind(ho, hb.as_ref());
+                    }
+                    setup_el = t_setup.elapsed();
+                    if let Some(next) = next_shape.filter(|_| !command_ahead) {
+                        pipeline.schedule(next.pos, (next, infr_core::timeline::context()))?;
+                    }
+                    let mut ple_ticket = ple_ticket;
+                    let mut layer0_started = None;
+                    let mut input_ready = |stage| -> infr_core::error::Result<()> {
+                        if first_layer.is_some() && stage == 0 {
+                            layer0_started = Some(std::time::Instant::now());
+                            return Ok(());
+                        }
+                        if let Some(started) = layer0_started {
+                            layer0_el = started.elapsed();
+                        }
+                        let ple_started = std::time::Instant::now();
+                        let result = (|| -> AResult<()> {
+                            let wait_span = infr_core::timeline::span("PLE_wait");
+                            let ple_rows = ple_ticket
+                                .take()
+                                .expect("qwen4exp submitted PLE gather")
+                                .take()
+                                .wait()?;
+                            drop(wait_span);
+                            anyhow::ensure!(
+                                ple_rows.len() * 4 == ple_buf.len_bytes(),
+                                "qwen4exp PLE worker produced {} bytes, staging buffer has {}",
+                                ple_rows.len() * 4,
+                                ple_buf.len_bytes()
+                            );
+                            let upload_t0 = infr_core::pager_profile::start();
+                            let upload_span = infr_core::timeline::span("PLE_upload");
+                            be.upload(ple_buf.as_ref(), bytemuck::cast_slice(ple_rows.as_slice()))
+                                .map_err(|e| anyhow!("{e}"))?;
+                            drop(upload_span);
+                            if let Some(elapsed) = infr_core::pager_profile::elapsed(upload_t0) {
+                                infr_core::pager_profile::record_ple_upload(
+                                    ple_rows.len() * 4,
+                                    elapsed,
+                                );
+                            }
+                            Ok(())
+                        })();
+                        ple_el = ple_started.elapsed();
+                        result.map_err(|error| infr_core::error::backend(error.to_string()))
+                    };
+                    let t_exec = std::time::Instant::now();
+                    let main = ExecutionStage::new(plan1.as_ref(), &b1);
+                    let main = if first_layer.is_some()
+                        && !ec.spec.mtp
+                        && h_out.is_none()
+                        && mtp_prefill_sink.is_none()
+                    {
+                        main.with_independent_host_inputs(h1.ple_embd.as_slice())
+                    } else {
+                        main
+                    };
+                    execute_decode(
+                        main,
+                        first_layer
+                            .as_ref()
+                            .map(|(plan, bindings)| ExecutionStage::new(plan.as_ref(), bindings)),
+                        &mut input_ready,
+                    )?;
+                    exec_el = t_exec.elapsed().saturating_sub(ple_el);
+                } else {
+                    let (plan, h) = match prepared.take() {
+                        Some(plans) => plans.main,
+                        None => prepare_decode_plan(shape, false)?,
+                    };
+                    let mut b = Bindings::new();
+                    bind_step_input(
+                        &mut b,
+                        &h,
+                        gpu_embed_tok,
+                        dec_ids_buf.as_ref(),
+                        hidden_buf.as_ref(),
+                    );
+                    b.bind(h.positions, pos_buf.as_ref());
+                    if let (Some(pid), Some(ib)) = (h.pl_tok_in, &ipl_buf) {
+                        b.bind(pid, ib.as_ref());
+                    }
+                    bind_layer_io(
+                        &mut b,
+                        &h,
+                        c.n_layer,
+                        rf_buf,
+                        yff_buf,
+                        &kbufs[..],
+                        &vbufs[..],
+                        &qsa_kbufs[..],
+                        &qsa_cbufs[..],
+                        &mrope_history_buf,
+                        &wbufs[..],
+                        qwen_wide_buf,
+                        ple_embd_buf,
+                        ple_state_buf,
+                    );
+                    b.bind(
+                        h.logits.expect("decode build has logits"),
+                        logits_buf.as_ref(),
+                    );
+                    if let Some(tid) = h.tok_id {
+                        b.bind(tid, id_out);
+                    }
+                    if let Some(uin) = h.u_in {
+                        b.bind(uin, u_buf.as_ref());
+                    }
+                    if let Some(buffers) = gpu_penalty_buffers.as_ref() {
+                        buffers.bind(&mut b, &h);
+                    }
+                    if let (Some(ho), Some(hb)) = (h.h_out, &h_tap_buf) {
+                        b.bind(ho, hb.as_ref());
+                    }
+                    setup_el = t_setup.elapsed();
+                    if let Some(next) = next_shape.filter(|_| !command_ahead) {
+                        pipeline.schedule(next.pos, (next, infr_core::timeline::context()))?;
+                    }
+                    let t_exec = std::time::Instant::now();
+                    execute_decode(
+                        ExecutionStage::new(plan.as_ref(), &b),
+                        None,
+                        &mut |_| Ok(()),
+                    )?;
+                    exec_el = t_exec.elapsed();
+                }
+                if pos < prompt.len() {
+                    if let Some(sink) = mtp_prefill_sink.as_deref_mut() {
+                        let target_hidden = qwen_wide_buf.as_deref().ok_or_else(|| {
+                            anyhow!("MTP Prefill tap requires Qwen3.8 wide residual")
+                        })?;
+                        sink.consume(
+                            be,
+                            &cur[pos..pos + 1],
+                            target_hidden,
+                            pos,
+                            mm,
+                            (
+                                (
+                                    wbufs[mtp_token_embd_index].as_ref(),
+                                    wspecs[mtp_token_embd_index].0,
+                                    wspecs[mtp_token_embd_index].1,
+                                ),
+                                (
+                                    wbufs[mtp_lm_head_index].as_ref(),
+                                    wspecs[mtp_lm_head_index].0,
+                                    wspecs[mtp_lm_head_index].1,
+                                ),
+                            ),
+                        )?;
+                    }
+                }
+                // This step wrote `cur[pos]`'s KV row (a prompt token, a fed generated token, or a fed
+                // grammar-forced token — all kept). The final sampled token and any forced tokens queued
+                // past the frontier are pushed AFTER this and never re-enter the loop, so they stay
+                // excluded from `last_written` — the fix for the `max_new==0` frontier and the
+                // constrained-break unfed-forced-token cache-corruption cases.
+                last_written = Some(pos);
+                for (index, boundary) in turn_checkpoint_boundaries.iter().enumerate() {
+                    if Some(pos + 1) == *boundary {
+                        if let Some(ck) = turn_recurrent_ckpts[index].as_mut() {
+                            ck.snapshot_all(be, &kbufs[..], &vbufs[..], ple_state_buf.as_deref())?;
+                        }
+                    }
+                }
+                if prof_dec && pos + 1 >= prompt.len() {
+                    dec_setup += setup_el;
+                    dec_exec += exec_el;
+                    dec_layer0 += layer0_el;
+                    dec_ple += ple_el;
+                    if profile_single {
+                        tracing::info!(
                     "[single-decode-forward] pos={pos} setup={:.3}ms exec={:.3}ms layer0={:.3}ms ple={:.3}ms",
                     setup_el.as_secs_f64() * 1e3,
                     exec_el.as_secs_f64() * 1e3,
                     layer0_el.as_secs_f64() * 1e3,
                     ple_el.as_secs_f64() * 1e3,
                 );
-            }
-        }
+                    }
+                }
 
-        if is_decode && at_frontier {
-            // GPU-sampled paths (argmax or stochastic): skip the [vocab] logits download
-            // entirely — the sampled id is read below (4 bytes). The one-time `logits_out` hook
-            // still wants the full row.
-            let mut have_frontier_logits = false;
-            if !(gpu_argmax || gpu_sample) || logits_out.is_some() {
-                be.download(logits_buf.as_ref(), bytemuck::cast_slice_mut(&mut logits))
-                    .map_err(|e| anyhow!("{e}"))?;
-                have_frontier_logits = true;
-            }
-            // Phase-1 DiffusionGemma validation hook (see the param doc): this is the FIRST
-            // is_decode row — the causal prefill's last-token logits — captured before sampling
-            // touches `logits` (grammar-constrained steps overwrite it in place below).
-            if let Some(out) = logits_out.take() {
-                *out = logits.clone();
-            }
-            // MTP Phase 1 h-tap (see `want_h` above): same row, one op earlier than `logits`.
-            if let (Some(out), Some(hb)) = (h_out.take(), &h_tap_buf) {
-                let mut hrow = vec![0f32; h_width];
-                be.download(hb.as_ref(), bytemuck::cast_slice_mut(&mut hrow))
-                    .map_err(|e| anyhow!("{e}"))?;
-                *out = hrow;
-            }
-            if let Some(cst) = constraint.as_deref_mut() {
-                if !ignore_eos {
-                    reasoning_eos_guard.mask_eos(c, &mut logits);
-                }
-                // Grammar-forced span (serve's tool_choice "required"/named): the shared
-                // llguidance step. Empty step ⇒ the constrained span ended.
-                let (step, done) = crate::grammar::constrained_step(
-                    cst,
-                    &mut logits,
-                    &c.eos_ids,
-                    sampler,
-                    &mut rng,
-                )
-                .map_err(|e| anyhow!("{e}"))?;
-                decode_t += step_t0.elapsed();
-                if step.is_empty() {
-                    break;
-                }
-                for &t in &step {
-                    out.push(t);
-                    on_token(t);
-                    cur.push(t);
-                    reasoning_eos_guard.observe(c, t);
-                    decode_n += 1;
-                }
-                report_progress(infr_core::GenerationPhase::Decode, prompt_work, decode_n);
-                if done || out.len() >= max_new || crate::sampling::abort_requested(req) {
-                    break;
-                }
-            } else {
-                let mut next = if gpu_argmax || gpu_sample {
-                    // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
-                    let mut idb = [0u8; 4];
-                    let readback_t0 = profile_single.then(std::time::Instant::now);
-                    be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
-                    if let Some(t0) = readback_t0 {
-                        dec_id_readback += t0.elapsed();
-                    }
-                    u32::from_le_bytes(idb)
-                } else {
-                    // Serve-only: repetition penalties patch the row in place (no-op allocation-wise
-                    // — `penalties` is `None` on every other path, so this is one branch per token).
-                    if let Some(p) = penalties.as_ref() {
-                        p.apply(&mut logits);
-                    }
-                    if !ignore_eos {
-                        reasoning_eos_guard.mask_eos(c, &mut logits);
-                    }
-                    crate::sampling::sample_logits(&logits, sampler, &mut rng)
-                };
-                if reasoning_eos_guard.blocks(c, next, ignore_eos) {
-                    if !have_frontier_logits {
+                if is_decode && at_frontier {
+                    // GPU-sampled paths (argmax or stochastic): skip the [vocab] logits download
+                    // entirely — the sampled id is read below (4 bytes). The one-time `logits_out` hook
+                    // still wants the full row.
+                    let mut have_frontier_logits = false;
+                    if !(gpu_argmax || gpu_sample) || logits_out.is_some() {
                         be.download(logits_buf.as_ref(), bytemuck::cast_slice_mut(&mut logits))
                             .map_err(|e| anyhow!("{e}"))?;
+                        have_frontier_logits = true;
+                        crate::sampling::ensure_finite_logits(&logits, "single-stream logits")?;
                     }
-                    reasoning_eos_guard.mask_eos(c, &mut logits);
-                    let blocked = next;
-                    next = crate::sampling::sample_logits(&logits, sampler, &mut rng);
-                    tracing::warn!(
-                        blocked_token = blocked,
-                        replacement_token = next,
-                        "Qwen3.8 suppressed premature EOS inside an open reasoning block"
+                    // Phase-1 DiffusionGemma validation hook (see the param doc): this is the FIRST
+                    // is_decode row — the causal prefill's last-token logits — captured before sampling
+                    // touches `logits` (grammar-constrained steps overwrite it in place below).
+                    if let Some(out) = logits_out.take() {
+                        *out = logits.clone();
+                    }
+                    // MTP Phase 1 h-tap (see `want_h` above): same row, one op earlier than `logits`.
+                    if let (Some(out), Some(hb)) = (h_out.take(), &h_tap_buf) {
+                        let mut hrow = vec![0f32; h_width];
+                        be.download(hb.as_ref(), bytemuck::cast_slice_mut(&mut hrow))
+                            .map_err(|e| anyhow!("{e}"))?;
+                        *out = hrow;
+                    }
+                    if let Some(cst) = constraint.as_deref_mut() {
+                        if !ignore_eos {
+                            reasoning_eos_guard.mask_eos(c, &mut logits);
+                        }
+                        // Grammar-forced span (serve's tool_choice "required"/named): the shared
+                        // llguidance step. Empty step ⇒ the constrained span ended.
+                        let (step, done) = crate::grammar::constrained_step(
+                            cst,
+                            &mut logits,
+                            &c.eos_ids,
+                            sampler,
+                            &mut rng,
+                        )
+                        .map_err(|e| anyhow!("{e}"))?;
+                        decode_t += step_t0.elapsed();
+                        if step.is_empty() {
+                            break;
+                        }
+                        for &t in &step {
+                            out.push(t);
+                            on_token(t);
+                            cur.push(t);
+                            reasoning_eos_guard.observe(c, t);
+                            decode_n += 1;
+                        }
+                        report_progress(infr_core::GenerationPhase::Decode, prompt_work, decode_n);
+                        if done || out.len() >= max_new || crate::sampling::abort_requested(req) {
+                            break;
+                        }
+                    } else {
+                        let mut next = if gpu_argmax || gpu_sample {
+                            // Device-side sampling (Op::Argmax / Op::Sample): read back the 4-byte id.
+                            let mut idb = [0u8; 4];
+                            let readback_t0 = profile_single.then(std::time::Instant::now);
+                            {
+                                let _readback = infr_core::timeline::span("token_id_readback");
+                                be.download(id_out, &mut idb).map_err(|e| anyhow!("{e}"))?;
+                            }
+                            if let Some(t0) = readback_t0 {
+                                dec_id_readback += t0.elapsed();
+                            }
+                            crate::sampling::ensure_sampled_token(
+                                u32::from_le_bytes(idb),
+                                c.vocab,
+                                "single-stream GPU sample",
+                            )?
+                        } else {
+                            // Serve-only: repetition penalties patch the row in place (no-op allocation-wise
+                            // — `penalties` is `None` on every other path, so this is one branch per token).
+                            if let Some(p) = penalties.as_ref() {
+                                p.apply(&mut logits);
+                            }
+                            if !ignore_eos {
+                                reasoning_eos_guard.mask_eos(c, &mut logits);
+                            }
+                            crate::sampling::sample_logits(&logits, sampler, &mut rng)
+                        };
+                        if reasoning_eos_guard.blocks(c, next, ignore_eos) {
+                            if !have_frontier_logits {
+                                be.download(
+                                    logits_buf.as_ref(),
+                                    bytemuck::cast_slice_mut(&mut logits),
+                                )
+                                .map_err(|e| anyhow!("{e}"))?;
+                                crate::sampling::ensure_finite_logits(
+                                    &logits,
+                                    "single-stream EOS repair",
+                                )?;
+                            }
+                            reasoning_eos_guard.mask_eos(c, &mut logits);
+                            let blocked = next;
+                            next = crate::sampling::sample_logits(&logits, sampler, &mut rng);
+                            tracing::warn!(
+                                blocked_token = blocked,
+                                replacement_token = next,
+                                "Qwen3.8 suppressed premature EOS inside an open reasoning block"
+                            );
+                        }
+                        if let Some(p) = penalties.as_mut() {
+                            p.observe(next);
+                        }
+                        penalty_previous = Some(next);
+                        reasoning_eos_guard.observe(c, next);
+                        let is_eos = !ignore_eos && (c.eos_ids.contains(&next) || next == c.eos);
+                        out.push(next);
+                        decode_t += step_t0.elapsed();
+                        decode_n += 1;
+                        report_progress(infr_core::GenerationPhase::Decode, prompt_work, decode_n);
+                        if !is_eos {
+                            on_token(next); // stream the token (EOS is not emitted)
+                        }
+                        // `on_token` -> the server's stop-sequence matcher may have latched an abort (a stop
+                        // string completed inside this token's text). One relaxed atomic load per token,
+                        // and not even that when `req` is None.
+                        if is_eos || out.len() >= max_new || crate::sampling::abort_requested(req) {
+                            break;
+                        }
+                        cur.push(next);
+                    }
+                } else if is_decode {
+                    // feeding a queued forced token — its KV write is the whole point of this step
+                    decode_t += step_t0.elapsed();
+                } else {
+                    prompt_t += step_t0.elapsed();
+                    report_progress(
+                        infr_core::GenerationPhase::Prefill,
+                        pos.saturating_add(1).saturating_sub(start),
+                        decode_n,
                     );
                 }
-                if let Some(p) = penalties.as_mut() {
-                    p.observe(next);
+                if ro.is_none() && c.qwen4exp && !crate::sampling::abort_requested(req) {
+                    // Use the committed queue, including forced spans, rather than a predicted token.
+                    if let Some(next_pos) = ple_ticket_carry::next_serial_position(
+                        pos,
+                        end,
+                        prompt.len(),
+                        cur.len(),
+                        out.len(),
+                        max_new,
+                    ) {
+                        let _timeline_ple_submit =
+                            infr_core::timeline::span("decode_next_ple_submit");
+                        next_ple_ticket = Some(ple_ticket_carry::Ticket::new(
+                            next_pos,
+                            submit_ple_token(
+                                ple_worker.as_deref(),
+                                &cur,
+                                next_pos,
+                                c.ple_ngram_size,
+                            ),
+                            drain_ple_ticket,
+                        ));
+                    }
                 }
-                reasoning_eos_guard.observe(c, next);
-                let is_eos = !ignore_eos && (c.eos_ids.contains(&next) || next == c.eos);
-                out.push(next);
-                decode_t += step_t0.elapsed();
-                decode_n += 1;
-                report_progress(infr_core::GenerationPhase::Decode, prompt_work, decode_n);
-                if !is_eos {
-                    on_token(next); // stream the token (EOS is not emitted)
-                }
-                // `on_token` -> the server's stop-sequence matcher may have latched an abort (a stop
-                // string completed inside this token's text). One relaxed atomic load per token,
-                // and not even that when `req` is None.
-                if is_eos || out.len() >= max_new || crate::sampling::abort_requested(req) {
-                    break;
-                }
-                cur.push(next);
+                pos += 1;
             }
-        } else if is_decode {
-            // feeding a queued forced token — its KV write is the whole point of this step
-            decode_t += step_t0.elapsed();
-        } else {
-            prompt_t += step_t0.elapsed();
-            report_progress(
-                infr_core::GenerationPhase::Prefill,
-                pos.saturating_add(1).saturating_sub(start),
-                decode_n,
-            );
-        }
-        pos += 1;
-    }
+            Ok(())
+        },
+    )?;
     // TEARDOWN IS GPU WORK TOO. The record-once replay plan owns a Vulkan command buffer, and
     // dropping it runs `RecordedCmd::drop` -> `vkQueueWaitIdle` + `vkFreeCommandBuffers`. Left to
     // fall out of scope at the end of this function it would do that OUTSIDE the baton — and N
@@ -11620,12 +13826,1308 @@ fn generate_dense_backend_inner(
 
 #[cfg(test)]
 mod tests {
+    mod service_staged_forward {
+        use super::super::*;
+        use infr_core::backend::Capabilities;
+        use infr_core::error::{backend, Result};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        struct TestPlan(usize);
+
+        impl Plan for TestPlan {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        struct TraceBackend {
+            events: Mutex<Vec<&'static str>>,
+            in_staged: AtomicBool,
+            paged: bool,
+            dense: bool,
+            fail_execute: Option<usize>,
+        }
+
+        impl Backend for TraceBackend {
+            fn name(&self) -> &str {
+                "service-test"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            fn alloc(&self, _: usize, _: BufferUsage) -> Result<Box<dyn Buffer>> {
+                panic!("forward dispatch must use already allocated buffers")
+            }
+            fn upload(&self, _: &dyn Buffer, _: &[u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn download(&self, _: &dyn Buffer, _: &mut [u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn compile(&self, _: &Graph) -> Result<Box<dyn Plan>> {
+                unreachable!()
+            }
+            fn execute(&self, plan: &dyn Plan, _: &Bindings) -> Result<()> {
+                let index = plan.as_any().downcast_ref::<TestPlan>().unwrap().0;
+                assert!(
+                    index < 2,
+                    "lookahead must never execute a future stage before ACK"
+                );
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(if index == 0 { "L0" } else { "tail" });
+                if self.fail_execute == Some(index) {
+                    return Err(backend("stage partially submitted"));
+                }
+                Ok(())
+            }
+            fn execute_with_lookahead(
+                &self,
+                plan: &dyn Plan,
+                bindings: &Bindings,
+                next: Option<(&dyn Plan, &Bindings, &[usize])>,
+            ) -> Result<()> {
+                if let Some((plan, _, positions)) = next {
+                    assert_eq!(plan.as_any().downcast_ref::<TestPlan>().unwrap().0, 2);
+                    assert_eq!(positions, &[150_001]);
+                    self.events.lock().unwrap().push("lookahead");
+                }
+                self.execute(plan, bindings)
+            }
+            fn execute_staged(
+                &self,
+                stages: &[ExecutionStage<'_>],
+                ready: &mut dyn FnMut(usize) -> Result<()>,
+                next: Option<(&dyn Plan, &Bindings, &[usize])>,
+            ) -> Result<()> {
+                assert_eq!(stages.len(), 2);
+                assert!(!self.in_staged.swap(true, Ordering::AcqRel));
+                self.events.lock().unwrap().push("staged");
+                let result = (|| {
+                    ready(0)?;
+                    self.execute(stages[0].plan, stages[0].bindings)?;
+                    ready(1)?;
+                    self.execute_with_lookahead(stages[1].plan, stages[1].bindings, next)
+                })();
+                self.in_staged.store(false, Ordering::Release);
+                self.events.lock().unwrap().push("end_staged");
+                result
+            }
+            fn execute_staged_lookahead(
+                &self,
+                stages: &[ExecutionStage<'_>],
+                ready: &mut dyn FnMut(usize) -> Result<()>,
+                next: Option<ExecutionLookahead<'_>>,
+            ) -> Result<()> {
+                assert_eq!(stages.len(), 2);
+                let next = next.expect("runner must retain the complete future bundle");
+                assert_eq!(next.stages.len(), 2);
+                assert!(next.positions == [150_001] || next.positions == [150_001, 170_003]);
+                for (index, stage) in next.stages.iter().enumerate() {
+                    assert_eq!(
+                        stage.plan.as_any().downcast_ref::<TestPlan>().unwrap().0,
+                        index + 2
+                    );
+                }
+                let head = next.stages[0].bindings;
+                let tail = next.stages[1].bindings;
+                assert_eq!(
+                    head.get(TensorId(0)).unwrap().len_bytes(),
+                    next.positions.len() * 4
+                ); // ids
+                assert_eq!(
+                    head.get(TensorId(1)).unwrap().len_bytes(),
+                    next.positions.len() * 4
+                );
+                assert_eq!(
+                    tail.get(TensorId(1)).unwrap().len_bytes(),
+                    next.positions.len() * 4
+                );
+                let head_rows = head.get_rows(TensorId(2)).unwrap();
+                let tail_rows = tail.get_rows(TensorId(2)).unwrap();
+                assert_eq!(head_rows.len(), next.positions.len());
+                assert_eq!(tail_rows.len(), head_rows.len());
+                for (&head, &tail) in head_rows.iter().zip(tail_rows) {
+                    assert!(std::ptr::eq(head, tail));
+                }
+                if head_rows.len() == 2 {
+                    assert!(!std::ptr::eq(head_rows[0], head_rows[1]));
+                }
+                for (id, bytes) in [(3, 16), (4, 32), (5, 8), (6, 4), (7, 8)] {
+                    assert_eq!(tail.get(TensorId(id)).unwrap().len_bytes(), bytes);
+                }
+                assert!(!self.in_staged.swap(true, Ordering::AcqRel));
+                self.events.lock().unwrap().push("staged_bundle");
+                let result = (|| {
+                    ready(0)?;
+                    self.execute(stages[0].plan, stages[0].bindings)?;
+                    ready(1)?;
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .extend(["prepare_next_L0", "prepare_next_tail"]);
+                    self.execute(stages[1].plan, stages[1].bindings)
+                })();
+                self.in_staged.store(false, Ordering::Release);
+                self.events.lock().unwrap().push("end_staged");
+                result
+            }
+            fn moe_paged(&self) -> bool {
+                self.paged
+            }
+            fn dense_paged(&self) -> bool {
+                self.dense
+            }
+            fn sync(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        fn forward(
+            has_ple: bool,
+            mtp: bool,
+            paged: bool,
+            dense: bool,
+            split: bool,
+            fail_ready: bool,
+            fail_execute: Option<usize>,
+        ) -> (bool, Vec<&'static str>) {
+            let be = TraceBackend {
+                events: Mutex::new(Vec::new()),
+                in_staged: AtomicBool::new(false),
+                paged,
+                dense,
+                fail_execute,
+            };
+            let plans = [TestPlan(0), TestPlan(1), TestPlan(2)];
+            let bindings = Bindings::new();
+            let caller = std::thread::current().id();
+            let staged = has_ple && !mtp && paged && !dense && split;
+            let result = execute_parallel_token_forward(
+                &be,
+                has_ple,
+                mtp,
+                split.then(|| ExecutionStage::new(&plans[0], &bindings)),
+                ExecutionStage::new(&plans[1], &bindings),
+                &mut |index| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    assert_eq!(be.in_staged.load(Ordering::Acquire), staged);
+                    let ple_input = !split || index == 1;
+                    be.events.lock().unwrap().push(if ple_input {
+                        "PLE_upload"
+                    } else {
+                        "ready_L0"
+                    });
+                    if ple_input && fail_ready {
+                        return Err(backend("PLE input failed"));
+                    }
+                    Ok(())
+                },
+                Some((&plans[2], &bindings, &[150_001])),
+                None,
+            );
+            assert!(!be.in_staged.load(Ordering::Acquire));
+            (result.is_ok(), be.events.into_inner().unwrap())
+        }
+
+        #[test]
+        fn serial_split_gate_preserves_resident_dense_paged_and_mtp_execution() {
+            for (paged, dense, mtp, staged) in [
+                (false, false, false, false), // All weights fit, including CPU/Metal defaults.
+                (true, true, false, false),
+                (true, false, true, false),
+                (true, false, false, true),
+            ] {
+                let be = TraceBackend {
+                    events: Mutex::new(Vec::new()),
+                    in_staged: AtomicBool::new(false),
+                    paged,
+                    dense,
+                    fail_execute: None,
+                };
+                let plans = [TestPlan(0), TestPlan(1)];
+                let bindings = Bindings::new();
+                execute_decode_stages(
+                    &be,
+                    paged_decode_stages_enabled(&be, mtp),
+                    Some(ExecutionStage::new(&plans[0], &bindings)),
+                    ExecutionStage::new(&plans[1], &bindings),
+                    &mut |index| {
+                        assert_eq!(be.in_staged.load(Ordering::Acquire), staged);
+                        be.events.lock().unwrap().push(if index == 0 {
+                            "ready_L0"
+                        } else {
+                            "PLE_upload"
+                        });
+                        Ok(())
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+                let expected = if staged {
+                    vec![
+                        "staged",
+                        "ready_L0",
+                        "L0",
+                        "PLE_upload",
+                        "tail",
+                        "end_staged",
+                    ]
+                } else {
+                    vec!["ready_L0", "L0", "PLE_upload", "tail"]
+                };
+                assert_eq!(be.events.into_inner().unwrap(), expected);
+            }
+        }
+
+        #[test]
+        fn service_ple_split_uses_staged_api_and_keeps_upload_inside_forward() {
+            let (ok, events) = forward(true, false, true, false, true, false, None);
+            assert!(ok);
+            assert_eq!(
+                events,
+                [
+                    "staged",
+                    "ready_L0",
+                    "L0",
+                    "PLE_upload",
+                    "lookahead",
+                    "tail",
+                    "end_staged"
+                ]
+            );
+        }
+
+        #[test]
+        fn service_full_graph_mtp_and_compatible_splits_keep_existing_boundaries() {
+            for (has_ple, mtp, paged, dense, split) in [
+                (true, false, true, false, false), // Existing full-graph policy already selected.
+                (true, true, true, false, true), // Configured MTP or hidden-state synchronization.
+                (false, false, true, false, true),
+                (true, false, false, false, true),
+                (true, false, true, true, true),
+            ] {
+                let (ok, events) = forward(has_ple, mtp, paged, dense, split, false, None);
+                assert!(ok);
+                let expected = if split {
+                    vec!["ready_L0", "L0", "PLE_upload", "lookahead", "tail"]
+                } else {
+                    vec!["PLE_upload", "lookahead", "tail"]
+                };
+                assert_eq!(events, expected);
+            }
+        }
+
+        #[test]
+        fn service_staged_failures_never_replay_l0_or_fall_back() {
+            for (fail_ready, fail_execute, expected) in [
+                (
+                    true,
+                    None,
+                    vec!["staged", "ready_L0", "L0", "PLE_upload", "end_staged"],
+                ),
+                (
+                    false,
+                    Some(0),
+                    vec!["staged", "ready_L0", "L0", "end_staged"],
+                ),
+                (
+                    false,
+                    Some(1),
+                    vec![
+                        "staged",
+                        "ready_L0",
+                        "L0",
+                        "PLE_upload",
+                        "lookahead",
+                        "tail",
+                        "end_staged",
+                    ],
+                ),
+            ] {
+                let (ok, events) =
+                    forward(true, false, true, false, true, fail_ready, fail_execute);
+                assert!(!ok);
+                assert_eq!(events, expected);
+            }
+        }
+
+        struct TestBuffer(usize);
+        impl Buffer for TestBuffer {
+            fn len_bytes(&self) -> usize {
+                self.0
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        fn future_bindings<'a>(
+            buffers: &'a [TestBuffer; 9],
+            rows: usize,
+        ) -> (Bindings<'a>, Bindings<'a>) {
+            let mut head = Bindings::new();
+            head.bind(TensorId(0), &buffers[0])
+                .bind(TensorId(1), &buffers[1]);
+            let row_bindings = [&buffers[2] as &dyn Buffer, &buffers[8] as &dyn Buffer];
+            head.bind_rows(TensorId(2), row_bindings[..rows].to_vec());
+            let mut tail = Bindings::new();
+            tail.bind(TensorId(1), &buffers[1]);
+            tail.bind_rows(TensorId(2), row_bindings[..rows].to_vec());
+            // PLE, widened residual, logits, sampling uniform, and penalty control.
+            for id in 3..8 {
+                tail.bind(TensorId(id as u32), &buffers[id]);
+            }
+            (head, tail)
+        }
+
+        #[test]
+        fn ordinary_split_bundle_preserves_ple_order_and_supplies_both_future_bindings() {
+            let be = TraceBackend {
+                events: Mutex::new(vec![]),
+                in_staged: AtomicBool::new(false),
+                paged: true,
+                dense: false,
+                fail_execute: None,
+            };
+            let plans = [TestPlan(0), TestPlan(1), TestPlan(2), TestPlan(3)];
+            let current = Bindings::new();
+            for serial in [false, true] {
+                let rows = if serial { 1 } else { 2 };
+                let buffers = [
+                    TestBuffer(rows * 4),
+                    TestBuffer(rows * 4),
+                    TestBuffer(64),
+                    TestBuffer(16),
+                    TestBuffer(32),
+                    TestBuffer(8),
+                    TestBuffer(4),
+                    TestBuffer(8),
+                    TestBuffer(64),
+                ];
+                let (head, tail) = future_bindings(&buffers, rows);
+                let future = [
+                    ExecutionStage::new(&plans[2], &head),
+                    ExecutionStage::new(&plans[3], &tail),
+                ];
+                be.events.lock().unwrap().clear();
+                let mut ready = |index| {
+                    assert!(be.in_staged.load(Ordering::Acquire));
+                    be.events.lock().unwrap().push(if index == 0 {
+                        "ready_L0"
+                    } else {
+                        "PLE_upload"
+                    });
+                    Ok(())
+                };
+                let next = Some((&plans[2] as &dyn Plan, &head, &[150_001usize][..]));
+                let positions = [150_001, 170_003];
+                let bundle = Some(ExecutionLookahead::new(&future, &positions[..rows]));
+                if serial {
+                    execute_decode_stages(
+                        &be,
+                        true,
+                        Some(ExecutionStage::new(&plans[0], &current)),
+                        ExecutionStage::new(&plans[1], &current),
+                        &mut ready,
+                        next,
+                        bundle,
+                    )
+                    .unwrap();
+                } else {
+                    execute_parallel_token_forward(
+                        &be,
+                        true,
+                        false,
+                        Some(ExecutionStage::new(&plans[0], &current)),
+                        ExecutionStage::new(&plans[1], &current),
+                        &mut ready,
+                        next,
+                        bundle,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    *be.events.lock().unwrap(),
+                    [
+                        "staged_bundle",
+                        "ready_L0",
+                        "L0",
+                        "PLE_upload",
+                        "prepare_next_L0",
+                        "prepare_next_tail",
+                        "tail",
+                        "end_staged"
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn bundle_lookahead_keeps_no_split_mtp_and_stage_count_fallback_legacy() {
+            for (split, mtp, future_count) in [
+                (false, false, 2),
+                (true, true, 2),
+                (true, false, 1),
+                (true, false, 0),
+            ] {
+                let be = TraceBackend {
+                    events: Mutex::new(vec![]),
+                    in_staged: AtomicBool::new(false),
+                    paged: true,
+                    dense: false,
+                    fail_execute: None,
+                };
+                let plans = [TestPlan(0), TestPlan(1), TestPlan(2), TestPlan(3)];
+                let bindings = Bindings::new();
+                let future = [
+                    ExecutionStage::new(&plans[2], &bindings),
+                    ExecutionStage::new(&plans[3], &bindings),
+                ];
+                execute_parallel_token_forward(
+                    &be,
+                    true,
+                    mtp,
+                    split.then(|| ExecutionStage::new(&plans[0], &bindings)),
+                    ExecutionStage::new(&plans[1], &bindings),
+                    &mut |index| {
+                        be.events.lock().unwrap().push(if split && index == 0 {
+                            "ready_L0"
+                        } else {
+                            "PLE_upload"
+                        });
+                        Ok(())
+                    },
+                    Some((&plans[2], &bindings, &[150_001])),
+                    Some(ExecutionLookahead::new(&future[..future_count], &[150_001])),
+                )
+                .unwrap();
+                let events = be.events.into_inner().unwrap();
+                assert!(!events.contains(&"staged_bundle"));
+                assert_eq!(
+                    events.iter().filter(|&&event| event == "lookahead").count(),
+                    1
+                );
+                assert_eq!(events.iter().filter(|&&event| event == "tail").count(), 1);
+                assert_eq!(
+                    events.iter().filter(|&&event| event == "L0").count(),
+                    usize::from(split)
+                );
+            }
+        }
+
+        #[test]
+        fn bundle_lookahead_eos_abort_and_errors_drop_both_future_plans() {
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::Arc;
+            struct OwnedPlan(TestPlan, Arc<AtomicUsize>);
+            impl Plan for OwnedPlan {
+                fn as_any(&self) -> &dyn std::any::Any {
+                    &self.0
+                }
+            }
+            impl Drop for OwnedPlan {
+                fn drop(&mut self) {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            for case in 0..5 {
+                let released = Arc::new(AtomicUsize::new(0));
+                let request = crate::sampling::RequestCtx::new(Default::default());
+                let be = TraceBackend {
+                    events: Mutex::new(vec![]),
+                    in_staged: AtomicBool::new(false),
+                    paged: true,
+                    dense: false,
+                    fail_execute: match case {
+                        3 => Some(0),
+                        4 => Some(1),
+                        _ => None,
+                    },
+                };
+                {
+                    let candidate = GatedDecodeCandidate {
+                        candidate: Some((
+                            OwnedPlan(TestPlan(2), released.clone()),
+                            OwnedPlan(TestPlan(3), released.clone()),
+                        )),
+                        request: Some(&request),
+                    };
+                    let (head_plan, tail_plan) = candidate.candidate.as_ref().unwrap();
+                    let current_plans = [TestPlan(0), TestPlan(1)];
+                    let current = Bindings::new();
+                    let buffers = [
+                        TestBuffer(8),
+                        TestBuffer(8),
+                        TestBuffer(64),
+                        TestBuffer(16),
+                        TestBuffer(32),
+                        TestBuffer(8),
+                        TestBuffer(4),
+                        TestBuffer(8),
+                        TestBuffer(64),
+                    ];
+                    let (head, tail) = future_bindings(&buffers, 2);
+                    let future = [
+                        ExecutionStage::new(head_plan, &head),
+                        ExecutionStage::new(tail_plan, &tail),
+                    ];
+                    let result = execute_decode_stages(
+                        &be,
+                        true,
+                        Some(ExecutionStage::new(&current_plans[0], &current)),
+                        ExecutionStage::new(&current_plans[1], &current),
+                        &mut |index| {
+                            be.events.lock().unwrap().push(if index == 0 {
+                                "ready_L0"
+                            } else {
+                                "PLE_upload"
+                            });
+                            if case == 2 && index == 1 {
+                                return Err(backend("PLE callback failed"));
+                            }
+                            Ok(())
+                        },
+                        Some((head_plan, &head, &[150_001])),
+                        Some(ExecutionLookahead::new(&future, &[150_001, 170_003])),
+                    );
+                    assert_eq!(result.is_err(), case >= 2);
+                    if case == 1 {
+                        request.abort();
+                    }
+                    if case < 2 {
+                        assert!(parallel_decode_should_stop(Some(&request), case == 0, None));
+                    }
+                    assert_eq!(released.load(Ordering::SeqCst), 0);
+                    assert!(candidate.candidate.is_some());
+                    assert!(!be.in_staged.load(Ordering::Acquire));
+                }
+                assert_eq!(released.load(Ordering::SeqCst), 2);
+                let events = be.events.into_inner().unwrap();
+                assert_eq!(events.iter().filter(|&&event| event == "L0").count(), 1);
+                assert_eq!(
+                    events.iter().filter(|&&event| event == "tail").count(),
+                    usize::from(case != 2 && case != 3)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_verify_hidden_rows_move_readback_without_changing_shape_or_bits() {
+        let bits = [0, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 1, 0x7fc0_1234];
+        for rows in 2..=4 {
+            for width in [7, 10_240] {
+                let len = rows * width;
+                let mut hidden = Vec::with_capacity(len + 7);
+                hidden.extend((0..len).map(|i| f32::from_bits(bits[i % bits.len()])));
+                let address = hidden.as_ptr();
+                let capacity = hidden.capacity();
+                let result = super::take_verify_hidden_rows(&mut hidden, 0..len);
+                assert_eq!(result.len(), len);
+                assert_eq!(result.as_ptr(), address);
+                assert_eq!(result.capacity(), capacity);
+                assert!(hidden.is_empty());
+                assert_eq!(hidden.capacity(), 0);
+                for (i, value) in result.iter().enumerate() {
+                    assert_eq!(value.to_bits(), bits[i % bits.len()]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_verify_hidden_lanes_keep_original_readback_and_row_order() {
+        for lanes in 2..=4 {
+            for rows in 2..=4 {
+                for width in [7, 10_240] {
+                    let lane_len = rows * width;
+                    let len = lanes * lane_len;
+                    let mut hidden = (0..len).map(|i| i as f32 - 0.5).collect::<Vec<_>>();
+                    let address = hidden.as_ptr();
+                    let capacity = hidden.capacity();
+                    for lane in 0..lanes {
+                        let start = lane * lane_len;
+                        let result =
+                            super::take_verify_hidden_rows(&mut hidden, start..start + lane_len);
+                        assert_eq!(result.len(), lane_len);
+                        assert_eq!(hidden.len(), len);
+                        assert_eq!(hidden.as_ptr(), address);
+                        assert_eq!(hidden.capacity(), capacity);
+                        assert_eq!(result, hidden[start..start + lane_len]);
+                        for (row, value) in result.iter().enumerate() {
+                            assert_eq!(value.to_bits(), ((start + row) as f32 - 0.5).to_bits());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(super::take_verify_hidden_rows(&mut Vec::new(), 0..0).is_empty());
+    }
+
+    #[test]
+    fn target_verify_suffix_width_is_uniform_and_bounded() {
+        assert!(super::parallel_verify_rows([]).is_err());
+        for width in 0..=6 {
+            for lanes in 1..=4 {
+                let result = super::parallel_verify_rows(vec![width; lanes]);
+                assert_eq!(result.is_ok(), (2..=4).contains(&width));
+                if let Ok(actual) = result {
+                    assert_eq!(actual, width);
+                }
+            }
+        }
+        for first in 2..=4 {
+            for second in 0..=6 {
+                assert_eq!(
+                    super::parallel_verify_rows([first, second]).is_ok(),
+                    first == second
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resident_full_graph_follows_host_interlocks_and_journal_capacity() {
+        let flashnext = crate::Config {
+            qwen4exp: true,
+            ple_layers: (0..48).map(|layer| layer == 1).collect(),
+            n_layer: 48,
+            n_embd: 2560,
+            hc_mult: 4,
+            moe: Some(crate::MoeConfig {
+                n_expert: 512,
+                n_used: 10,
+                n_ff_exp: 640,
+                scale: 1.,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+            }),
+            ..Default::default()
+        };
+        let mut ec = crate::EngineConfig::default();
+        ec.kernels.vulkan.decode_gpu_resident = true;
+        ec.kernels.vulkan.decode_gpu_resident_full_graph = Some(true);
+        ec.paging.expert_prefetch = false;
+        let eligible = |c: &crate::Config, ec: &crate::EngineConfig| {
+            super::resident_full_graph_decode(c, ec, "vulkan", 1, 0, false, false, 150_000)
+        };
+        assert!(eligible(&flashnext, &ec));
+        for lanes in 0..=infr_core::backend::MAX_DECODE_ROWS + 1 {
+            for sample_from in 0..=lanes {
+                for capture in [false, true] {
+                    for multimodal in [false, true] {
+                        assert_eq!(
+                            super::resident_full_graph_decode(
+                                &flashnext,
+                                &ec,
+                                "vulkan",
+                                lanes,
+                                sample_from,
+                                capture,
+                                multimodal,
+                                150_000
+                            ),
+                            (1..=infr_vulkan::GPU_RESIDENT_MAX_ROWS).contains(&lanes)
+                                && sample_from == 0
+                                && !capture
+                                && !multimodal
+                        );
+                    }
+                }
+            }
+        }
+        for backend in ["cpu", "metal"] {
+            assert!(!super::resident_full_graph_decode(
+                &flashnext, &ec, backend, 1, 0, false, false, 150_000
+            ));
+        }
+        for mode in 0..5 {
+            let mut excluded = ec.clone();
+            match mode {
+                0 => excluded.kernels.vulkan.decode_gpu_resident_full_graph = Some(false),
+                1 => excluded.kernels.vulkan.decode_gpu_resident = false,
+                2 => excluded.spec.mtp = true,
+                3 => excluded.paging.expert_prefetch = true,
+                _ => excluded.kernels.vulkan.cpu_miss_threads = 1,
+            }
+            assert!(!eligible(&flashnext, &excluded));
+        }
+        for shape in 0..6 {
+            let mut excluded = flashnext.clone();
+            match shape {
+                0 => excluded.n_layer = 1,
+                1 => excluded.n_embd = 1280,
+                2 => excluded.hc_mult = 2,
+                3 => excluded.moe.as_mut().unwrap().n_expert = 256,
+                4 => excluded.moe.as_mut().unwrap().n_used = 8,
+                _ => excluded.moe.as_mut().unwrap().n_ff_exp = 512,
+            }
+            assert_eq!(eligible(&excluded, &ec), shape != 0);
+        }
+        let mut automatic = ec.clone();
+        automatic.kernels.vulkan.decode_gpu_resident_full_graph = None;
+        for (context, full_graph) in [(96 * 1024, true), (96 * 1024 + 1, false)] {
+            assert_eq!(
+                super::resident_full_graph_decode(
+                    &flashnext, &automatic, "vulkan", 1, 0, false, false, context
+                ),
+                full_graph
+            );
+        }
+        assert!(super::resident_full_graph_decode(
+            &flashnext, &automatic, "vulkan", 1, 0, false, false, 30_000
+        ));
+        assert!(!super::resident_full_graph_decode(
+            &flashnext, &automatic, "vulkan", 1, 0, false, false, 150_000
+        ));
+
+        let mut qwen4 = flashnext.clone();
+        qwen4.n_layer = 40;
+        qwen4.n_embd = 2048;
+        qwen4.moe.as_mut().unwrap().n_expert = 256;
+        qwen4.moe.as_mut().unwrap().n_used = 8;
+        qwen4.moe.as_mut().unwrap().n_ff_exp = 512;
+        assert_eq!(
+            super::resident_full_graph_model(&qwen4),
+            Some(super::ResidentFullGraphModel::PleInterlock)
+        );
+        for lanes in 1..=infr_vulkan::GPU_RESIDENT_MAX_ROWS {
+            assert!(super::resident_full_graph_decode(
+                &qwen4, &automatic, "vulkan", lanes, 0, false, false, 30_000
+            ));
+        }
+        assert!(!eligible(&qwen4, &automatic));
+        assert!(eligible(&qwen4, &ec)); // An explicit full-graph override still works at depth.
+        qwen4.ple_layers.clear();
+        assert!(eligible(&qwen4, &automatic)); // No host input means no PLE context policy.
+
+        let qwen35 = crate::Config {
+            qwen35: true,
+            n_layer: 40,
+            n_embd: 2048,
+            shexp_ff: 512,
+            moe: Some(crate::MoeConfig {
+                n_expert: 256,
+                n_used: 8,
+                n_ff_exp: 512,
+                scale: 1.,
+                gating: infr_core::graph::MoeGating::Softmax,
+                norm_w: true,
+                weight_before: false,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+            }),
+            ..Default::default()
+        };
+        for context in [30_000, 150_000] {
+            assert!(super::resident_full_graph_decode(
+                &qwen35, &automatic, "vulkan", 1, 0, false, false, context
+            ));
+        }
+        assert_eq!(
+            super::resident_auto_submit_layers(&flashnext, true, 30_000, 1),
+            1
+        );
+        assert_eq!(
+            super::resident_auto_submit_layers(&flashnext, false, 150_000, 1),
+            2
+        );
+        assert_eq!(
+            super::resident_auto_submit_layers(&qwen35, false, 30_000, 1),
+            1
+        );
+        assert_eq!(
+            super::resident_auto_submit_layers(&qwen35, true, 30_000, 1),
+            2
+        );
+        assert_eq!(
+            super::resident_auto_submit_layers(&qwen35, true, 30_000, 2),
+            1
+        );
+
+        let mut generic_moe = qwen35.clone();
+        generic_moe.qwen35 = false;
+        generic_moe.n_embd = 1536;
+        generic_moe.moe.as_mut().unwrap().n_expert = 128;
+        generic_moe.moe.as_mut().unwrap().n_used = 4;
+        generic_moe.moe.as_mut().unwrap().n_ff_exp = 256;
+        generic_moe.shexp_ff = 0;
+        assert!(eligible(&generic_moe, &automatic));
+
+        let mut one_layer = generic_moe;
+        one_layer.n_layer = 1;
+        assert!(!eligible(&one_layer, &automatic));
+
+        let mut dense = flashnext;
+        dense.moe = None;
+        assert!(!eligible(&dense, &automatic));
+    }
+
+    #[test]
+    fn parallel_lm_head_reserves_tiled_padding_before_expert_freeze() {
+        use infr_core::{
+            graph::{Graph, TensorKind},
+            DType, TensorDesc,
+        };
+        let vocab = 248_320;
+        for rows in 1..=infr_core::backend::MAX_DECODE_ROWS {
+            for independent in [false, true] {
+                let mut graph = Graph::new();
+                let output = graph.output(TensorDesc::new(vec![rows * vocab], DType::F32));
+                let target =
+                    super::parallel_lm_head_target(&mut graph, output, rows, vocab, independent);
+                if independent && rows > 4 {
+                    assert_ne!(target, output);
+                    assert_eq!(graph.tensors[target.0 as usize].kind, TensorKind::Internal);
+                    assert_eq!(graph.desc(target).shape, vec![rows, vocab]);
+                    let padded_bytes = rows.div_ceil(64) * 64 * vocab * 4;
+                    assert_eq!(padded_bytes, 63_569_920);
+                } else {
+                    assert_eq!(target, output);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lm_head_projects_sampling_suffix_for_every_batch_shape() {
+        use infr_core::backend::{Backend, Bindings, BufferUsage};
+        use infr_core::graph::{Graph, Op};
+        use infr_core::tensor::TensorDesc;
+
+        let backend = infr_cpu::CpuBackend::new();
+        let dim = 3;
+        for batch in 1..=8 {
+            for rows in 1..=batch {
+                let mut graph = Graph::new();
+                let hidden = graph.input(TensorDesc::new(vec![batch * dim], DType::F32));
+                let input = super::lm_head_sampling_input(&mut graph, hidden, batch, rows, dim);
+                assert_eq!(graph.ops.len(), usize::from(rows < batch));
+                let weight = graph.weight(TensorDesc::new(vec![dim * dim], DType::F32));
+                let out = graph.output(TensorDesc::new(vec![rows * dim], DType::F32));
+                graph.push(Op::Linear {
+                    x: input,
+                    weight,
+                    dst: out,
+                    m: rows as u32,
+                    in_f: dim as u32,
+                    out_f: dim as u32,
+                    w_off: 0,
+                });
+                let values: Vec<f32> = (0..batch * dim).map(|i| i as f32 + 1.0).collect();
+                let identity = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                let hb = backend
+                    .alloc(values.len() * 4, BufferUsage::Activations)
+                    .unwrap();
+                let wb = backend
+                    .alloc(identity.len() * 4, BufferUsage::Weights)
+                    .unwrap();
+                let ob = backend
+                    .alloc(rows * dim * 4, BufferUsage::Readback)
+                    .unwrap();
+                backend
+                    .upload(hb.as_ref(), bytemuck::cast_slice(&values))
+                    .unwrap();
+                backend
+                    .upload(wb.as_ref(), bytemuck::cast_slice(&identity))
+                    .unwrap();
+                let mut bindings = Bindings::new();
+                bindings.bind(hidden, hb.as_ref());
+                bindings.bind(weight, wb.as_ref());
+                bindings.bind(out, ob.as_ref());
+                let plan = backend.compile(&graph).unwrap();
+                backend.execute(plan.as_ref(), &bindings).unwrap();
+                let mut actual = vec![0.0f32; rows * dim];
+                backend
+                    .download(ob.as_ref(), bytemuck::cast_slice_mut(&mut actual))
+                    .unwrap();
+                assert_eq!(
+                    actual,
+                    values[(batch - rows) * dim..],
+                    "batch={batch}, logits_rows={rows}"
+                );
+            }
+        }
+    }
+
     use super::{
-        allocate_parallel_prefill_rows, dense_request_exceeds_capacity, full_mrope_positions,
-        mrope_rows_are_plain_rope, mrope_token_position, parallel_prefill_group,
-        parallel_prefill_progress, recurrent_extension_start, resident_after_gen,
-        sampling_suffix_start, validate_token_ids,
+        allocate_parallel_prefill_rows, command_ahead_cohort_ready, dense_request_exceeds_capacity,
+        full_mrope_positions, mrope_rows_are_plain_rope, mrope_token_position,
+        parallel_decode_should_stop, parallel_prefill_group, parallel_prefill_progress,
+        prefill_chunk_end, qsa_prepare_pair_supported, recurrent_extension_start,
+        resident_after_gen, sampling_suffix_start, validate_token_ids,
     };
+    use infr_core::DType;
+
+    #[test]
+    fn command_ahead_requires_an_entire_bounded_decode_ready_cohort() {
+        assert!(command_ahead_cohort_ready(&[3, 37], &[4, 38]));
+        assert!(command_ahead_cohort_ready(&[8, 42], &[4, 38]));
+        assert!(!command_ahead_cohort_ready(&[3, 36], &[4, 38]));
+        assert!(!command_ahead_cohort_ready(&[2, 37], &[4, 38]));
+        assert!(!command_ahead_cohort_ready(&[], &[]));
+        assert!(!command_ahead_cohort_ready(&[3, 37], &[4]));
+        assert!(!command_ahead_cohort_ready(&[u32::MAX as usize], &[4]));
+        let rows = infr_core::backend::MAX_DECODE_ROWS;
+        assert!(command_ahead_cohort_ready(&vec![3; rows], &vec![4; rows]));
+        assert!(!command_ahead_cohort_ready(
+            &vec![3; rows + 1],
+            &vec![4; rows + 1]
+        ));
+    }
+
+    #[test]
+    fn parallel_abort_poll_discards_unconsumed_candidate_even_when_lane_acks_continue() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Prepared<'a>(&'a AtomicUsize);
+        impl Drop for Prepared<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for abort_before_step in [false, true] {
+            let request = crate::sampling::RequestCtx::with_gate(
+                Default::default(),
+                Arc::new(crate::sampling::StepGate::new()),
+            );
+            let dropped = AtomicUsize::new(0);
+            let mut forwards = 0;
+            let mut callbacks = 0;
+            {
+                let ready = super::GatedDecodeCandidate {
+                    candidate: Some(Prepared(&dropped)),
+                    request: Some(&request),
+                };
+                if abort_before_step {
+                    request.abort();
+                }
+                'candidate: {
+                    if parallel_decode_should_stop(Some(&request), false, None) {
+                        break 'candidate;
+                    }
+                    let _gate = request.gate_pass();
+                    if parallel_decode_should_stop(Some(&request), false, None) {
+                        break 'candidate;
+                    }
+                    forwards += 1;
+                    // Both lane callbacks ACK, but a stop-sequence latch still cancels the cohort.
+                    for _lane in 0..2 {
+                        callbacks += 1;
+                        request.abort();
+                    }
+                    if parallel_decode_should_stop(Some(&request), false, None) {
+                        break 'candidate;
+                    }
+                    panic!("latched abort must prevent consuming the next prepared candidate");
+                }
+                assert!(ready.candidate.is_some());
+                assert_eq!(dropped.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(forwards, usize::from(!abort_before_step));
+            assert_eq!(callbacks, 2 * forwards);
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        }
+        let external = Arc::new(AtomicBool::new(false));
+        let request = crate::sampling::RequestCtx::new(Default::default())
+            .with_external_abort(external.clone());
+        assert!(!parallel_decode_should_stop(Some(&request), false, None));
+        // Models cancellation arriving between the pre-gate and post-gate checks.
+        external.store(true, Ordering::Release);
+        assert!(parallel_decode_should_stop(Some(&request), false, None));
+        let other = crate::sampling::RequestCtx::new(Default::default());
+        assert!(!parallel_decode_should_stop(Some(&other), false, None));
+        assert!(parallel_decode_should_stop(Some(&other), true, None));
+        assert!(parallel_decode_should_stop(
+            Some(&other),
+            false,
+            Some(&AtomicBool::new(true))
+        ));
+    }
+
+    #[test]
+    fn delta_ab_pair_dtype_shape_and_capability_contract() {
+        use infr_core::backend::Capabilities;
+        let types = [
+            None,
+            Some(DType::F32),
+            Some(DType::Q8_0),
+            Some(DType::F16),
+            Some(DType::Q4K),
+            Some(DType::Q6K),
+        ];
+        let mut cases = 0;
+        for f32_cap in [false, true] {
+            for q8_cap in [false, true] {
+                let caps = Capabilities {
+                    linear_pair_f32: f32_cap,
+                    linear_pair_q8: q8_cap,
+                    ..Default::default()
+                };
+                for (k, n) in [
+                    (2560, 48),
+                    (32, 48),
+                    (2560, 47),
+                    (2560, 49),
+                    (4096, 48),
+                    (0, 0),
+                ] {
+                    for a in types {
+                        for b in types {
+                            for enabled in [false, true] {
+                                let expected = enabled
+                                    && ((f32_cap
+                                        && a == Some(DType::F32)
+                                        && b == Some(DType::F32))
+                                        || (q8_cap
+                                            && k == 2560
+                                            && n == 48
+                                            && a == Some(DType::Q8_0)
+                                            && b == Some(DType::Q8_0)));
+                                assert_eq!(
+                                    super::fuse_delta_ab_pairs_supported(enabled, &caps, k, n, [(a, b)]),
+                                    expected,
+                                    "enabled={enabled} f32={f32_cap} q8={q8_cap} k={k} n={n} a={a:?} b={b:?}",
+                                );
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 1728);
+    }
+
+    #[test]
+    fn delta_ab_batch_selection_preserves_f32_and_original_q8_multilinear_graph() {
+        use infr_core::backend::Capabilities;
+        let caps = Capabilities {
+            linear_pair_f32: true,
+            linear_pair_q8: true,
+            ..Default::default()
+        };
+        for dtype in [DType::F32, DType::Q8_0] {
+            let pair = (Some(dtype), Some(dtype));
+            assert!(super::fuse_delta_ab_pairs_supported(
+                true,
+                &caps,
+                2560,
+                48,
+                [pair]
+            ));
+            for batch in [0, 1, 2, 3, 4, 8, 16, 128, 2048, 4096] {
+                for fuse in [false, true] {
+                    let expected = fuse && (batch == 1 || dtype == DType::F32);
+                    assert_eq!(super::delta_ab_pair_for_batch(fuse, batch, dtype), expected);
+                }
+            }
+        }
+        for enabled in [false, true] {
+            let mut q8_caps = caps.clone();
+            q8_caps.linear_pair_q8 = enabled;
+            let fuse = super::fuse_delta_ab_pairs_supported(
+                true,
+                &q8_caps,
+                2560,
+                48,
+                [(Some(DType::Q8_0), Some(DType::Q8_0))],
+            );
+            assert_eq!(
+                super::delta_ab_pair_for_batch(fuse, 1, DType::Q8_0),
+                enabled
+            );
+            assert!(!super::delta_ab_pair_for_batch(fuse, 2, DType::Q8_0));
+        }
+    }
+
+    #[test]
+    fn delta_ab_pair_session_policy_rejects_incomplete_or_unsupported_layers() {
+        use infr_core::backend::Capabilities;
+        let caps = Capabilities {
+            linear_pair_f32: true,
+            linear_pair_q8: true,
+            ..Default::default()
+        };
+        let decide = |pairs: &[(Option<DType>, Option<DType>)]| {
+            super::fuse_delta_ab_pairs_supported(true, &caps, 2560, 48, pairs.iter().copied())
+        };
+        let f32_pair = (Some(DType::F32), Some(DType::F32));
+        let q8_pair = (Some(DType::Q8_0), Some(DType::Q8_0));
+        assert!(!decide(&[]));
+        assert!(!decide(&[(None, None), (None, None)]));
+        assert!(decide(&[(None, None), f32_pair, (None, None), q8_pair]));
+        for bad in [
+            (Some(DType::Q8_0), None),
+            (None, Some(DType::F32)),
+            (Some(DType::F32), Some(DType::Q8_0)),
+            (Some(DType::Q4K), Some(DType::Q4K)),
+            (Some(DType::Q6K), Some(DType::Q6K)),
+        ] {
+            assert!(!decide(&[q8_pair, bad]));
+            assert!(!decide(&[bad, f32_pair]));
+        }
+        let q8_only = Capabilities {
+            linear_pair_q8: true,
+            ..Default::default()
+        };
+        assert!(super::fuse_delta_ab_pairs_supported(
+            true,
+            &q8_only,
+            2560,
+            48,
+            [q8_pair]
+        ));
+        assert!(!super::fuse_delta_ab_pairs_supported(
+            true,
+            &q8_only,
+            2560,
+            48,
+            [f32_pair]
+        ));
+        let old_f32 = Capabilities {
+            linear_pair_f32: true,
+            ..Default::default()
+        };
+        assert!(super::fuse_delta_ab_pairs_supported(
+            true,
+            &old_f32,
+            4096,
+            16,
+            [f32_pair]
+        ));
+        assert!(!super::fuse_delta_ab_pairs_supported(
+            true,
+            &old_f32,
+            2560,
+            48,
+            [q8_pair]
+        ));
+        // Removing Q8 advertisement for an A/B run returns the entire session to split Linears.
+        assert!(!super::fuse_delta_ab_pairs_supported(
+            true,
+            &old_f32,
+            2560,
+            48,
+            [f32_pair, q8_pair]
+        ));
+    }
+
+    #[test]
+    fn prefill_planning_does_not_touch_decode_sized_suffixes() {
+        let cfg = crate::Config {
+            moe: Some(crate::MoeConfig {
+                n_expert: 512,
+                n_used: 10,
+                n_ff_exp: 640,
+                scale: 1.0,
+                gating: infr_core::graph::MoeGating::Sigmoid,
+                norm_w: true,
+                weight_before: false,
+                n_expert_groups: 0,
+                n_expert_groups_used: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(!super::prefill_uses_layer_ring(&cfg, 153, 4096));
+        assert!(super::prefill_uses_layer_ring(&cfg, 154, 4096));
+        assert!(!super::prefill_uses_layer_ring(&cfg, 150000, 128));
+        assert!(super::prefill_uses_layer_ring(&cfg, 150000, 256));
+        assert!(!super::prefill_uses_layer_ring(
+            &crate::Config::default(),
+            150000,
+            4096
+        ));
+    }
+
+    #[test]
+    fn prefill_runtime_budget_removes_only_unused_qsa_scores() {
+        let cfg = crate::Config {
+            qwen4exp: true,
+            n_layer: 48,
+            n_head: 24,
+            n_kv: 4,
+            n_embd: 2560,
+            n_ff: 640,
+            head_dim: 256,
+            hc_mult: 4,
+            hc_low_rank: 320,
+            ssm_d_inner: 6144,
+            ssm_n_group: 16,
+            ssm_dt_rank: 48,
+            ssm_d_state: 128,
+            indexer_top_k: 2048,
+            compress_ratios: vec![4; 48],
+            ..Default::default()
+        };
+        let ec = crate::EngineConfig::default();
+        let caps = infr_core::backend::Capabilities::default();
+        for target in [30_000, 32_768, 32_769, 90_000, 150_000, 262_144] {
+            let candidates = super::prefill_runtime_candidates(
+                &cfg,
+                &ec,
+                &caps,
+                262_144,
+                target,
+                false,
+                4096,
+                DType::Q8_0,
+                DType::Q8_0,
+            );
+            assert_eq!(candidates[0].0, 4096);
+            assert!(candidates.iter().all(|&(rows, _)| rows <= 4096));
+            for (rows, reserve) in candidates {
+                let original = crate::seam::runtime_reserve_at(
+                    &cfg,
+                    &caps,
+                    262_144,
+                    false,
+                    rows,
+                    DType::Q8_0,
+                    DType::Q8_0,
+                );
+                let saved = crate::seam::qsa_indexer_scratch_bytes(&cfg, 262_144, rows)
+                    - crate::seam::qsa_indexer_scratch_bytes(&cfg, target, rows);
+                assert_eq!(reserve, original - saved);
+            }
+        }
+        let mut manual = ec.clone();
+        manual.device.ubatch_specified = true;
+        let candidates = super::prefill_runtime_candidates(
+            &cfg,
+            &manual,
+            &caps,
+            262144,
+            30000,
+            false,
+            3072,
+            DType::F16,
+            DType::F16,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, 3072);
+    }
+
+    #[test]
+    fn qsa_prepare_fusion_requires_matching_native_projection_dtypes() {
+        assert!(qsa_prepare_pair_supported(
+            Some(DType::Q4K),
+            Some(DType::Q4K)
+        ));
+        assert!(!qsa_prepare_pair_supported(
+            Some(DType::Q4K),
+            Some(DType::Q6K)
+        ));
+        assert!(!qsa_prepare_pair_supported(None, Some(DType::Q4K)));
+    }
 
     #[test]
     fn generated_mrope_rows_collapse_to_plain_rope() {
@@ -11730,6 +15232,21 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_prefill_chunks_stop_at_turn_checkpoints() {
+        let checkpoints = [Some(789), Some(2405)];
+        assert_eq!(prefill_chunk_end(0, 4063, 2048, &checkpoints), 789);
+        assert_eq!(prefill_chunk_end(789, 4063, 2048, &checkpoints), 2405);
+        assert_eq!(prefill_chunk_end(2405, 4063, 2048, &checkpoints), 4063);
+    }
+
+    #[test]
+    fn frontier_checkpoint_does_not_create_a_tiny_prefill_tail() {
+        let checkpoints = [None, Some(4063)];
+        assert_eq!(prefill_chunk_end(0, 4063, 2048, &checkpoints), 2048);
+        assert_eq!(prefill_chunk_end(2048, 4063, 2048, &checkpoints), 4063);
+    }
+
+    #[test]
     fn parallel_prefill_redistributes_unused_rows() {
         assert_eq!(
             allocate_parallel_prefill_rows(&[10, 2_000], 1_024),
@@ -11769,6 +15286,27 @@ mod tests {
         assert_eq!(sampling_suffix_start(&[10, 20], &[15, 25]).unwrap(), 2);
         assert!(sampling_suffix_start(&[20, 10], &[21, 15]).is_err());
         assert!(sampling_suffix_start(&[10], &[11, 12]).is_err());
+    }
+
+    #[test]
+    fn token_step_prefill_fallback_does_not_sample_before_rejoining() {
+        for start in [1, 30_000, 150_000] {
+            for remaining in [1, 37, 96] {
+                let prompt_end = start + remaining + 1;
+                for step in 0..remaining {
+                    assert_eq!(
+                        sampling_suffix_start(&[start + step], &[prompt_end]).unwrap(),
+                        1
+                    );
+                }
+                // The visual lane stayed untouched; both lanes now sample their Decode frontier.
+                assert_eq!(
+                    sampling_suffix_start(&[start, start + remaining], &[start + 1, prompt_end])
+                        .unwrap(),
+                    0
+                );
+            }
+        }
     }
 
     #[test]
@@ -11865,5 +15403,320 @@ mod tests {
     #[test]
     fn validate_token_ids_rejects_far_out_of_vocab() {
         assert!(validate_token_ids(&[u32::MAX], 100).is_err());
+    }
+}
+
+fn submit_ple_token(
+    worker: Option<&super::ple::PleWorker>,
+    tokens: &[u32],
+    pos: usize,
+    ngram: usize,
+) -> AResult<super::ple::PleTicket> {
+    worker
+        .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?
+        .submit(tokens, pos, ngram)
+}
+
+fn submit_ple_batch(
+    worker: Option<&super::ple::PleWorker>,
+    tokens: &[Vec<u32>],
+    positions: impl Iterator<Item = usize>,
+    ngram: usize,
+) -> AResult<super::ple::PleTicket> {
+    worker
+        .ok_or_else(|| anyhow!("qwen4exp session has no PLE worker"))?
+        .submit_batch(
+            tokens
+                .iter()
+                .zip(positions)
+                .map(|(tokens, position)| (tokens.as_slice(), position)),
+            ngram,
+        )
+}
+
+fn drain_ple_ticket(ticket: super::ple::PleTicket) {
+    let _ = ticket.wait();
+}
+
+mod ple_ticket_carry {
+    use anyhow::{anyhow, Result};
+
+    pub(super) struct Ticket<T> {
+        step: usize,
+        ticket: Option<Result<T>>,
+        drain: fn(T),
+    }
+
+    impl<T> Ticket<T> {
+        pub(super) fn new(step: usize, ticket: Result<T>, drain: fn(T)) -> Self {
+            Self {
+                step,
+                ticket: Some(ticket),
+                drain,
+            }
+        }
+
+        pub(super) fn validate(mut self, step: usize) -> Result<Self> {
+            if self.step != step {
+                return Err(anyhow!(
+                    "PLE ticket position {} does not match {step}",
+                    self.step
+                ));
+            }
+            let ticket = self.ticket.take().expect("PLE ticket consumed once")?;
+            self.ticket = Some(Ok(ticket));
+            Ok(self)
+        }
+
+        pub(super) fn take(mut self) -> T {
+            self.ticket
+                .take()
+                .expect("PLE ticket consumed once")
+                .expect("PLE ticket validated before consumption")
+        }
+    }
+
+    impl<T> Drop for Ticket<T> {
+        fn drop(&mut self) {
+            // The shared worker owns its inputs; wait only for this ticket before releasing it.
+            if let Some(Ok(ticket)) = self.ticket.take() {
+                (self.drain)(ticket);
+            }
+        }
+    }
+
+    pub(super) fn next_serial_position(
+        pos: usize,
+        end: usize,
+        prompt_len: usize,
+        cur_len: usize,
+        generated: usize,
+        max_new: usize,
+    ) -> Option<usize> {
+        let next = pos.checked_add(1)?;
+        (next < end
+            && next < cur_len
+            && (generated < max_new || next < prompt_len.saturating_sub(1)))
+        .then_some(next)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{next_serial_position, Ticket};
+        use std::sync::mpsc;
+
+        #[test]
+        fn serial_carry_uses_actual_forced_queue_and_respects_budgets() {
+            assert_eq!(next_serial_position(3, 9, 4, 4, 1, 4), None);
+            assert_eq!(next_serial_position(3, 9, 4, 7, 3, 4), Some(4));
+            assert_eq!(next_serial_position(5, 9, 4, 7, 3, 4), Some(6));
+            assert_eq!(next_serial_position(6, 9, 4, 7, 3, 4), None);
+            assert_eq!(next_serial_position(3, 9, 4, 7, 4, 4), None);
+            assert_eq!(next_serial_position(7, 8, 4, 9, 1, 4), None);
+            assert_eq!(next_serial_position(0, 9, 4, 4, 0, 0), Some(1));
+            assert_eq!(next_serial_position(1, 9, 4, 4, 0, 0), Some(2));
+            assert_eq!(next_serial_position(2, 9, 4, 4, 0, 0), None);
+            assert_eq!(next_serial_position(usize::MAX, 9, 4, 7, 1, 4), None);
+        }
+
+        #[test]
+        fn unused_submission_error_is_ignored_but_consumed_error_is_returned() {
+            drop(Ticket::new(
+                4,
+                Err::<(), _>(anyhow::anyhow!("unused")),
+                drop,
+            ));
+            assert!(
+                Ticket::new(4, Err::<(), _>(anyhow::anyhow!("needed")), drop)
+                    .validate(4)
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn cancel_error_unwind_and_wrong_position_drain_owned_ticket() {
+            fn drain(ticket: mpsc::Receiver<()>) {
+                ticket.recv().unwrap();
+            }
+            for reason in ["cancel", "error", "unwind", "position"] {
+                std::thread::scope(|scope| {
+                    let (tx, rx) = mpsc::sync_channel(0);
+                    let worker = scope.spawn(move || tx.send(()).unwrap());
+                    let ticket = Ticket::new(4, Ok(rx), drain);
+                    if reason == "unwind" {
+                        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ticket = ticket;
+                            panic!("caller unwind");
+                        }))
+                        .is_err());
+                    } else if reason == "position" {
+                        assert!(ticket.validate(5).is_err());
+                    } else {
+                        drop(ticket);
+                    }
+                    worker.join().unwrap();
+                });
+            }
+        }
+
+        #[test]
+        fn consumed_ticket_is_not_drained_twice() {
+            let ticket = Ticket::new(4, Ok(7), |_| panic!("already consumed"));
+            assert_eq!(ticket.validate(4).unwrap().take(), 7);
+        }
+    }
+}
+
+// Pure decisions shared by the ordinary serial loop and its model-free tests.
+mod serial_decode_preparation {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Shape {
+        pub pos: usize,
+        pub gpu_embed_tok: bool,
+        pub want_h: bool,
+    }
+
+    impl Shape {
+        pub(super) fn next(
+            pos: usize,
+            prompt_len: usize,
+            end: usize,
+            remaining: usize,
+            cur_len: usize,
+            gpu_embed_tok: bool,
+            pending_h: bool,
+        ) -> Option<Self> {
+            let next = pos.checked_add(1)?;
+            let at_frontier = next == cur_len;
+            if next < prompt_len || next >= end || remaining <= usize::from(at_frontier) {
+                return None;
+            }
+            // Predict one new output at the frontier; queued forced tokens keep cur_len fixed.
+            // The main thread checks the real shape after sampling/ACK before using this plan.
+            let predicted_len = cur_len.checked_add(usize::from(at_frontier))?;
+            Some(Self {
+                pos: next,
+                gpu_embed_tok,
+                want_h: pending_h && next.checked_add(1)? == predicted_len,
+            })
+        }
+
+        pub(super) fn select<T>(self, (shape, candidate): (Self, T)) -> Option<T> {
+            (self == shape).then_some(candidate)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Shape;
+
+        #[test]
+        fn next_shape_stays_in_decode_and_within_output_and_context_limits() {
+            assert_eq!(Shape::next(2, 4, 8, 4, 4, true, false), None);
+            assert_eq!(Shape::next(3, 4, 8, 0, 4, true, false), None);
+            assert_eq!(Shape::next(3, 4, 8, 1, 4, true, false), None);
+            assert_eq!(Shape::next(7, 4, 8, 4, 8, true, false), None);
+            assert_eq!(
+                Shape::next(usize::MAX, 4, usize::MAX, 4, 4, true, false),
+                None
+            );
+            assert_eq!(
+                Shape::next(3, 4, 8, 2, 4, true, false),
+                Some(Shape {
+                    pos: 4,
+                    gpu_embed_tok: true,
+                    want_h: false,
+                })
+            );
+        }
+
+        #[test]
+        fn forced_tokens_predict_frontier_without_consuming_another_output() {
+            assert_eq!(
+                Shape::next(3, 4, 9, 1, 6, false, true),
+                Some(Shape {
+                    pos: 4,
+                    gpu_embed_tok: false,
+                    want_h: false,
+                })
+            );
+            let frontier = Shape::next(4, 4, 9, 1, 6, false, true).unwrap();
+            assert_eq!(
+                frontier,
+                Shape {
+                    pos: 5,
+                    gpu_embed_tok: false,
+                    want_h: true
+                }
+            );
+            // A frontier tap is consumed by the current tail, before the next shape is used.
+            assert!(!Shape::next(5, 4, 9, 2, 6, false, false).unwrap().want_h);
+        }
+
+        #[test]
+        fn image_to_text_and_forced_shape_changes_reject_even_candidate_errors() {
+            let predicted = Shape::next(3, 4, 9, 3, 4, true, true).unwrap();
+            let actual = Shape {
+                want_h: false,
+                ..predicted
+            };
+            assert_eq!(
+                actual.select((predicted, Err::<(), _>("unused head tap"))),
+                None
+            );
+            let image = Shape {
+                gpu_embed_tok: false,
+                ..actual
+            };
+            assert_eq!(
+                actual.select((image, Err::<(), _>("unused image shape"))),
+                None
+            );
+            let wrong_pos = Shape {
+                pos: actual.pos + 1,
+                ..actual
+            };
+            assert_eq!(actual.select((wrong_pos, Ok::<_, &str>(()))), None);
+            assert_eq!(
+                actual.select((actual, Err::<(), _>("current shape"))),
+                Some(Err("current shape"))
+            );
+            assert_eq!(actual.select((actual, Ok::<_, &str>(7))), Some(Ok(7)));
+        }
+
+        #[test]
+        fn stop_eos_cancel_and_error_drain_unused_candidates_before_cache_teardown() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            // The stop reason is decided by the current tail, after scheduling. No next input
+            // is fed, and an unused preparation error must not change output or cached KV rows.
+            for reason in ["stop", "eos", "cancel", "error"] {
+                let drained = AtomicBool::new(false);
+                let mut last_written = Some(2);
+                let shape = Shape::next(3, 4, 8, 3, 4, true, false).unwrap();
+                let result = infr_core::step_pipeline::with_step_preparation(
+                    true,
+                    |next| {
+                        drained.store(true, Ordering::SeqCst);
+                        (next, Err::<(), _>("unused candidate"))
+                    },
+                    |pipeline| {
+                        pipeline.schedule(shape.pos, shape).unwrap();
+                        last_written = Some(3);
+                        if reason == "error" {
+                            Err(reason)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(result.is_err(), reason == "error");
+                assert!(drained.load(Ordering::SeqCst));
+                assert_eq!(
+                    super::super::resident_after_gen(&[10, 11, 12, 13, 14], last_written),
+                    vec![10, 11, 12, 13]
+                );
+            }
+        }
     }
 }

@@ -10,10 +10,11 @@ members = [
     "crates/infr-chat",
     "crates/infr-engine",
     "crates/infr-embedding",
+    "crates/infr-audio",
+    "crates/infr-tts",
     "crates/infr-server",
     "crates/infr-llama",
     "crates/infr-cli",
-    "crates/infr-gui",
     "crates/infr-prof",
     "crates/infr-prof-rt",
     "crates/infr-testkit",
@@ -21,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "1.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Headmaster218/MoE4All"
@@ -37,6 +38,8 @@ infr-cpu = { path = "crates/infr-cpu" }
 infr-chat = { path = "crates/infr-chat" }
 infr-engine = { path = "crates/infr-engine" }
 infr-embedding = { path = "crates/infr-embedding" }
+infr-audio = { path = "crates/infr-audio" }
+infr-tts = { path = "crates/infr-tts" }
 infr-server = { path = "crates/infr-server" }
 infr-prof = { path = "crates/infr-prof" }
 infr-prof-rt = { path = "crates/infr-prof-rt" }
@@ -49,7 +52,9 @@ thiserror = "2"
 anyhow = "1"
 half = "2"
 bytemuck = "1"
+smallvec = "1"
 serde = { version = "1", features = ["derive"] }
+regex = "1"
 # preserve_order: chat templates `tojson` the request's tool definitions into the prompt — HF
 # transformers and llama.cpp-minja both keep the author's key order, so infr must too (BTreeMap
 # would alphabetize the JSON the model sees).
@@ -105,8 +110,10 @@ dirs = "5"
 tokenizers = "0.20"
 llguidance = "1"
 toktrie_hf_tokenizers = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
 base64 = "0.22"
+getrandom = "0.3"
+flate2 = "1"
 
 # `cargo test` builds dev (-O0); the CPU interpreter, GGUF dequant, and f16 conversions at -O0 are
 # 10-50x slower, which turns the locally-gated model tests (CI skips them — no GGUFs in its cache)

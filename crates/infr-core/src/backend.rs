@@ -16,6 +16,9 @@ use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::tensor::TensorId;
 
+/// Maximum active rows in one layer-synchronous Decode cohort (not the KV slot pool size).
+pub const MAX_DECODE_ROWS: usize = 8;
+
 /// Bounds-check a [`Backend::copy_buffer`] prefix request: the copied prefix (`bytes`) must fit
 /// inside the source buffer (`src_len`). Returns a `Backend` error rather than letting a downstream
 /// slice/download panic on an oversize `bytes`. Extracted as a pure helper so the check is unit-
@@ -162,6 +165,9 @@ pub struct Capabilities {
     /// Costs an owned copy of both weights at load, so zero-copy mmap backends (CPU) leave this
     /// false and keep the separate-tensor form.
     pub combined_gu: bool,
+    /// The backend lowers [`crate::Op::QsaPrepare`] and can therefore consume the concatenated
+    /// Qwen3.8 indexer query/key projection used by that experimental fusion.
+    pub qsa_prepare: bool,
     /// The backend executes [`crate::Op::EmbedGather`] (dequantize embedding-table rows selected
     /// by a device-side id buffer). When set, the runner uploads TOKEN IDS (4 bytes each) instead
     /// of host-dequantized f32 embedding rows — decode feeds 4B/token, prefill 4B/token instead
@@ -186,11 +192,25 @@ pub struct Capabilities {
     /// instead of the `[vocab]` logits + host argmax/softmax scan). Backends without the kernel
     /// leave this false and the MTP driver keeps the host-logits `top1_softmax` path.
     pub argmax_prob: bool,
-    /// The backend executes [`crate::Op::GatedRmsNorm`] (fused per-head RMSNorm + SiLU gate
-    /// multiply — qwen35's DeltaNet z-gate, one dispatch instead of `QkNorm`→`GatedAct`'s two).
+    /// The backend executes [`crate::Op::GatedRmsNorm`] (fused per-head RMSNorm + SiLU/Sigmoid
+    /// gate multiply, one dispatch instead of `QkNorm`→`GatedAct`'s two).
     /// False = the runner keeps emitting the split pair (identical math, one extra
     /// read-after-write barrier on backends that have one).
     pub gated_rmsnorm: bool,
+    /// The backend executes two same-shape F32 projections from one activation as one dispatch.
+    /// This saves one command and the inter-op scheduling boundary; it does not concatenate or
+    /// duplicate either weight and adds no persistent device allocation.
+    pub linear_pair_f32: bool,
+    /// The backend accepts [`crate::Op::LinearPair`] with two same-shape Q8_0 weights and F32
+    /// activation/outputs for one row. Other row counts keep ordinary two-Linear graph nodes,
+    /// including their multi-row selection; this does not promise fusion for every shape.
+    /// Independent from `linear_pair_f32`, false by default, and advertised only when the
+    /// backend's paired-Q8 implementation and device policy are enabled.
+    pub linear_pair_q8: bool,
+    /// The backend executes Qwen3.8's one-row Q8_0 HC down projection, scaled SiLU, and tiny F32
+    /// inject projection in one dispatch. Multi-row Prefill/Verify and other weight types retain
+    /// the split graph.
+    pub qwen_hc_down_inject: bool,
     /// The backend treats every KV cache buffer as a RING over its allocated row count: `WriteKv`
     /// lands row `pos % cap_rows` and `Attention` reads key/value position `j` at row
     /// `j % cap_rows`, where `cap_rows = declared cache elements / row width`. A full-context
@@ -253,10 +273,10 @@ pub fn integrated_ubatch_rows(cu: u32) -> usize {
 /// Target GPU time for ONE submit, in nanoseconds — the budget the submit splitter aims at.
 ///
 /// The surveyed iGPU kills a submit at ~2.06 s (measured: a job submitted at T is ring-reset at
-/// T+2.06 s, and its fence is force-signaled so the wait even returns "successfully"). 250 ms
-/// leaves an ~8x margin, which absorbs the run-to-run jitter that made the un-split 2.05 s forward
+/// T+2.06 s, and its fence is force-signaled so the wait even returns "successfully"). 150 ms
+/// leaves a ~13x margin, which absorbs the run-to-run jitter that made the un-split 2.05 s forward
 /// a coin flip against that budget.
-pub const SUBMIT_BUDGET_NS: u64 = 250_000_000;
+pub const SUBMIT_BUDGET_NS: u64 = 150_000_000;
 
 /// Stable fallback cap on DISPATCHES PER SUBMIT. `0` = unlimited (never split).
 ///
@@ -265,7 +285,8 @@ pub const SUBMIT_BUDGET_NS: u64 = 250_000_000;
 /// which are recorded once and therefore cannot follow a cap that changes during calibration.
 ///
 /// 128 comes from the surveyed 2-CU part: 757 dispatches ≈ 2.05 s ⇒ ~2.7 ms/dispatch ⇒ 128
-/// dispatches ≈ 0.35 s, inside [`SUBMIT_BUDGET_NS`] with room to spare. It is deliberately NOT
+/// dispatches ≈ 0.35 s, well below the measured ~2 s watchdog timeout. This fixed fallback is
+/// independent of the tighter calibrated [`SUBMIT_BUDGET_NS`] target. It is deliberately NOT
 /// scaled by CU count: a bigger iGPU takes proportionally more rows (`integrated_ubatch_rows`), so
 /// its per-dispatch cost lands in the same place, and the same dispatch count lands in the same
 /// segment time.
@@ -389,6 +410,16 @@ pub enum BufferUsage {
 /// lifetime marker: constructing it starts the display, dropping it finishes/clears it.
 pub trait ProgressScope: Send {}
 
+/// Optional upfront reservation for an ordered sequence of `BufferUsage::Weights` allocations.
+/// Keep this guard alive while allocating/uploading those buffers through the same backend.
+/// Dropping it without a successful [`finish`](Self::finish) rolls back the reservation; already
+/// returned buffers must retain their backing storage until their own last reference drops.
+pub trait WeightAllocationBatch {
+    /// Verify that every declared allocation was consumed and retain the packed storage.
+    /// An incomplete batch returns an error and remains active until completed or dropped.
+    fn finish(&mut self) -> Result<()>;
+}
+
 pub trait Buffer: Send + Sync {
     /// The LOGICAL extent of the tensor this buffer holds — the byte count the model asked for —
     /// NOT a per-device shard of it. A multi-device wrapper that splits one logical buffer across
@@ -437,6 +468,17 @@ pub struct SegmentedKvSpec {
 pub trait Plan: Send + Sync {
     /// Downcast hook so a backend can recover its concrete plan type from a `&dyn Plan`.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Optionally precompute immutable layout/metadata using CPU work only. The default is a no-op;
+    /// callers opt in explicitly, and `compile` need not call this method.
+    ///
+    /// Implementations must not allocate GPU resources, read or write bound buffers, touch KV
+    /// state, or acquire/change resource leases. Repeated calls must be idempotent; failed analysis
+    /// must remain retryable. Concurrent use with `execute` requires the backend's explicit
+    /// [`Backend::supports_async_compile`] guarantee.
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The trivial [`Plan`] both current backends share: it just carries a clone of the [`Graph`] — the
@@ -471,16 +513,66 @@ impl Plan for GraphPlan {
 /// not a `HashMap` — `bind`/`get` are then hash-free O(1), which matters because decode rebinds
 /// every step. `bind`/`get` semantics are identical to the old map: `get` on an unbound (or
 /// never-grown-to) id returns `None`, and re-binding an id overwrites.
+#[derive(Clone)]
 enum BoundBuffer<'a> {
     Single(&'a dyn Buffer),
     Rows(Vec<&'a dyn Buffer>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Bindings<'a> {
     /// `slots[id.0] = Some(buf)` for a bound handle, `None` for unbound. Grows on demand to the
     /// highest id bound (bounded by the graph's tensor count).
     slots: Vec<Option<BoundBuffer<'a>>>,
+}
+
+/// One consecutive part of a forward. Bindings and their buffers stay alive until the entire
+/// staged call returns; a later stage may consume an earlier stage's outputs.
+#[derive(Clone, Copy)]
+pub struct ExecutionStage<'a> {
+    pub plan: &'a dyn Plan,
+    pub bindings: &'a Bindings<'a>,
+    /// Optional declaration for this stage's input-ready callback. See
+    /// [`Self::with_independent_host_inputs`]; tensor IDs alone do not prove physical isolation.
+    pub independent_host_inputs: Option<&'a [TensorId]>,
+}
+
+impl<'a> ExecutionStage<'a> {
+    pub fn new(plan: &'a dyn Plan, bindings: &'a Bindings<'a>) -> Self {
+        Self {
+            plan,
+            bindings,
+            independent_host_inputs: None,
+        }
+    }
+
+    /// Declare that this stage's input-ready callback is independent of prior GPU results.
+    /// The callback must not read those results, and its backend-buffer writes must be
+    /// limited to the declared external `Input` buffers. It must not submit GPU work or
+    /// mutate bindings, allocations, or buffer layouts.
+    ///
+    /// This declares CPU input readiness only, not stage execution independence. Before
+    /// overlapping the callback with prior GPU work, a backend must validate the declared
+    /// inputs and prove their physical storage does not alias any storage still in use by
+    /// that work. Backends may ignore this declaration and keep their ordinary ordering.
+    pub fn with_independent_host_inputs(mut self, inputs: &'a [TensorId]) -> Self {
+        self.independent_host_inputs = Some(inputs);
+        self
+    }
+}
+
+/// Unsubmitted stages of the next forward. Inputs may receive new values only after the
+/// current forward drains; recording never authorizes execution or consumes those values.
+#[derive(Clone, Copy)]
+pub struct ExecutionLookahead<'a> {
+    pub stages: &'a [ExecutionStage<'a>],
+    pub positions: &'a [usize],
+}
+
+impl<'a> ExecutionLookahead<'a> {
+    pub fn new(stages: &'a [ExecutionStage<'a>], positions: &'a [usize]) -> Self {
+        Self { stages, positions }
+    }
 }
 
 #[cfg_attr(infr_profile, infr_prof::instrument)]
@@ -527,12 +619,31 @@ impl<'a> Bindings<'a> {
     }
 }
 
+/// Optional idle residency that can be dropped before retrying a failed logical allocation.
+/// Called under the shared device execution gate: implementations must not submit GPU work,
+/// wait for another execution gate, or block on request-owned locks. Return false if busy.
+pub trait IdleResourceReclaimer: Send + Sync {
+    fn try_reclaim_idle(&self) -> bool;
+}
+
 /// A compute device. Implementations: `infr-vulkan`, `infr-cpu`, `infr-metal`.
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
 
     // ---- memory ----
+    /// Prepare storage for the exact ordered byte sizes subsequently passed to `alloc` or
+    /// `alloc_uninit` with `BufferUsage::Weights`. Other buffer usages do not consume the batch.
+    /// While active, an unexpected weight allocation must fail rather than use a fallback.
+    /// The scope is backend-wide: callers must serialize weight loading on this backend.
+    /// `None` means unsupported (or a weight path that should retain its ordinary allocator).
+    fn begin_weight_allocation_batch(
+        &self,
+        _sizes: &[usize],
+    ) -> Result<Option<Box<dyn WeightAllocationBatch + '_>>> {
+        Ok(None)
+    }
+
     /// Allocate a buffer of `bytes`, **guaranteed zero-initialized** (calloc semantics). This is the
     /// safe default: code that reads a buffer before fully writing it (accumulators, recurrent state,
     /// KV caches, padding rows) behaves identically on every backend. GPU backends return recycled,
@@ -638,6 +749,13 @@ pub trait Backend: Send + Sync {
             "segmented KV release is not supported by this backend",
         ))
     }
+    /// Return only unused tail segments, keeping the prefix and frozen physical layout stable.
+    /// Unlike release, this is a capacity trim, not a session-spill operation.
+    fn trim_segmented_kv(&self, _buffer: &dyn Buffer, _keep: usize) -> Result<()> {
+        Err(crate::error::Error::backend(
+            "segmented KV trimming is not supported by this backend",
+        ))
+    }
     fn upload(&self, dst: &dyn Buffer, src: &[u8]) -> Result<()>;
     fn download(&self, src: &dyn Buffer, dst: &mut [u8]) -> Result<()>;
     /// Emit the one-shot KV-cache placement summary for a VRAM-first spill backend (the Vulkan
@@ -674,6 +792,22 @@ pub trait Backend: Send + Sync {
     fn activation_peak(&self) -> Option<u64> {
         None
     }
+    /// Release retained transient graph workspace at an explicit serial handoff. Persistent model
+    /// state, KV and weights remain resident. Backends without a phase arena keep this as a no-op.
+    ///
+    /// This is narrower than ending a request: the next graph is about to run immediately, so an
+    /// elastic backend should leave expert slots borrowed instead of eagerly refilling them into
+    /// space the next graph will need.
+    fn release_transient_runtime(&self) {}
+    /// Register caller-owned, independently evictable residency. The backend retains only a weak
+    /// reference and must exclude the allocating client. Backends without pressure recovery ignore it.
+    fn register_idle_reclaimer(&self, _reclaimer: std::sync::Weak<dyn IdleResourceReclaimer>) {}
+    /// Select a Prefill chunk from tallest-first `(rows, runtime reserve bytes)` candidates after the prompt's
+    /// persistent KV is resident. Called only at a serial phase boundary, before chunk buffers
+    /// exist. Backends without a shared expert arena leave the caller's chunk unchanged.
+    fn prepare_prefill(&self, _candidates: &[(usize, u64)]) -> Result<Option<usize>> {
+        Ok(None)
+    }
     /// Open a weight-load progress scope: while the returned guard lives, this backend's weight
     /// allocations (`BufferUsage::Weights`/`HostWeights`) advance a visible progress display;
     /// dropping the guard finishes and clears it. The ticking lives in each backend's `alloc`, so
@@ -708,6 +842,28 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Copy materialized KV elements, including their quantization metadata. The default uses
+    /// contiguous storage; backends with planar or segmented caches own the physical layout.
+    fn copy_kv_prefixes(
+        &self,
+        copies: &[(&dyn Buffer, &dyn Buffer, crate::tensor::DType, usize)],
+    ) -> Result<()> {
+        let ranges = copies
+            .iter()
+            .map(|&(src, dst, dtype, elements)| {
+                let (block_elements, block_bytes) = crate::decode_spec::block_layout(dtype);
+                if !elements.is_multiple_of(block_elements) {
+                    return Err(Error::backend("unaligned KV prefix format"));
+                }
+                let bytes = (elements / block_elements)
+                    .checked_mul(block_bytes)
+                    .ok_or_else(|| Error::backend("KV prefix size overflow"))?;
+                Ok((src, 0, dst, 0, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.copy_buffer_ranges(&ranges)
+    }
+
     /// Copy several arbitrary buffer ranges as one logical batch. The default is a bounded host
     /// bounce per range; command-buffer backends override it so restoring a speculative recurrent
     /// checkpoint remains one submission even when every model layer owns separate state.
@@ -732,8 +888,88 @@ pub trait Backend: Send + Sync {
     }
 
     // ---- execution (compile once per shape, execute per token/step) ----
+    /// Opt in only when both `compile` and the returned [`Plan::prepare`] perform CPU-only work
+    /// and may safely run concurrently with `execute` on this backend. Neither may allocate GPU
+    /// resources, access bound buffers or KV state, or acquire/change resource leases.
+    ///
+    /// The default keeps callers on the synchronous path. Wrappers must establish this guarantee
+    /// for their own compile/prepare paths before opting in; an inner backend's opt-in is not enough.
+    fn supports_async_compile(&self) -> bool {
+        false
+    }
+
+    /// Can record a bounded next-step command prefix while the current forward executes.
+    /// This is distinct from CPU-only compile/prepare: no future GPU work may be submitted.
+    fn supports_execution_lookahead(&self) -> bool {
+        false
+    }
+
     fn compile(&self, graph: &Graph) -> Result<Box<dyn Plan>>;
     fn execute(&self, plan: &dyn Plan, bindings: &Bindings) -> Result<()>;
+    /// Synchronous forward plus optional recording of the next forward. All preparation workers
+    /// must join before returning; binding buffers may be rebound/dropped immediately afterwards.
+    /// The next plan is only submitted by its later, explicitly authorized execute call.
+    fn execute_with_lookahead(
+        &self,
+        plan: &dyn Plan,
+        bindings: &Bindings,
+        _next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    ) -> Result<()> {
+        self.execute(plan, bindings)
+    }
+
+    /// Execute consecutive plans with a caller-thread input handoff before each stage. The
+    /// callback receives the zero-based stage index, including zero, exactly once in order. It
+    /// may wait for CPU-produced inputs and upload into already allocated buffers using this
+    /// backend. It must not execute another graph, allocate device resources, or wait for a
+    /// worker that needs this backend's execution/resource gate. Backends must not call it from
+    /// a preparation worker or while holding pager/workspace locks.
+    /// Uploads may change only caller-owned stage inputs after their preceding readers drained;
+    /// the callback must not mutate active GPU residency tables, copy journals or pager state.
+    ///
+    /// Backends may reserve combined resources before stage zero and prepare immutable CPU-only
+    /// metadata for later stages concurrently with execution. They must keep the overall resource
+    /// lease until all stages, callbacks, submitted work and preparation workers have drained.
+    /// Each stage completes before the next callback; `next` is lookahead for the last stage only.
+    ///
+    /// The default preserves sequential execute behavior. Any error stops immediately and may
+    /// follow partial execution, including a partially submitted failing stage. NEVER retry the
+    /// entire forward or fall back to ordinary execute after an error: earlier stages may already
+    /// have modified KV/recurrent state. An empty list does no work and invokes no callbacks.
+    fn execute_staged(
+        &self,
+        stages: &[ExecutionStage<'_>],
+        input_ready: &mut dyn FnMut(usize) -> Result<()>,
+        next: Option<(&dyn Plan, &Bindings, &[usize])>,
+    ) -> Result<()> {
+        for (index, stage) in stages.iter().enumerate() {
+            input_ready(index)?;
+            if index + 1 == stages.len() {
+                self.execute_with_lookahead(stage.plan, stage.bindings, next)?;
+            } else {
+                self.execute(stage.plan, stage.bindings)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record compatible future stages while this staged forward executes. Every worker must
+    /// join before returning. Each future stage remains gated by its later authorized call and
+    /// input callback; EOS, cancellation or a failed forward must discard all unused packets.
+    /// Backends without multi-stage recording keep their existing first-prefix lookahead.
+    fn execute_staged_lookahead(
+        &self,
+        stages: &[ExecutionStage<'_>],
+        input_ready: &mut dyn FnMut(usize) -> Result<()>,
+        next: Option<ExecutionLookahead<'_>>,
+    ) -> Result<()> {
+        let first = next.and_then(|next| {
+            next.stages
+                .first()
+                .map(|stage| (stage.plan, stage.bindings, next.positions))
+        });
+        self.execute_staged(stages, input_ready, first)
+    }
     /// Chained decode: run the record-once decode plan `n` times in ONE submission, the sampled
     /// token id flowing device-side from each iteration's `Op::Argmax`/`Op::Sample` into the next
     /// iteration's `Op::EmbedGather` — the caller MUST have bound the sampler output and the
@@ -868,6 +1104,26 @@ pub fn kv_overflow_report_each<B: Backend>(backends: &[B]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plan_prepare_defaults_to_noop() {
+        let graph = Graph::new();
+        let plan = GraphPlan::boxed(&graph);
+        plan.prepare().unwrap();
+        plan.prepare().unwrap();
+        let graph = &plan.as_any().downcast_ref::<GraphPlan>().unwrap().graph;
+        assert!(graph.tensors.is_empty());
+        assert!(graph.ops.is_empty());
+    }
+
+    #[test]
+    fn async_compile_defaults_to_disabled() {
+        let backend = MockBackend {
+            last_download_len: std::sync::Mutex::new(0),
+        };
+        let backend: &dyn Backend = &backend;
+        assert!(!backend.supports_async_compile());
+    }
+
     /// The integrated chunk policy. The load-bearing property is the CEILING: this may only ever
     /// SHRINK the discrete default (1024), never grow it — it is a watchdog guard, not a tuning
     /// knob — and it must never return 0 (a zero-row prefill chunk would not terminate).
@@ -904,7 +1160,7 @@ mod tests {
     #[test]
     fn submit_cap_tracks_measured_dispatch_cost() {
         // The surveyed 2-CU iGPU: 757 dispatches, ~2.05 s ⇒ ~2.7 ms/dispatch. The cap it yields
-        // must hold a segment inside the 250 ms budget...
+        // must hold a segment inside the 150 ms budget...
         let cap = submit_cap_from_measurement(2_050_000_000, 757);
         assert!(cap > 0, "a 2 s forward must be split");
         let ns_per_dispatch = 2_050_000_000u64 / 757;
@@ -945,6 +1201,14 @@ mod tests {
         let caps = Capabilities::default();
         assert!(!caps.integrated);
         assert_eq!(caps.compute_units, 0);
+    }
+
+    #[test]
+    fn quantized_linear_pair_is_not_implied_by_f32_support() {
+        let mut caps = Capabilities::default();
+        assert!(!caps.linear_pair_q8);
+        caps.linear_pair_f32 = true;
+        assert!(!caps.linear_pair_q8);
     }
 
     /// The `copy_buffer` bounds-check helper: an oversize prefix errors instead of panicking, and
@@ -1003,12 +1267,160 @@ mod tests {
         fn compile(&self, _graph: &Graph) -> Result<Box<dyn Plan>> {
             unimplemented!()
         }
-        fn execute(&self, _plan: &dyn Plan, _bindings: &Bindings) -> Result<()> {
-            unimplemented!()
+        fn execute(&self, plan: &dyn Plan, _bindings: &Bindings) -> Result<()> {
+            let plan = plan.as_any().downcast_ref::<StageTestPlan>().unwrap();
+            plan.events.lock().unwrap().push(("execute", plan.index));
+            if plan.fail {
+                return Err(crate::error::backend("stage partially submitted"));
+            }
+            Ok(())
         }
         fn sync(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    struct StageTestPlan {
+        index: usize,
+        fail: bool,
+        events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>,
+    }
+
+    impl Plan for StageTestPlan {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn staged_host_input_declaration_is_opt_in_and_preserves_default_callback_order() {
+        let backend = MockBackend {
+            last_download_len: std::sync::Mutex::new(0),
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plans = [0, 1].map(|index| StageTestPlan {
+            index,
+            fail: false,
+            events: std::sync::Arc::clone(&events),
+        });
+        let bindings = Bindings::new();
+        let inputs = [TensorId(3), TensorId(7)];
+        let first = ExecutionStage::new(&plans[0], &bindings);
+        let main = ExecutionStage::new(&plans[1], &bindings);
+        assert!(first.independent_host_inputs.is_none());
+        assert!(main.independent_host_inputs.is_none());
+        let main = main.with_independent_host_inputs(&inputs);
+        assert_eq!(main.independent_host_inputs, Some(inputs.as_slice()));
+        assert!(std::ptr::eq(
+            main.plan.as_any().downcast_ref::<StageTestPlan>().unwrap(),
+            &plans[1]
+        ));
+        assert!(std::ptr::eq(main.bindings, &bindings));
+        let copied = main;
+        assert_eq!(copied.independent_host_inputs, main.independent_host_inputs);
+
+        backend
+            .execute_staged(
+                &[first, main],
+                &mut |index| {
+                    events.lock().unwrap().push(("ready", index));
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [("ready", 0), ("execute", 0), ("ready", 1), ("execute", 1)]
+        );
+    }
+
+    #[test]
+    fn staged_default_orders_ready_and_execute_and_stops_after_errors() {
+        // Exercise through a trait object, including failure in a later callback and partial
+        // execution of either stage. No earlier execute may be repeated on any error path.
+        for (callback_failure, execution_failure, expected) in [
+            (
+                None,
+                None,
+                vec![("ready", 0), ("execute", 0), ("ready", 1), ("execute", 1)],
+            ),
+            (Some(0), None, vec![("ready", 0)]),
+            (
+                Some(1),
+                None,
+                vec![("ready", 0), ("execute", 0), ("ready", 1)],
+            ),
+            (None, Some(0), vec![("ready", 0), ("execute", 0)]),
+            (
+                None,
+                Some(1),
+                vec![("ready", 0), ("execute", 0), ("ready", 1), ("execute", 1)],
+            ),
+        ] {
+            let backend = MockBackend {
+                last_download_len: std::sync::Mutex::new(0),
+            };
+            let backend: &dyn Backend = &backend;
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let plans = [0, 1].map(|index| StageTestPlan {
+                index,
+                fail: execution_failure == Some(index),
+                events: std::sync::Arc::clone(&events),
+            });
+            let bindings = Bindings::new();
+            let stages = plans
+                .each_ref()
+                .map(|plan| ExecutionStage::new(plan, &bindings));
+            let caller = std::thread::current().id();
+            let result = backend.execute_staged(
+                &stages,
+                &mut |index| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    events.lock().unwrap().push(("ready", index));
+                    if callback_failure == Some(index) {
+                        Err(crate::error::backend("input not ready"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                None,
+            );
+            assert_eq!(
+                result.is_err(),
+                callback_failure.is_some() || execution_failure.is_some()
+            );
+            assert_eq!(*events.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn staged_default_empty_and_single_stage_are_compatible() {
+        let backend = MockBackend {
+            last_download_len: std::sync::Mutex::new(0),
+        };
+        let backend: &dyn Backend = &backend;
+        backend
+            .execute_staged(&[], &mut |_| panic!("empty forward"), None)
+            .unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = StageTestPlan {
+            index: 0,
+            fail: false,
+            events: std::sync::Arc::clone(&events),
+        };
+        let bindings = Bindings::new();
+        backend
+            .execute_staged(
+                &[ExecutionStage::new(&plan, &bindings)],
+                &mut |index| {
+                    events.lock().unwrap().push(("ready", index));
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![("ready", 0), ("execute", 0)]);
     }
 
     #[test]
@@ -1044,6 +1456,46 @@ mod tests {
             &dst_b.0.lock().unwrap()[..10],
             &[16, 17, 18, 19, 20, 21, 22, 23, 0xBB, 0xBB]
         );
+    }
+
+    #[test]
+    fn kv_prefix_copy_default_respects_dtype_and_bounds() {
+        use crate::tensor::DType;
+        let be = MockBackend {
+            last_download_len: std::sync::Mutex::new(0),
+        };
+        let src = MockBuffer(std::sync::Mutex::new((0u8..64).collect()));
+        for (dtype, elements, bytes) in [
+            (DType::F16, 12, 24),
+            (DType::F32, 9, 36),
+            (DType::Q8_0, 32, 34),
+            (DType::Bf16, 12, 24),
+            (DType::Q4_0, 32, 18),
+            (DType::Q4_1, 32, 20),
+            (DType::Q5_0, 32, 22),
+            (DType::Q5_1, 32, 24),
+            (DType::Iq4Nl, 32, 18),
+            (DType::Turbo2, 128, 34),
+        ] {
+            let dst = MockBuffer(std::sync::Mutex::new(vec![0xaa; 64]));
+            be.copy_kv_prefixes(&[(&src, &dst, dtype, elements)])
+                .unwrap();
+            let out = dst.0.lock().unwrap();
+            assert_eq!(&out[..bytes], &src.0.lock().unwrap()[..bytes]);
+            assert!(out[bytes..].iter().all(|&value| value == 0xaa));
+        }
+        let dst = MockBuffer(std::sync::Mutex::new(vec![0xaa; 64]));
+        assert!(be
+            .copy_kv_prefixes(&[(&src, &dst, DType::Q8_0, 31)])
+            .is_err());
+        assert!(be
+            .copy_kv_prefixes(&[(&src, &dst, DType::F16, 33)])
+            .is_err());
+        assert!(be
+            .copy_kv_prefixes(&[(&src, &dst, DType::F32, usize::MAX)])
+            .is_err());
+        be.copy_kv_prefixes(&[(&src, &dst, DType::F16, 0)]).unwrap();
+        assert!(dst.0.lock().unwrap().iter().all(|&value| value == 0xaa));
     }
 
     #[test]

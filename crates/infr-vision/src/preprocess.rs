@@ -46,6 +46,15 @@ impl PreparedImage {
 /// - a bare base64 string — decoded.
 /// - `http(s)://…` — **not supported in this stage** (V5 wires fetching); bails with a clear error.
 pub fn decode_image_input(url_or_data: &str) -> Result<Vec<u8>> {
+    decode_image_input_inner(url_or_data).map_err(invalid_image_input)
+}
+
+pub(crate) fn invalid_image_input(error: anyhow::Error) -> anyhow::Error {
+    let marker = infr_core::error::InvalidInput(error.to_string());
+    error.context(marker)
+}
+
+fn decode_image_input_inner(url_or_data: &str) -> Result<Vec<u8>> {
     if url_or_data.starts_with("http://") || url_or_data.starts_with("https://") {
         bail!(
             "infr-vision V1 does not fetch http(s) image URLs; pass a data: URI or base64 \
@@ -163,6 +172,60 @@ pub(crate) fn bilinear_resize_pos_table(
     Ok(out)
 }
 
+/// Explain *why* an image payload could not be decoded.
+///
+/// A bare `"decoding image"` is unactionable from a server log, because this one failure covers two
+/// very different causes: the bytes are a real image whose format this build has no decoder for,
+/// or they are not an image at all — a URL that fell through [`decode_image_input`]'s scheme guard
+/// and got base64-decoded as if it were a payload. Reporting the guessed format, the leading magic
+/// bytes, and whether the payload is merely printable text separates those cases at a glance.
+fn describe_undecodable(bytes: &[u8], guessed: Option<image::ImageFormat>) -> String {
+    let hint = if bytes.is_empty() {
+        " — payload is empty"
+    } else if bytes
+        .iter()
+        .take(64)
+        .all(|b| b.is_ascii_graphic() || *b == b' ')
+    {
+        " — payload is printable text, not image data: the input was probably a URL rather than a \
+         data: URI or base64 payload"
+    } else if guessed.is_none() {
+        " — unrecognised image magic; this build decodes png, jpeg, webp, gif, bmp, tiff and ico \
+         plus heic and avif when the bundled image codecs are installed"
+    } else {
+        ""
+    };
+    let magic = bytes
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "decoding image (guessed format: {guessed:?}, {} bytes, magic: {magic}){hint}",
+        bytes.len()
+    )
+}
+
+fn image_decode_error(error: image::ImageError, description: String) -> anyhow::Error {
+    use image::{error::LimitErrorKind, ImageError};
+    let invalid = match &error {
+        ImageError::Decoding(_) | ImageError::Unsupported(_) => true,
+        ImageError::IoError(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ),
+        ImageError::Limits(e) => matches!(e.kind(), LimitErrorKind::DimensionError),
+        _ => false,
+    };
+    let error = anyhow::Error::new(error).context(description);
+    if invalid {
+        invalid_image_input(error)
+    } else {
+        error
+    }
+}
+
 /// Decode, resize, normalize, patchify, and reorder one image into ViT input.
 ///
 /// `pos_table_f32` is the dequantized `v.position_embd.weight`, `[embd, base²]` ne0-fastest.
@@ -171,11 +234,17 @@ pub fn prepare_image_bytes(
     cfg: &ClipConfig,
     pos_table_f32: &[f32],
 ) -> Result<PreparedImage> {
-    let img = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .context("guessing image format")?
-        .decode()
-        .context("decoding image")?;
+    let img = if crate::heif::recognizes(bytes) {
+        crate::heif::decode(bytes)?
+    } else {
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .context("guessing image format")?;
+        let guessed = reader.format();
+        reader
+            .decode()
+            .map_err(|e| image_decode_error(e, describe_undecodable(bytes, guessed)))?
+    };
     let (w, h) = img.dimensions();
     let (rw, rh) = smart_resize(w, h, cfg.merge_factor() as u32, cfg.patch_size);
     tracing::debug!(from = ?(w, h), to = ?(rw, rh), "vision smart-resize");
@@ -260,6 +329,36 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires the pinned decoder bundle and upstream fixtures"]
+    fn bundled_codecs_prepare_matches_png() -> Result<()> {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("INFR_IMAGE_CODEC_FIXTURES").context("missing fixture root")?,
+        );
+        let cfg = test_cfg();
+        let positions = [0.0; 32];
+        for file in [
+            "examples/example.heic",
+            "examples/example.avif",
+            "fuzzing/data/corpus/colors-with-alpha.heic",
+        ] {
+            let bytes = std::fs::read(root.join(file))?;
+            let uri = format!(
+                "data:image/heif;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            );
+            let input = decode_image_input(&uri)?;
+            let got = prepare_image_bytes(&input, &cfg, &positions)?;
+            let rgb = crate::heif::decode(&bytes)?.to_rgb8();
+            let want = prepare_image_bytes(&png_of(&rgb), &cfg, &positions)?;
+            assert_eq!((got.grid_nx, got.grid_ny), (want.grid_nx, want.grid_ny));
+            assert_eq!(got.patches, want.patches);
+            assert_eq!(got.pos_embed, want.pos_embed);
+            assert!(got.patches.iter().all(|v| v.is_finite()));
+        }
+        Ok(())
+    }
+
     /// Encode a solid/procedural RGB image as PNG bytes in memory.
     fn png_of(img: &RgbImage) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -302,9 +401,137 @@ mod tests {
 
     #[test]
     fn decode_rejects_http_and_non_base64_data_uri() {
-        assert!(decode_image_input("https://example.com/x.png").is_err());
-        assert!(decode_image_input("data:image/png,raw").is_err());
-        assert!(decode_image_input("not base64 !!!").is_err());
+        for input in [
+            "https://example.com/x.png",
+            "http://example.com/x.png",
+            "data:image/png,raw",
+            "data:image/png;base64",
+            "not base64 !!!",
+        ] {
+            let error = decode_image_input(input).unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<infr_core::error::InvalidInput>()
+                    .is_some(),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_image_bytes_are_invalid_input() {
+        for bytes in [
+            b"".as_slice(),
+            b"not-an-image",
+            b"GIF89a\x01\x00\x01\x00",
+            b"\x89PNG\r\n\x1a\n",
+        ] {
+            let error = prepare_image_bytes(bytes, &test_cfg(), &[0.0; 32])
+                .err()
+                .expect("invalid image");
+            assert!(
+                error
+                    .downcast_ref::<infr_core::error::InvalidInput>()
+                    .is_some(),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_resource_failures_remain_server_errors() {
+        use image::error::{LimitError, LimitErrorKind, ParameterError, ParameterErrorKind};
+        for error in [
+            image::ImageError::Limits(LimitError::from_kind(LimitErrorKind::InsufficientMemory)),
+            image::ImageError::Parameter(ParameterError::from_kind(
+                ParameterErrorKind::DimensionMismatch,
+            )),
+            image::ImageError::IoError(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+        ] {
+            let error = image_decode_error(error, "decoding image".into());
+            assert!(error
+                .downcast_ref::<infr_core::error::InvalidInput>()
+                .is_none());
+        }
+        let error = image_decode_error(
+            image::ImageError::Limits(LimitError::from_kind(LimitErrorKind::DimensionError)),
+            "decoding image".into(),
+        );
+        assert!(error
+            .downcast_ref::<infr_core::error::InvalidInput>()
+            .is_some());
+    }
+
+    /// Every format a client may realistically upload must survive the FULL prepare path.
+    ///
+    /// Regression: `image` was compiled with only png/jpeg/webp, so a GIF/BMP/TIFF upload — all of
+    /// which a browser, Paint or a screenshot tool will happily produce — base64-decoded fine and
+    /// then died at `.decode()` with a bare "decoding image", indistinguishable in the log from a
+    /// payload that was never an image at all.
+    #[test]
+    fn prepare_accepts_every_supported_image_format() {
+        let cfg = test_cfg();
+        let pos_table: Vec<f32> = (0..cfg.base_grid * cfg.base_grid * cfg.embedding_length)
+            .map(|v| v as f32)
+            .collect();
+        // One flat colour, so the palette-quantising encoders (gif) round-trip exactly.
+        let img = RgbImage::from_pixel(64, 64, Rgb([37, 129, 201]));
+
+        let encode = |format: image::ImageFormat| {
+            let mut buf = Cursor::new(Vec::new());
+            if format == image::ImageFormat::Ico {
+                image::DynamicImage::ImageRgb8(img.clone())
+                    .to_rgba8()
+                    .write_to(&mut buf, format)
+                    .expect("encode RGBA icon fixture");
+            } else {
+                img.write_to(&mut buf, format).expect("encode fixture");
+            }
+            buf.into_inner()
+        };
+
+        // Lossless: the decoded pixels are identical, so the prepared patches must be too.
+        let want = prepare_image_bytes(&encode(image::ImageFormat::Png), &cfg, &pos_table)
+            .expect("png")
+            .patches;
+        for format in [
+            image::ImageFormat::Gif,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Tiff,
+            image::ImageFormat::Ico,
+        ] {
+            let got = prepare_image_bytes(&encode(format), &cfg, &pos_table)
+                .unwrap_or_else(|e| panic!("{format:?} must prepare: {e:#}"));
+            assert_eq!((got.grid_nx, got.grid_ny), (2, 2), "{format:?}");
+            assert_eq!(got.patches, want, "{format:?} must match png exactly");
+        }
+
+        // Lossy (and palette-vs-lossless-webp) formats only have to prepare cleanly.
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+            let got = prepare_image_bytes(&encode(format), &cfg, &pos_table)
+                .unwrap_or_else(|e| panic!("{format:?} must prepare: {e:#}"));
+            assert_eq!((got.grid_nx, got.grid_ny), (2, 2), "{format:?}");
+            assert_eq!(got.n_patches(), 16, "{format:?}");
+        }
+    }
+
+    /// A payload that is not an image must say so, rather than reporting the same bare
+    /// "decoding image" as an unsupported-but-real image format.
+    #[test]
+    fn undecodable_payloads_explain_themselves() {
+        let err =
+            match prepare_image_bytes(b"https://example.com/shot.png", &test_cfg(), &[0.0; 32]) {
+                Ok(_) => panic!("text is not an image"),
+                Err(e) => e.to_string(),
+            };
+        assert!(err.contains("printable text"), "got: {err}");
+
+        // A real GIF magic with a truncated body: recognised magic, still undecodable.
+        let err = match prepare_image_bytes(b"GIF89a\x01\x00\x01\x00", &test_cfg(), &[0.0; 32]) {
+            Ok(_) => panic!("truncated gif is not an image"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("guessed format: Some(Gif)"), "got: {err}");
     }
 
     // ── bilinear (ALIGN_CORNERS) ────────────────────────────────────────────
@@ -434,6 +661,9 @@ mod tests {
         let cfg = test_cfg();
         let img = RgbImage::from_pixel(32, 32, Rgb([0, 0, 0]));
         let err = prepare_image_bytes(&png_of(&img), &cfg, &[0.0f32; 7]).map(|_| ());
-        assert!(err.is_err());
+        assert!(err
+            .unwrap_err()
+            .downcast_ref::<infr_core::error::InvalidInput>()
+            .is_none());
     }
 }

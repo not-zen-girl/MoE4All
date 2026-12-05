@@ -134,6 +134,23 @@ impl AsRef<[u8]> for TensorBytes {
 }
 
 impl TensorBytes {
+    /// A checked, zero-copy byte view retaining the original shard mapping and file address.
+    /// Model loaders can split row-packed matrices without decoding or duplicating weights.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Result<Self> {
+        if range.start > range.end || range.end > self.len {
+            return Err(Error::Loader(format!(
+                "tensor byte view {range:?} is outside {} bytes",
+                self.len
+            )));
+        }
+        Ok(Self {
+            mmap: Arc::clone(&self.mmap),
+            off: self.off + range.start,
+            len: range.end - range.start,
+            file_base: self.file_base,
+        })
+    }
+
     /// This view's `(offset, len)` in the model's concatenated file address space, for a reader
     /// that opens the files instead of using the mapping (the pager's disk tier — see
     /// [`Gguf::tensor_file_range`], which reports the same numbers by tensor name).
@@ -144,6 +161,14 @@ impl TensorBytes {
     /// is the same space `infr_core::blockio::FileBlockIo::open_shards` reads.
     pub fn file_range(&self) -> (u64, usize) {
         (self.file_base + self.off as u64, self.len)
+    }
+
+    /// Release this tensor's clean source pages after an upload. The view and its clones remain
+    /// readable; this is only a best-effort residency hint, not an unmap or a content change.
+    pub fn release_source_pages(&self) -> bool {
+        // SAFETY: this view is backed by a live, read-only, whole-file Mmap. OS page rounding
+        // may include adjacent file bytes but never an unrelated anonymous allocation.
+        unsafe { infr_core::hostmem::release_read_only_file_pages(self) }
     }
 }
 
@@ -1083,6 +1108,41 @@ mod tests {
         f
     }
 
+    #[test]
+    fn tensor_byte_slice_keeps_mapping_bounds_and_file_address() {
+        let mut fixture = build_fixture();
+        let end = fixture.len();
+        fixture[end - 16..].copy_from_slice(&(0u8..16).collect::<Vec<_>>());
+        let tmp = write_temp_gguf(&fixture);
+        let gguf = Gguf::open(tmp.path()).unwrap();
+        let parent = gguf.tensor_bytes_arc("tensor0").unwrap();
+        let base = parent.file_range().0;
+        let child = parent.slice(4..12).unwrap();
+        let nested = child.slice(2..6).unwrap();
+        assert_eq!(nested.file_range(), (base + 6, 4));
+        let reversed = std::ops::Range { start: 12, end: 8 };
+        assert!(parent.slice(reversed).is_err());
+        assert!(parent.slice(0..17).is_err());
+        assert!(parent.slice(16..16).unwrap().is_empty());
+        drop(parent);
+        drop(gguf);
+        assert_eq!(nested.as_ref(), &[6, 7, 8, 9]);
+        assert_eq!(child.as_ref(), &[4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn tensor_byte_slice_preserves_nonzero_shard_base() {
+        let (_dir, paths) = two_shard_fixture();
+        let gguf = Gguf::open(&paths[0]).unwrap();
+        let tensor = gguf.tensors().last().unwrap();
+        let parent = gguf.tensor_bytes_arc(&tensor.name).unwrap();
+        let base = parent.file_range().0;
+        assert!(base >= std::fs::metadata(&paths[0]).unwrap().len());
+        let child = parent.slice(1..parent.len() - 1).unwrap();
+        assert_eq!(child.file_range(), (base + 1, parent.len() - 2));
+        assert_eq!(child.as_ref(), &parent[1..parent.len() - 1]);
+    }
+
     // ── offline fixture test ──────────────────────────────────────────────────
 
     #[test]
@@ -1144,6 +1204,63 @@ mod tests {
             data, expected,
             "mmap read must be byte-for-byte with the source"
         );
+    }
+
+    #[test]
+    fn released_source_pages_preserve_owned_views_and_file_bytes() {
+        let mut bytes = build_fixture();
+        let offset = bytes.len() - 16;
+        bytes[offset..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let tmp = write_temp_gguf(&bytes);
+        let gguf = Gguf::open(tmp.path()).expect("open fixture");
+        let view = gguf.tensor_bytes_arc("tensor0").expect("view");
+        let clone = view.clone();
+        assert_eq!(&view[..], &bytes[offset..]);
+        let released = view.release_source_pages();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(
+            released,
+            "read-only mapped source pages should be releasable"
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = released;
+        drop(gguf);
+        assert_eq!(&clone[..], &bytes[offset..]);
+        assert_eq!(&view[..], &bytes[offset..]);
+        assert!(clone.release_source_pages() || !cfg!(any(windows, target_os = "linux")));
+        assert_eq!(std::fs::read(tmp.path()).expect("read fixture"), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "measures Windows working-set residency; run in isolation"]
+    fn released_source_pages_reduce_large_mapped_working_set() {
+        const BYTES: usize = 32 << 20;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for _ in 0..BYTES / 4096 {
+            file.write_all(&[0x5a; 4096]).unwrap();
+        }
+        file.flush().unwrap();
+        let view = TensorBytes {
+            mmap: Arc::new(unsafe { Mmap::map(file.as_file()).unwrap() }),
+            off: 0,
+            len: BYTES,
+            file_base: 0,
+        };
+        for offset in (0..BYTES).step_by(4096) {
+            std::hint::black_box(view[offset]);
+        }
+        let before = infr_core::hostmem::process_resident_bytes().unwrap();
+        assert!(view.release_source_pages());
+        let after = infr_core::hostmem::process_resident_bytes().unwrap();
+        println!("mapped_source_bytes={BYTES} resident_before={before} resident_after={after}");
+        assert!(before.saturating_sub(after) >= (BYTES / 2) as u64);
+        for offset in (0..BYTES).step_by(4096) {
+            assert_eq!(
+                view[offset], 0x5a,
+                "released file pages must remain readable"
+            );
+        }
     }
 
     /// The mapping starts at file byte 0, which is what lets a mapped view's offset double as a

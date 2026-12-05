@@ -173,6 +173,7 @@ knobs! {
     "INFR_DRAM_CACHE"           => "paging.dram",                      Size,     Ignored, "8GiB", migrated;
     "INFR_DRAM_BYPASS"          => "paging.dram_bypass",               Flag,     Ignored, "1",   migrated;
     "INFR_NO_HOST_DMA"          => "paging.host_dma",                  PresenceInv, Ignored, "1", migrated;
+    "INFR_NO_DEDICATED_TRANSFER" => "paging.dedicated_transfer",        PresenceInv, Ignored, "1", migrated;
     "INFR_LAYER_MAJOR"          => "paging.layer_major",               TriState, Ignored, "1",   migrated;
 
     // ── kernels.vulkan — coopmat / capability masking (§6.5, §5.2) ───────────
@@ -188,11 +189,13 @@ knobs! {
 
     // ── kernels.vulkan — GEMM / GEMV tiers (§6.5) ────────────────────────────
     "INFR_NO_GEMM_WARP"     => "kernels.vulkan.gemm_warp",      PresenceInv, Ignored, "1",  migrated;
+    "INFR_NO_NARROW_F32_GEMV" => "kernels.vulkan.narrow_f32_gemv", PresenceInv, Ignored, "1", migrated;
     "INFR_GEMM_WIDE_TILE"   => "kernels.vulkan.gemm_wide_tile", Presence,    Ignored, "1",  migrated;
     "INFR_GEMM_DIRECT_A"    => "kernels.vulkan.gemm_direct_a",  Presence,    Ignored, "1",  migrated;
     "INFR_NO_SMALL_BM"      => "kernels.vulkan.small_bm",       PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_BM16"          => "kernels.vulkan.bm16",           PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_MMQ"           => "kernels.vulkan.mmq",            PresenceInv, Ignored, "1",  migrated;
+    "INFR_NO_QWEN_HC_DOWN_PREFETCH" => "kernels.vulkan.qwen_hc_down_prefetch", PresenceInv, Ignored, "1", migrated;
     "INFR_NO_MMQ_FALLBACK"  => "kernels.vulkan.mmq_fallback",   PresenceInv, Ignored, "1",  migrated;
     "INFR_NO_MMV"           => "kernels.vulkan.mmv",            PresenceInv, Ignored, "1",  migrated;
     "INFR_MMV_DECODE"       => "kernels.vulkan.mmv_decode",     Presence,    Ignored, "1",  migrated;
@@ -215,6 +218,7 @@ knobs! {
     "INFR_FLASH_STAGE"    => "kernels.vulkan.flash_stage",      Presence,         Ignored, "1",  migrated;
     "INFR_FLASH_DEQUANT"  => "kernels.vulkan.flash_dequant",    Presence,         Ignored, "1",  migrated;
     "INFR_NO_FLASH_WARP"  => "kernels.vulkan.flash_warp",       PresenceInv,      Ignored, "1",  migrated;
+    "INFR_AMDVLK_HD256_FLASH" => "kernels.vulkan.amdvlk_hd256_flash", Flag,      Ignored, "1",  migrated;
     "INFR_NO_NC_FA"       => "kernels.vulkan.nc_fa",            PresenceInv,      Ignored, "1",  migrated;
     "INFR_NO_QK_WARP"     => "kernels.vulkan.qk_warp",          PresenceInv,      Ignored, "1",  migrated;
     "INFR_NO_PV_WARP"     => "kernels.vulkan.pv_warp",          PresenceInv,      Ignored, "1",  migrated;
@@ -225,7 +229,10 @@ knobs! {
     "INFR_NO_Q8_DECODE_LS128" => "kernels.vulkan.q8_decode_ls128", PresenceInv,    Ignored, "1",  migrated;
     "INFR_NO_Q8_DECODE_LS256" => "kernels.vulkan.q8_decode_ls256", PresenceInv,    Ignored, "1",  migrated;
     "INFR_NO_Q8_DECODE_CHUNK1024" => "kernels.vulkan.q8_decode_chunk1024", PresenceInv, Ignored, "1", migrated;
+    "INFR_Q8_DECODE_REPLAY_CHUNK1024" => "kernels.vulkan.q8_decode_replay_chunk1024", Presence, Ignored, "1", migrated;
     "INFR_NO_Q8_QK_F16" => "kernels.vulkan.q8_qk_f16",            PresenceInv,    Ignored, "1",  migrated;
+    "INFR_NO_Q8_QK_I8" => "kernels.vulkan.q8_qk_i8",               PresenceInv,    Ignored, "1",  migrated;
+    "INFR_Q8_KV_WRITE_FUSION" => "kernels.vulkan.q8_kv_write_fusion", Presence, Ignored, "1", migrated;
     "INFR_NO_Q8_PV_F16" => "kernels.vulkan.q8_pv_f16",            PresenceInv,    Ignored, "1",  migrated;
     "INFR_NO_MROWS_ATTN"  => "kernels.vulkan.mrows_attn",       PresenceOptFalse, Ignored, "1",  migrated;
     "INFR_MROWS_ATTN"     => "kernels.vulkan.mrows_attn",       PresenceOptTrue,  Ignored, "1",  migrated;
@@ -291,6 +298,8 @@ knobs! {
     // ── kernels — graph shape, `infr-llama` (§6.9) ───────────────────────────
     "INFR_NO_QKV_FUSE"      => "kernels.qkv_fuse",      PresenceInv, Ignored, "1", migrated;
     "INFR_NO_GATED_RMSNORM" => "kernels.gated_rmsnorm", PresenceInv, Ignored, "1", migrated;
+    "INFR_NO_DELTA_AB_FUSE"  => "kernels.delta_ab_fuse", PresenceInv, Ignored, "1", migrated;
+    "INFR_NO_QWEN_HC_DOWN_INJECT" => "kernels.qwen_hc_down_inject", PresenceInv, Ignored, "1", migrated;
     "INFR_NO_PLE_SINGLE_PAR" => "kernels.ple_single_parallel", PresenceInv, Ignored, "1", migrated;
 
     // ── spec (§6.8) ──────────────────────────────────────────────────────────
@@ -328,6 +337,8 @@ knobs! {
     "INFR_PROF_VRAM"               => "prof.vram",              Presence, Ignored, "1",           migrated;
     "INFR_PROF_DIFFUSION_TRACE"    => "prof.diffusion_trace",   Presence, Ignored, "1",           migrated;
     "INFR_PAGER_PROFILE"           => "prof.pager_profile",     Presence, Ignored, "1",           migrated;
+    "INFR_TIMELINE_RAW_KERNELS"    => "prof.timeline_raw_kernels", Presence, Ignored, "1",         migrated;
+    "INFR_TIMELINE_RAW_UNKNOWN"    => "prof.timeline_raw_unknown", Presence, Ignored, "1",         migrated;
     "INFR_PROF_OUT"                => "prof.out",               Path,     Ignored, "/tmp/p.json", migrated;
     "INFR_PROF_METAL_DEVICE_TIME"  => "prof.metal_device_time", Text,     Ignored, "counters",    migrated;
     "INFR_PROF_METAL_DEBUG"        => "prof.metal_debug",       Presence, Ignored, "1",           migrated;
@@ -367,6 +378,36 @@ knobs! {
 /// configuration (§6.10). Listed here so the drift test can tell "excluded on purpose" from
 /// "someone added a knob and forgot the manifest".
 pub const NOT_MIGRATED: &[(&str, &str)] = &[
+    (
+        "INFR_DIAGNOSTIC_DIR",
+        "diagnostic bootstrap output path: resolved through config/env.rs before runtime Config \
+         loading, so configuration failures can be recorded; not an inference setting.",
+    ),
+    (
+        "INFR_GIT_COMMIT",
+        "compile-time provenance: option_env! embeds the build commit in reports, not runtime configuration.",
+    ),
+    (
+        "INFR_IMAGE_CODEC_DIR",
+        "source-build/test override for bundled native decoder discovery; release builds use \
+         the executable-relative image-codecs directory, independent of runtime Config.",
+    ),
+    (
+        "INFR_IMAGE_CODEC_FIXTURES",
+        "test-only fixture directory for ignored native image decoder parity tests.",
+    ),
+    (
+        "INFR_MELO_MODEL",
+        "test-only model path for the ignored native Melo reference parity test.",
+    ),
+    (
+        "INFR_MELO_REFERENCE",
+        "test-only reference fixture path for the ignored native Melo parity test.",
+    ),
+    (
+        "INFR_MELO_NATIVE_OUTPUT",
+        "test-only optional output directory for the ignored native Melo parity test.",
+    ),
     (
         "INFR_PROFILE",
         "build-time input: read by build.rs in core/cpu/gguf/llama/vulkan to set cfg(infr_profile). \

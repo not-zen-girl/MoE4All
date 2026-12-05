@@ -27,6 +27,14 @@ use crate::{DType, SizeSpec};
 /// `Some("")` — "set to the empty string" is DISTINCT from "unset" for every presence knob.
 pub type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// Resolve the diagnostic bootstrap path before runtime configuration can fail.
+/// An OS-string reader preserves non-Unicode paths without changing process state in tests.
+pub fn diagnostic_directory(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    get("INFR_DIAGNOSTIC_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 // ── per-grammar readers ──────────────────────────────────────────────────────
 
 /// `presence`: set to anything (including empty) ⇒ the feature is ON.
@@ -217,6 +225,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     p.paging.dram = opt_size(get, "INFR_DRAM_CACHE");
     p.paging.dram_bypass = presence(get, "INFR_DRAM_BYPASS");
     p.paging.host_dma = presence_inv(get, "INFR_NO_HOST_DMA");
+    p.paging.dedicated_transfer = presence_inv(get, "INFR_NO_DEDICATED_TRANSFER");
     p.paging.stats = presence(get, "INFR_PAGER_STATS");
     p.paging.trace = opt_path(get, "INFR_PAGER_TRACE");
     // Tri-state syntax retained for compatibility: "0" keeps chunk-major, any other value forces
@@ -236,11 +245,13 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     v.i8_dot = presence_inv(get, "INFR_NO_I8DOT");
 
     v.gemm_warp = presence_inv(get, "INFR_NO_GEMM_WARP");
+    v.narrow_f32_gemv = presence_inv(get, "INFR_NO_NARROW_F32_GEMV");
     v.gemm_wide_tile = presence(get, "INFR_GEMM_WIDE_TILE");
     v.gemm_direct_a = presence(get, "INFR_GEMM_DIRECT_A");
     v.small_bm = presence_inv(get, "INFR_NO_SMALL_BM");
     v.bm16 = presence_inv(get, "INFR_NO_BM16");
     v.mmq = presence_inv(get, "INFR_NO_MMQ");
+    v.qwen_hc_down_prefetch = presence_inv(get, "INFR_NO_QWEN_HC_DOWN_PREFETCH");
     v.mmq_fallback = presence_inv(get, "INFR_NO_MMQ_FALLBACK");
     v.mmv = presence_inv(get, "INFR_NO_MMV");
     v.mmv_decode = presence(get, "INFR_MMV_DECODE");
@@ -266,6 +277,7 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     v.flash_stage = presence(get, "INFR_FLASH_STAGE");
     v.flash_dequant = presence(get, "INFR_FLASH_DEQUANT");
     v.flash_warp = presence_inv(get, "INFR_NO_FLASH_WARP");
+    v.amdvlk_hd256_flash = flag(get, "INFR_AMDVLK_HD256_FLASH");
     v.nc_fa = presence_inv(get, "INFR_NO_NC_FA");
     v.qk_warp = presence_inv(get, "INFR_NO_QK_WARP");
     v.pv_warp = presence_inv(get, "INFR_NO_PV_WARP");
@@ -276,7 +288,10 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     v.q8_decode_ls128 = presence_inv(get, "INFR_NO_Q8_DECODE_LS128");
     v.q8_decode_ls256 = presence_inv(get, "INFR_NO_Q8_DECODE_LS256");
     v.q8_decode_chunk1024 = presence_inv(get, "INFR_NO_Q8_DECODE_CHUNK1024");
+    v.q8_decode_replay_chunk1024 = presence(get, "INFR_Q8_DECODE_REPLAY_CHUNK1024");
     v.q8_qk_f16 = presence_inv(get, "INFR_NO_Q8_QK_F16");
+    v.q8_qk_i8 = presence_inv(get, "INFR_NO_Q8_QK_I8");
+    v.q8_kv_write_fusion = presence(get, "INFR_Q8_KV_WRITE_FUSION");
     v.q8_pv_f16 = presence_inv(get, "INFR_NO_Q8_PV_F16");
     v.mla_sg = presence_inv(get, "INFR_NO_MLA_SG");
     // Asymmetric pair: the `NO_` key wins over the opt-in when BOTH are set.
@@ -365,6 +380,8 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     // ── kernels (graph shape, `infr-llama`) ──────────────────────────────────
     p.kernels.qkv_fuse = presence_inv(get, "INFR_NO_QKV_FUSE");
     p.kernels.gated_rmsnorm = presence_inv(get, "INFR_NO_GATED_RMSNORM");
+    p.kernels.delta_ab_fuse = presence_inv(get, "INFR_NO_DELTA_AB_FUSE");
+    p.kernels.qwen_hc_down_inject = presence_inv(get, "INFR_NO_QWEN_HC_DOWN_INJECT");
     p.kernels.ple_single_parallel = presence_inv(get, "INFR_NO_PLE_SINGLE_PAR");
 
     // ── spec ─────────────────────────────────────────────────────────────────
@@ -403,6 +420,8 @@ pub fn parse(get: Get) -> Result<PartialConfig, ConfigError> {
     p.prof.vram = presence(get, "INFR_PROF_VRAM");
     p.prof.diffusion_trace = presence(get, "INFR_PROF_DIFFUSION_TRACE");
     p.prof.pager_profile = presence(get, "INFR_PAGER_PROFILE");
+    p.prof.timeline_raw_kernels = presence(get, "INFR_TIMELINE_RAW_KERNELS");
+    p.prof.timeline_raw_unknown = presence(get, "INFR_TIMELINE_RAW_UNKNOWN");
     p.prof.out = opt_path(get, "INFR_PROF_OUT");
     // Unlike its predecessor's exact-literal `"2"`/`"3"` compare, an unrecognized mode here falls
     // back to the default rather than silently meaning "on, level unrecognized".

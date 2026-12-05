@@ -210,6 +210,40 @@ pub enum Op {
         /// its slices. Must be row-aligned (`w_off % in_f == 0`) and block-aligned for quants.
         w_off: u32,
     },
+    /// Two same-shape projections over one F32 activation: `dst_a = x * weight_a^T` and
+    /// `dst_b = x * weight_b^T`, with independent F32 outputs. Matching F32 and matching Q8_0
+    /// weights require the backend's separate `linear_pair_f32` / `linear_pair_q8` capabilities.
+    /// Backends without the matching capability keep two ordinary [`Op::Linear`] operations.
+    /// A fused kernel preserves the independent baseline dot products; unsupported fused row
+    /// counts/shapes retain ordinary two-Linear graph nodes and their multi-row selection.
+    /// This primitive neither updates recurrent state nor concatenates/repackages weights.
+    /// All three read operands and both outputs belong to ONE op: retain the activation until
+    /// both projections have consumed it. Outputs must not alias each other or live inputs.
+    /// Weights start at logical element zero; unlike `Linear`, this op has no `w_off` operands.
+    LinearPair {
+        x: TensorId,
+        weight_a: TensorId,
+        weight_b: TensorId,
+        dst_a: TensorId,
+        dst_b: TensorId,
+        m: u32,
+        in_f: u32,
+        out_f: u32,
+    },
+    /// Qwen3.8 one-row HC bottleneck fast path. Computes the Q8_0 `down` projection followed by
+    /// `silu(x * silu_scale)` and the independent F32/Q8_0 injection in one dispatch.
+    /// The two weights and two outputs remain separate; this adds no packed-weight allocation.
+    QwenHcDownInject {
+        x: TensorId,
+        down_weight: TensorId,
+        inject_weight: TensorId,
+        low_dst: TensorId,
+        inject_dst: TensorId,
+        in_f: u32,
+        low_rank: u32,
+        hc: u32,
+        silu_scale: f32,
+    },
     /// Row-wise softmax: `dst[r, :] = softmax(x[r, :] * scale)` over `dim` columns, `rows` rows.
     /// diffusion-gemma's in-graph self-conditioning (see `docs/diffusion-gemma.md`'s Phase-B and
     /// the reference's `dg_canvas_embed`): softmaxes the previous step's canvas logits over the
@@ -259,10 +293,10 @@ pub enum Op {
         /// per-head CopyStrided dispatch.
         x_stride: u32,
     },
-    /// Fused per-head RMSNorm + SiLU gate multiply: `QkNorm` immediately followed by an
-    /// `Op::GatedAct` (`Activation::Silu`) consuming QkNorm's own output (qwen35's DeltaNet
-    /// silu-gated RMSNorm — see docs/qwen35.md). One pass: for each of `rows * n_head` heads,
-    /// `dst[i] = (x[i] * rms_scale * weight[i]) * silu(gate[i])` where `rms_scale =
+    /// Fused per-head RMSNorm + gate multiply: `QkNorm` immediately followed by an
+    /// `Op::GatedAct` consuming QkNorm's own output. Qwen3.5 uses `Activation::Silu`; Qwen3.8
+    /// uses `Activation::Sigmoid`. One pass: for each of `rows * n_head` heads,
+    /// `dst[i] = (x[i] * rms_scale * weight[i]) * act(gate[i])` where `rms_scale =
     /// 1/sqrt(mean_head(x^2) + eps)` and `i` ranges over the head's `head_dim` elements. `gate` is
     /// a same-shape `[rows, n_head*head_dim]` buffer, indexed by the SAME flat element position as
     /// `x` (not a separate per-head layout). In place when `dst == x`.
@@ -282,6 +316,7 @@ pub enum Op {
         n_head: u32,
         head_dim: u32,
         eps: f32,
+        act: Activation,
     },
     /// RoPE over the first `rope_dim` of each head; dims past `rope_dim` pass through unrotated.
     /// `positions` is an i32 tensor of length `rows`. `freq_factors`, if present, divides per-pair
@@ -399,6 +434,26 @@ pub enum Op {
         cache: TensorId,
         rows: u32,
         row_stride: u32,
+        pos: u32,
+    },
+    /// Qwen3.8 QSA projection prepare. `qk` contains one concatenated
+    /// `[indexer query heads, raw index key]` row per token. The op writes the raw key into the
+    /// persistent F16 ring and emits the RMS-normalised, RoPE-applied F16 query in one pass.
+    /// `positions4` selects IMROPE; otherwise `positions` supplies ordinary text positions.
+    QsaPrepare {
+        qk: TensorId,
+        q_norm: TensorId,
+        positions: TensorId,
+        positions4: Option<TensorId>,
+        k_cache: TensorId,
+        q_dst: TensorId,
+        rows: u32,
+        n_head: u32,
+        head_dim: u32,
+        rope_dim: u32,
+        theta: f32,
+        eps: f32,
+        sections: [u32; 4],
         pos: u32,
     },
     /// DeepSeek V4 compressor state update and, on a block boundary, per-channel softmax pooling.
@@ -965,6 +1020,12 @@ pub enum Op {
         n: u32,
         scale: f32,
     },
+    /// Elementwise `dst[i] = max(x[i], 0)` over exactly `n` elements (any dense shape).
+    /// NaNs propagate; negative values, including negative zero, become positive zero.
+    /// Float inputs (F32/F16/BF16), F32 output. `n` must be positive; `x == dst` is legal.
+    /// CPU in-place writes reuse a TensorId; distinct external handles sharing storage are rejected.
+    /// Initially implemented by CPU only; callers select the backend above this IR.
+    Relu { x: TensorId, dst: TensorId, n: u32 },
     /// Elementwise tanh-approximation GELU used by the Qwen3-VL vision FFN and merger.
     Gelu {
         x: TensorId,
@@ -994,6 +1055,32 @@ pub enum Op {
         rows: u32,
         hc: u32,
         n_embd: u32,
+    },
+    /// Qwen3.8 grouped RMSNorm over each residual stream followed by its stream-specific gamma.
+    /// `norm` has `[hc,n_embd]` values instead of the shared `[n_embd]` vector used by RmsNorm.
+    QwenHcNorm {
+        x: TensorId,
+        norm: TensorId,
+        dst: TensorId,
+        rows: u32,
+        hc: u32,
+        n_embd: u32,
+        eps: f32,
+    },
+    /// Qwen3.8 residual injection followed immediately by its grouped RMSNorm and per-stream
+    /// normalization weight. `residual_dst` preserves the injected wide residual for the matching
+    /// post-HC update, while `normed_dst` feeds the low-rank HC projection.
+    QwenHcInjectNorm {
+        residual: TensorId,
+        block: TensorId,
+        gate: TensorId,
+        norm: TensorId,
+        residual_dst: TensorId,
+        normed_dst: TensorId,
+        rows: u32,
+        hc: u32,
+        n_embd: u32,
+        eps: f32,
     },
     /// Qwen3.8 PLE query-dependent value gate. `key` and `query` are grouped-normalized
     /// `[rows,hc,n_embd]`; `value` is `[rows,n_embd]`. For each stream, reduce
@@ -1080,12 +1167,20 @@ pub enum Op {
         dst_prob: TensorId,
         n: u32,
     },
-    /// Device-side stochastic sampling: `dst[0] = sample(x[0..n])` (u32 id bit-pattern in the f32
-    /// slot) via temperature + top-k + top-p, inverse-CDF'd with the uniform draw read from the
-    /// 1-float `u` Input — the host draws u (4 bytes/token) and reads back only the id, the
-    /// `[vocab]` logits never leave the device. Same order of operations as the host sampler
-    /// (top-k select desc → softmax(temp) → nucleus cutoff → CDF walk), so the same `u` picks the
-    /// same token. `top_k` must be `2..=64` (backend kernel bound); the runner gates.
+    /// Apply request-local additive penalties before sampling, in place on `[rows, n]` logits.
+    /// `counts` is persistent F32 `[cohort_rows, n]` generated-token counts. Each four-word
+    /// control row contains presence, frequency, previous committed id (u32 bits, MAX = none),
+    /// and the count-row index (u32 bits). Only that committed id is added before applying
+    /// `logit -= presence + frequency * count` to seen ids. Prompt/draft ids are never counted.
+    SamplingPenalty {
+        x: TensorId,
+        counts: TensorId,
+        control: TensorId,
+        n: u32,
+        rows: u32,
+    },
+    /// Device-side temperature + top-k + top-p sampling using a host-drawn uniform per row.
+    /// Same arithmetic order as the host sampler; `top_k` must be `2..=64`.
     Sample {
         x: TensorId,
         u: TensorId,
@@ -1255,6 +1350,25 @@ pub enum Op {
         /// takes, byte-identical to before this field existed.
         expert_ids: Option<TensorId>,
     },
+    /// Stateless depthwise 1-D cross-correlation, stride 1, with zero padding.
+    /// `x`/`dst` are `[rows, channels]`, `weight` is `[channels, kernel]`:
+    /// `dst[t,c] = sum_j x[t+j-pad_left,c] * weight[c,j]`, with out-of-range x zero.
+    /// All dimensions are positive and `pad_left + pad_right == kernel - 1`, preserving rows.
+    /// Left-only padding is causal; other splits may read future rows. No activation/history.
+    /// Float inputs/weights (F32/F16/BF16), F32 output. Reads finish before any write, so
+    /// `dst` may alias either operand when its descriptor also satisfies the output contract.
+    /// CPU in-place writes reuse a TensorId; distinct external handles sharing storage are rejected.
+    /// Initially implemented by CPU only; callers select the backend above this IR.
+    DepthwiseConv1d {
+        x: TensorId,
+        weight: TensorId,
+        dst: TensorId,
+        rows: u32,
+        channels: u32,
+        kernel: u32,
+        pad_left: u32,
+        pad_right: u32,
+    },
     /// Depthwise causal 1-D conv over `channels` followed by SiLU (qwen35 gated DeltaNet).
     /// Processes `rows` tokens sequentially, carrying the rolling history in `state` across rows and
     /// leaving it updated after the last row. `x`/`dst` are `[rows, channels]`; `weight` is the
@@ -1349,6 +1463,25 @@ pub enum Op {
     },
 }
 
+trait TensorIoList: Extend<TensorId> {
+    fn from_array<const N: usize>(ids: [TensorId; N]) -> Self;
+}
+
+impl TensorIoList for Vec<TensorId> {
+    #[inline]
+    fn from_array<const N: usize>(ids: [TensorId; N]) -> Self {
+        let ids: Box<[TensorId]> = Box::new(ids);
+        ids.into_vec()
+    }
+}
+
+impl<A: smallvec::Array<Item = TensorId>> TensorIoList for smallvec::SmallVec<A> {
+    #[inline]
+    fn from_array<const N: usize>(ids: [TensorId; N]) -> Self {
+        Self::from_slice(&ids)
+    }
+}
+
 #[cfg_attr(infr_profile, infr_prof::instrument)]
 impl Op {
     /// The op's variant name — used by backends for per-op profiling / error messages so the
@@ -1360,6 +1493,8 @@ impl Op {
             Op::LayerNorm { .. } => "LayerNorm",
             Op::Softmax { .. } => "Softmax",
             Op::Linear { .. } => "Linear",
+            Op::LinearPair { .. } => "LinearPair",
+            Op::QwenHcDownInject { .. } => "QwenHcDownInject",
             Op::QkNorm { .. } => "QkNorm",
             Op::GatedRmsNorm { .. } => "GatedRmsNorm",
             Op::Rope { .. } => "Rope",
@@ -1367,6 +1502,7 @@ impl Op {
             Op::QkNormRope { .. } => "QkNormRope",
             Op::QkNormMrope { .. } => "QkNormMrope",
             Op::WriteKv { .. } => "WriteKv",
+            Op::QsaPrepare { .. } => "QsaPrepare",
             Op::Dsv4Compress { .. } => "Dsv4Compress",
             Op::Dsv4CacheWrite { .. } => "Dsv4CacheWrite",
             Op::Dsv4Indexer { .. } => "Dsv4Indexer",
@@ -1387,9 +1523,12 @@ impl Op {
             Op::AddBias { .. } => "AddBias",
             Op::Scale { .. } => "Scale",
             Op::Silu { .. } => "Silu",
+            Op::Relu { .. } => "Relu",
             Op::Gelu { .. } => "Gelu",
             Op::QwenHcMix { .. } => "QwenHcMix",
+            Op::QwenHcNorm { .. } => "QwenHcNorm",
             Op::QwenHcInject { .. } => "QwenHcInject",
+            Op::QwenHcInjectNorm { .. } => "QwenHcInjectNorm",
             Op::QwenPleGate { .. } => "QwenPleGate",
             Op::MulVec { .. } => "MulVec",
             Op::HeadwiseSigmoidMul { .. } => "HeadwiseSigmoidMul",
@@ -1397,12 +1536,14 @@ impl Op {
             Op::Argmax { .. } => "Argmax",
             Op::ArgmaxProb { .. } => "ArgmaxProb",
             Op::Sample { .. } => "Sample",
+            Op::SamplingPenalty { .. } => "SamplingPenalty",
             Op::EmbedGather { .. } => "EmbedGather",
             Op::GatherI32 { .. } => "GatherI32",
             Op::Copy { .. } => "Copy",
             Op::CopyStrided { .. } => "CopyStrided",
             Op::MoeFfn { .. } => "MoeFfn",
             Op::Conv1dSilu { .. } => "Conv1dSilu",
+            Op::DepthwiseConv1d { .. } => "DepthwiseConv1d",
             Op::DeltaNet { .. } => "DeltaNet",
             Op::Kda { .. } => "Kda",
             Op::MoeSharedExpertAdd { .. } => "MoeSharedExpertAdd",
@@ -1418,6 +1559,117 @@ impl Op {
     /// (`dst == x`, a `+=`, or a stateful `state`/`cache` write) appears in BOTH lists: it is read
     /// and written. Kept exhaustive (no `_` arm) so a new [`Op`] variant forces a decision here.
     pub fn io(&self) -> (Vec<TensorId>, Vec<TensorId>) {
+        self.io_lists()
+    }
+
+    /// The same exhaustive I/O definition, kept inline for repeated graph scans. New ops with
+    /// more operands can spill safely instead of imposing a fixed arity limit.
+    pub fn io_inline(
+        &self,
+    ) -> (
+        smallvec::SmallVec<[TensorId; 8]>,
+        smallvec::SmallVec<[TensorId; 3]>,
+    ) {
+        self.io_lists()
+    }
+
+    /// Validate the dense, stateless CPU primitives against their declared operands.
+    /// Older composite ops retain their backend-specific validation. This must run before
+    /// provisioning tensors: `TensorDesc::numel` itself does not check overflow.
+    pub fn validate(&self, graph: &Graph) -> crate::error::Result<()> {
+        use crate::error::Error;
+        use crate::tensor::DType;
+
+        let invalid = |msg: &str| Error::backend(format!("{}: invalid shape: {msg}", self.kind()));
+        let tensor = |id: TensorId| {
+            graph
+                .tensors
+                .get(id.0 as usize)
+                .ok_or_else(|| invalid("undeclared tensor handle"))
+        };
+        let numel = |desc: &TensorDesc| -> crate::error::Result<usize> {
+            let n = desc
+                .shape
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .ok_or_else(|| invalid("element count overflow"))?;
+            if n == 0 || n.checked_mul(4).is_none_or(|b| b > isize::MAX as usize) {
+                return Err(invalid("empty tensor or F32 workspace byte count overflow"));
+            }
+            Ok(n)
+        };
+        let read = |id: TensorId| -> crate::error::Result<&TensorDesc> {
+            let desc = &tensor(id)?.desc;
+            if !matches!(desc.dtype, DType::F32 | DType::F16 | DType::Bf16) {
+                return Err(Error::Unsupported(format!(
+                    "{}: operands must be F32/F16/BF16",
+                    self.kind()
+                )));
+            }
+            numel(desc)?;
+            Ok(desc)
+        };
+        let write = |id: TensorId| -> crate::error::Result<&TensorDesc> {
+            let decl = tensor(id)?;
+            if decl.kind == TensorKind::Weight {
+                return Err(invalid("destination is a read-only Weight"));
+            }
+            if decl.desc.dtype != DType::F32 {
+                return Err(Error::Unsupported(format!(
+                    "{}: destination must be F32",
+                    self.kind()
+                )));
+            }
+            numel(&decl.desc)?;
+            Ok(&decl.desc)
+        };
+        match *self {
+            Op::Relu { x, dst, n } => {
+                if numel(read(x)?)? != n as usize || numel(write(dst)?)? != n as usize {
+                    return Err(invalid("x and dst must each contain exactly n elements"));
+                }
+            }
+            Op::DepthwiseConv1d {
+                x,
+                weight,
+                dst,
+                rows,
+                channels,
+                kernel,
+                pad_left,
+                pad_right,
+            } => {
+                if rows == 0 || channels == 0 || kernel == 0 {
+                    return Err(invalid("rows, channels and kernel must be positive"));
+                }
+                if pad_left.checked_add(pad_right) != Some(kernel - 1) {
+                    return Err(invalid(
+                        "pad_left + pad_right must equal kernel - 1 (without overflow)",
+                    ));
+                }
+                let shape = [rows as usize, channels as usize];
+                if read(x)?.shape.as_slice() != shape || write(dst)?.shape.as_slice() != shape {
+                    return Err(invalid("x and dst must be [rows, channels]"));
+                }
+                if read(weight)?.shape.as_slice() != [channels as usize, kernel as usize] {
+                    return Err(invalid("weight must be [channels, kernel]"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn io_lists<R, W>(&self) -> (R, W)
+    where
+        R: TensorIoList,
+        W: TensorIoList,
+    {
+        // Each caller constructs its own container directly; the Vec API does not pay for an
+        // intermediate SmallVec. Operand order and optional state handles have one definition.
+        macro_rules! vec {
+            ($($id:expr),* $(,)?) => { TensorIoList::from_array([$($id),*]) };
+        }
         match *self {
             Op::RmsNorm { x, weight, dst, .. } => (vec![x, weight], vec![dst]),
             Op::RmsNormAdd { x, weight, dst, .. } => (vec![x, weight, dst], vec![dst]),
@@ -1431,13 +1683,32 @@ impl Op {
             Op::Softmax {
                 x, dst, scale_buf, ..
             } => {
-                let mut r = vec![x];
+                let mut r: R = vec![x];
                 r.extend(scale_buf);
                 (r, vec![dst])
             }
             Op::Linear { x, weight, dst, .. } => (vec![x, weight], vec![dst]),
+            Op::LinearPair {
+                x,
+                weight_a,
+                weight_b,
+                dst_a,
+                dst_b,
+                ..
+            } => (vec![x, weight_a, weight_b], vec![dst_a, dst_b]),
+            Op::QwenHcDownInject {
+                x,
+                down_weight,
+                inject_weight,
+                low_dst,
+                inject_dst,
+                ..
+            } => (
+                vec![x, down_weight, inject_weight],
+                vec![low_dst, inject_dst],
+            ),
             Op::QkNorm { x, weight, dst, .. } => {
-                let mut r = vec![x];
+                let mut r: R = vec![x];
                 r.extend(weight);
                 (r, vec![dst])
             }
@@ -1455,7 +1726,7 @@ impl Op {
                 freq_factors,
                 ..
             } => {
-                let mut r = vec![x, positions];
+                let mut r: R = vec![x, positions];
                 r.extend(freq_factors);
                 (r, vec![dst])
             }
@@ -1475,7 +1746,7 @@ impl Op {
                 freq_factors,
                 ..
             } => {
-                let mut r = vec![x, weight, positions];
+                let mut r: R = vec![x, weight, positions];
                 r.extend(freq_factors);
                 (r, vec![dst])
             }
@@ -1487,6 +1758,19 @@ impl Op {
                 ..
             } => (vec![x, weight, positions4], vec![dst]),
             Op::WriteKv { src, cache, .. } => (vec![src, cache], vec![cache]),
+            Op::QsaPrepare {
+                qk,
+                q_norm,
+                positions,
+                positions4,
+                k_cache,
+                q_dst,
+                ..
+            } => {
+                let mut reads: R = vec![qk, q_norm, positions, k_cache];
+                reads.extend(positions4);
+                (reads, vec![k_cache, q_dst])
+            }
             Op::Dsv4Compress {
                 values,
                 scores,
@@ -1497,7 +1781,7 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut r = vec![values, scores, ape, norm, state];
+                let mut r: R = vec![values, scores, ape, norm, state];
                 r.extend(freq_factors);
                 (r, vec![state, dst])
             }
@@ -1516,7 +1800,7 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut r = vec![raw_cache, comp_cache];
+                let mut r: R = vec![raw_cache, comp_cache];
                 r.extend(indices);
                 (r, vec![dst])
             }
@@ -1529,7 +1813,7 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut reads = vec![q, k_cache, block_cache, k_norm];
+                let mut reads: R = vec![q, k_cache, block_cache, k_norm];
                 reads.extend(positions4);
                 (reads, vec![block_cache, dst])
             }
@@ -1557,7 +1841,7 @@ impl Op {
                 sinks,
                 ..
             } => {
-                let mut r = vec![q, k_cache, v_cache];
+                let mut r: R = vec![q, k_cache, v_cache];
                 r.extend(sinks);
                 (r, vec![dst])
             }
@@ -1570,7 +1854,7 @@ impl Op {
                 key_bias,
                 ..
             } => {
-                let mut r = vec![q, k_cache, wk_b, wv_b];
+                let mut r: R = vec![q, k_cache, wk_b, wv_b];
                 r.extend(key_bias);
                 (r, vec![dst])
             }
@@ -1590,10 +1874,9 @@ impl Op {
                 gates,
                 ..
             } => {
-                let mut w = vec![pre];
+                let mut w: W = vec![pre];
                 if let Some(HyperGates { post, comb }) = gates {
-                    w.push(post);
-                    w.push(comb);
+                    w.extend([post, comb]);
                 }
                 (vec![mixes, scale, base], w)
             }
@@ -1614,8 +1897,10 @@ impl Op {
             Op::AddBias { x, bias, dst, .. } => (vec![x, bias], vec![dst]),
             Op::Scale { x, dst, .. } => (vec![x], vec![dst]),
             Op::Silu { x, dst, .. } => (vec![x], vec![dst]),
+            Op::Relu { x, dst, .. } => (vec![x], vec![dst]),
             Op::Gelu { x, dst, .. } => (vec![x], vec![dst]),
             Op::QwenHcMix { x, gate, dst, .. } => (vec![x, gate], vec![dst]),
+            Op::QwenHcNorm { x, norm, dst, .. } => (vec![x, norm], vec![dst]),
             Op::QwenHcInject {
                 residual,
                 block,
@@ -1623,6 +1908,18 @@ impl Op {
                 dst,
                 ..
             } => (vec![residual, block, gate], vec![dst]),
+            Op::QwenHcInjectNorm {
+                residual,
+                block,
+                gate,
+                norm,
+                residual_dst,
+                normed_dst,
+                ..
+            } => (
+                vec![residual, block, gate, norm],
+                vec![residual_dst, normed_dst],
+            ),
             Op::QwenPleGate {
                 key,
                 query,
@@ -1641,6 +1938,9 @@ impl Op {
                 ..
             } => (vec![x], vec![dst_id, dst_prob]),
             Op::Sample { x, u, dst, .. } => (vec![x, u], vec![dst]),
+            Op::SamplingPenalty {
+                x, counts, control, ..
+            } => (vec![x, counts, control], vec![x, counts]),
             Op::EmbedGather {
                 ids, table, dst, ..
             } => (vec![ids, table], vec![dst]),
@@ -1661,11 +1961,12 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut r = vec![x, router_x, router, gate_exps, up_exps, down_exps];
+                let mut r: R = vec![x, router_x, router, gate_exps, up_exps, down_exps];
                 r.extend(down_scale);
                 r.extend(expert_ids);
                 (r, vec![dst])
             }
+            Op::DepthwiseConv1d { x, weight, dst, .. } => (vec![x, weight], vec![dst]),
             Op::Conv1dSilu {
                 x,
                 weight,
@@ -1674,7 +1975,7 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut writes = vec![state, dst];
+                let mut writes: W = vec![state, dst];
                 writes.extend(state_trace);
                 (vec![x, weight, state], writes)
             }
@@ -1691,7 +1992,7 @@ impl Op {
                 dst,
                 ..
             } => {
-                let mut writes = vec![state, dst];
+                let mut writes: W = vec![state, dst];
                 writes.extend(state_trace);
                 (vec![q, k, v, b, a, a_coef, dt_bias, state], writes)
             }
@@ -1768,6 +2069,9 @@ pub struct Graph {
     pub sequence_spans: Vec<SequenceSpan>,
     /// Decode-only scheduling hints. Empty for models without a validated next-layer predictor.
     pub moe_prefetch_hints: Vec<MoePrefetchHint>,
+    /// Model-tuned resident rolling-submit depth. The Vulkan backend uses this only when the
+    /// engine setting is automatic (0); an explicit engine value remains authoritative.
+    pub resident_submit_layers: Option<usize>,
     /// Producer-set opt-out of the Vulkan record-once decode replay: `true` forces the
     /// per-execute STATIC path even for an otherwise replay-eligible single-token decode.
     ///
@@ -1799,6 +2103,16 @@ pub struct Graph {
     /// for prefill by ALSO unlocking it for MTP verify — which is what broke token-identity. See
     /// `infr_vulkan::adapter`'s `mrow_int8_dtype_ok` for the consumer.
     pub mtp_verify: bool,
+    /// This graph is a Prefill chunk followed immediately by another chunk in the same pager
+    /// phase. Backends may use the hint to pre-position weights only; model execution and state
+    /// updates remain strictly chunk ordered.
+    pub prefill_next_chunk: bool,
+    /// Final context depth of this Prefill transaction, including a reused prefix. Allows scratch
+    /// to stay stable across chunks without pricing the whole configured context window.
+    pub prefill_target_tokens: Option<usize>,
+    /// Runtime envelope selected at the transaction boundary. Reapplied after a small dense-prefix
+    /// chunk or an auxiliary graph temporarily returns the pager to Decode interpretation.
+    pub prefill_runtime_reserve_bytes: Option<u64>,
     /// Memoized [`Self::in_place_inputs`] — a graph invariant (which KV-cache `Input`s the ops
     /// mutate in place), computed lazily on first query and reused. `execute` calls it PER TOKEN;
     /// without this it re-scanned every op and re-allocated a `HashSet` each call. Interior-mutable
@@ -1830,6 +2144,9 @@ impl Graph {
                 match op {
                     Op::WriteKv { cache, .. } => {
                         set.insert(*cache);
+                    }
+                    Op::QsaPrepare { k_cache, .. } => {
+                        set.insert(*k_cache);
                     }
                     Op::Dsv4Compress { state, .. } => {
                         set.insert(*state);
@@ -1948,6 +2265,137 @@ impl Graph {
 mod tests {
     use super::*;
     use crate::tensor::{DType, TensorDesc};
+
+    #[test]
+    fn linear_pair_declares_both_outputs_and_keeps_activation_live() {
+        for dtype in [DType::F32, DType::Q8_0] {
+            for rows in [1, 2, 8, 128, 2048] {
+                let mut graph = Graph::new();
+                let x = graph.internal(TensorDesc::new(vec![rows, 2560], DType::F32));
+                let weight_a = graph.weight(TensorDesc::new(vec![48, 2560], dtype));
+                let weight_b = graph.weight(TensorDesc::new(vec![48, 2560], dtype));
+                let dst_a = graph.internal(TensorDesc::new(vec![rows, 48], DType::F32));
+                let dst_b = graph.internal(TensorDesc::new(vec![rows, 48], DType::F32));
+                let op = Op::LinearPair {
+                    x,
+                    weight_a,
+                    weight_b,
+                    dst_a,
+                    dst_b,
+                    m: rows as u32,
+                    in_f: 2560,
+                    out_f: 48,
+                };
+                assert_eq!(op.io(), (vec![x, weight_a, weight_b], vec![dst_a, dst_b]));
+                graph.push(op);
+                assert!(graph.in_place_inputs().is_empty());
+                assert_ne!(x, dst_a);
+                assert_ne!(x, dst_b);
+                assert_ne!(dst_a, dst_b);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_io_keeps_maximal_stateful_and_optional_operands_on_stack() {
+        let t = TensorId;
+        for rows in [1, 2, 4, 8, 32, 2048, 4096] {
+            for optional in [false, true] {
+                let trace = optional.then_some(t(9));
+                let cases = [
+                    (
+                        Op::DeltaNet {
+                            q: t(0),
+                            k: t(1),
+                            v: t(2),
+                            b: t(3),
+                            a: t(4),
+                            a_coef: t(5),
+                            dt_bias: t(6),
+                            state: t(7),
+                            state_trace: trace,
+                            dst: t(8),
+                            rows,
+                            n_vhead: 32,
+                            n_khead: 16,
+                            head_k: 128,
+                            head_v: 128,
+                            eps: 1e-6,
+                            src_stride: 0,
+                        },
+                        (0..8).map(t).collect::<Vec<_>>(),
+                        if optional {
+                            vec![t(7), t(8), t(9)]
+                        } else {
+                            vec![t(7), t(8)]
+                        },
+                    ),
+                    (
+                        Op::QsaPrepare {
+                            qk: t(0),
+                            q_norm: t(1),
+                            positions: t(2),
+                            k_cache: t(3),
+                            q_dst: t(4),
+                            positions4: trace,
+                            rows,
+                            n_head: 16,
+                            head_dim: 128,
+                            rope_dim: 64,
+                            theta: 1e4,
+                            eps: 1e-6,
+                            sections: [16; 4],
+                            pos: 150_000,
+                        },
+                        if optional {
+                            vec![t(0), t(1), t(2), t(3), t(9)]
+                        } else {
+                            (0..4).map(t).collect()
+                        },
+                        vec![t(3), t(4)],
+                    ),
+                    (
+                        Op::HyperConnectMix {
+                            mixes: t(0),
+                            scale: t(1),
+                            base: t(2),
+                            pre: t(3),
+                            gates: optional.then_some(HyperGates {
+                                post: t(4),
+                                comb: t(5),
+                            }),
+                            rows,
+                            hc: 4,
+                            eps: 1e-6,
+                            n_iter: 20,
+                        },
+                        vec![t(0), t(1), t(2)],
+                        if optional {
+                            vec![t(3), t(4), t(5)]
+                        } else {
+                            vec![t(3)]
+                        },
+                    ),
+                ];
+                for (op, expected_reads, expected_writes) in cases {
+                    let (reads, writes) = op.io_inline();
+                    assert!(!reads.spilled() && !writes.spilled());
+                    assert_eq!(reads.as_slice(), expected_reads);
+                    assert_eq!(writes.as_slice(), expected_writes);
+                    assert_eq!(op.io(), (expected_reads, expected_writes));
+                }
+            }
+        }
+        let duplicate = Op::Add {
+            a: t(0),
+            b: t(0),
+            dst: t(0),
+            n: 8,
+        };
+        let (reads, writes) = duplicate.io_inline();
+        assert_eq!(reads.as_slice(), [t(0), t(0)]);
+        assert_eq!(writes.as_slice(), [t(0)]);
+    }
 
     /// `Op::io` reports the exact read/write handles — the contract the multi-device pipeline
     /// executor infers each op's device and cut tensors from.
@@ -2132,6 +2580,22 @@ mod tests {
             pos: 0,
             sinks: None,
         });
+        g.push(Op::QsaPrepare {
+            qk: t(10),
+            q_norm: t(11),
+            positions: t(12),
+            positions4: None,
+            k_cache: t(13),
+            q_dst: t(14),
+            rows: 1,
+            n_head: 1,
+            head_dim: 8,
+            rope_dim: 8,
+            theta: 10_000.0,
+            eps: 1e-6,
+            sections: [2, 1, 1, 0],
+            pos: 0,
+        });
         // A non-KV op must NOT contribute any in-place input.
         g.push(Op::Add {
             a: t(9),
@@ -2140,7 +2604,7 @@ mod tests {
             n: 8,
         });
 
-        let want: std::collections::HashSet<TensorId> = [t(6), t(8)].into_iter().collect();
+        let want: std::collections::HashSet<TensorId> = [t(6), t(8), t(13)].into_iter().collect();
         let first = g.in_place_inputs();
         assert_eq!(first, &want);
 

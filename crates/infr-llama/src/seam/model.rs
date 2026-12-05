@@ -4,11 +4,15 @@ use crate::*;
 use anyhow::{anyhow, Result};
 use infr_chat::{render_chat_jinja, render_chat_user};
 use infr_core::backend::Backend;
-use infr_core::DType;
+use infr_core::{DType, WeightSource};
 use infr_cpu::CpuBackend;
 use infr_gguf::Gguf;
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+#[cfg(test)]
+#[path = "prefix_reuse_tests.rs"]
+mod prefix_reuse_tests;
 
 /// The placement/dispatch choices a Vulkan bench run actually settled on — reported next to the
 /// throughput figure by [`SeamModel::bench_vulkan`]'s caller.
@@ -79,10 +83,6 @@ pub struct SeamModel {
     token_embd: std::sync::OnceLock<Vec<f32>>,
     per_layer_embd: Option<PerLayerEmbd>,
     tokenizer: Tokenizer,
-    /// Memoized resident weight footprint (a full tensor-metadata scan). The session-open clamp
-    /// path recomputes this 2-3× (`kv_fit_ctx` → `kv_fit_ctx_fmt`, the auto-q8 re-probe, then the
-    /// clamp log line) — cache it so the scan runs once per model. See [`SeamModel::footprint`].
-    footprint: std::sync::OnceLock<crate::weights::WeightFootprint>,
 }
 
 /// The conversation SLOTS a persistent GPU seam session owns: up to `INFR_KV_SLOTS` (default 4)
@@ -141,6 +141,10 @@ fn checkpoint_boundary(prompt: &[u32], hint: &[u32]) -> Option<usize> {
         .then_some(common)
 }
 
+fn benchmark_frontier_boundary(prompt_len: usize) -> Option<usize> {
+    prompt_len.checked_sub(1).filter(|&boundary| boundary > 0)
+}
+
 /// Open a Vulkan backend on physical device `dev`: `Some(idx)` pins `VulkanN`
 /// ([`infr_vulkan::VulkanBackend::new_on_with`], bypassing `device.dev`/the discrete-default rule
 /// for the multi-device path), `None` is the historical default
@@ -195,6 +199,24 @@ impl<B, X> DenseSession<B, X> {
     /// and every session-driven path read their knobs from instead of the process environment.
     pub fn cfg(&self) -> &std::sync::Arc<crate::EngineConfig> {
         &self.cfg
+    }
+
+    /// Read-only benchmark attribution for the backend actually bound by this session.
+    pub fn benchmark_capabilities(&self) -> infr_core::backend::Capabilities
+    where
+        B: Backend,
+    {
+        self.be.capabilities()
+    }
+
+    /// Report only uniform allocated formats; uninitialized or mixed pools remain unknown.
+    pub fn benchmark_kv_formats(&self) -> Option<(DType, DType)> {
+        if self.pool.slots.iter().any(Option::is_none) {
+            return None;
+        }
+        let mut formats = self.pool.slots.iter().flatten().map(|kv| kv.kv_formats());
+        let first = formats.next()?;
+        formats.all(|format| format == first).then_some(first)
     }
 }
 
@@ -414,7 +436,7 @@ impl SeamModel {
             Some(p) => Tokenizer::from_file(p).map_err(|e| anyhow!("load tokenizer: {e}"))?,
             None => build_tokenizer(&g)?,
         };
-        add_chat_eos(&mut cfg, &tokenizer);
+        cfg.eos_ids = resolve_chat_eos(g.metadata(), &tokenizer, cfg.eos);
         if cfg.qwen4exp {
             cfg.qwen4_think_start = tokenizer.token_to_id("<think>");
             cfg.qwen4_think_end = tokenizer.token_to_id("</think>");
@@ -435,7 +457,6 @@ impl SeamModel {
             token_embd: std::sync::OnceLock::new(),
             per_layer_embd,
             tokenizer,
-            footprint: std::sync::OnceLock::new(),
         })
     }
 
@@ -446,22 +467,13 @@ impl SeamModel {
         &self.ecfg
     }
 
-    /// The model's resident weight footprint, computed once and memoized (see the `footprint`
-    /// field). `WeightFootprint` is `Copy`, so callers get it by value.
-    fn footprint(&self) -> crate::weights::WeightFootprint {
-        *self
-            .footprint
-            .get_or_init(|| crate::weights::weight_footprint(&self.gguf))
-    }
-
     /// Bytes the pre-load context fit must hold aside before KV. Dense models keep every weight;
     /// MoE sessions keep only fixed weights/reserves and require one pageable Expert layer in the
     /// elastic arena. The production binder uses these same reserve terms.
-    fn ctx_fit_reserves(&self, fp: crate::weights::WeightFootprint) -> (u64, u64) {
+    fn ctx_fit_reserves(&self, plan: &super::VulkanWeightPlan) -> (u64, u64) {
         if self.cfg.moe.is_some() {
-            let fixed = fp
-                .dense
-                .saturating_add(crate::seam::resident_weight_packing_margin(fp.dense))
+            let fixed = plan
+                .fixed_bytes
                 .saturating_add(crate::seam::session_load_driver_reserve(
                     &self.cfg, &self.ecfg,
                 ))
@@ -471,7 +483,7 @@ impl SeamModel {
                 crate::seam::moe_prefill_floor_bytes(&self.gguf, &self.cfg),
             )
         } else {
-            (fp.total(), 0)
+            (plan.resident_bytes, 0)
         }
     }
 
@@ -557,7 +569,7 @@ impl SeamModel {
         let scope = crate::seam::PlacementScope::enter(pins.clone());
         // A pure recurrent-state arch has no per-token KV to size a fraction of — fall back to
         // the trained context (same shape as the default path's `kv_per_tok == 0` escape).
-        let fit = self.kv_fit_ctx(&vk).unwrap_or(self.cfg.n_ctx_train);
+        let fit = self.kv_fit_ctx(&vk)?.unwrap_or(self.cfg.n_ctx_train);
         drop(scope);
         let max_ctx = ((fit as f64 * frac) as usize).max(1024);
         Ok(DenseVulkanSession {
@@ -594,7 +606,10 @@ impl SeamModel {
     /// the backstop for those. MoE expert paging is modeled as its fixed resident bytes plus the
     /// one-layer Expert arena floor; runtime scratch reuses that same elastic arena.
     fn clamp_default_ctx(&self, vk: &infr_vulkan::VulkanBackend, want: usize) -> Result<usize> {
-        let Some(fit) = self.kv_fit_ctx(vk) else {
+        let plan = super::vulkan_weight_plan(vk, &self.gguf, &self.cfg, &self.ecfg)?;
+        let room = vk.alloc_room();
+        let Some(fit) = self.kv_fit_ctx_fmt_in_plan(vk, crate::seam::kv_auto_q8(), &plan, room)
+        else {
             return Ok(want); // pure recurrent-state arch: no per-token KV to size.
         };
         if fit >= want {
@@ -608,7 +623,9 @@ impl SeamModel {
             && !crate::seam::kv_default_q8(&self.cfg, &self.ecfg)
             && crate::seam::kv_unset(&self.ecfg)
             && crate::seam::kv_q8_layout_ok(&self.cfg);
-        let fit_q8 = may_auto_q8.then(|| self.kv_fit_ctx_fmt(vk, true)).flatten();
+        let fit_q8 = may_auto_q8
+            .then(|| self.kv_fit_ctx_fmt_in_plan(vk, true, &plan, room))
+            .flatten();
         if fit_q8.is_some_and(|f| f >= want) {
             crate::seam::pin_kv_auto_q8();
             tracing::warn!(
@@ -655,14 +672,12 @@ impl SeamModel {
             );
             return Ok(f8);
         }
-        let vram = vk.vram();
-        let fp = self.footprint();
+        let (fixed, _) = self.ctx_fit_reserves(&plan);
         // Refuse rung: the BEST cache this model may pick on its own (q8_0 when the user set no
         // format, else the format they did set) cannot serve even a minimally-useful window.
         let best = fit.max(fit_q8.unwrap_or(0));
         if best < crate::seam::MIN_SESSION_CTX {
-            let (fixed, _) = self.ctx_fit_reserves(fp);
-            let free = vram.available.saturating_sub(fixed);
+            let free = room.saturating_sub(fixed);
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             let (k_fmt, v_fmt) = self.kv_fit_fmts(false);
             let need = crate::seam::kv_bytes_estimate_fmt(
@@ -679,7 +694,7 @@ impl SeamModel {
                  fits at {k_fmt:?}/{v_fmt:?} KV : {fit} tokens\n  \
                  fits at q8_0 KV     : {}\n  \
                  KV cache needed     : {:.2} GiB at {want} tokens in {k_fmt:?}/{v_fmt:?}\n  \
-                 free after fixed    : {:.2} GiB ({:.2} GiB {} - {:.2} GiB fixed/reserved)\n\
+                 free after fixed    : {:.2} GiB ({:.2} GiB allocatable - {:.2} GiB fixed/reserved)\n\
                  Try a smaller window (--ctx N / INFR_CTX=N), an explicitly quantized cache \
                  (INFR_KV_TYPE_K=q8_0 INFR_KV_TYPE_V=q8_0), INFR_KV_OVERFLOW=1 to place the cache \
                  in system RAM, or a smaller quant of the model.",
@@ -689,24 +704,22 @@ impl SeamModel {
                 },
                 gib(need),
                 gib(free),
-                gib(vram.available),
-                if vram.live { "free, live" } else { "heap" },
+                gib(room),
                 gib(fixed),
             ));
         }
         tracing::warn!(
             "ctx clamp: default context {want} -> {fit} to fit VRAM (fixed/reserved {:.2} GiB vs \
-             {:.2} GiB available{}); set INFR_CTX to override",
-            self.ctx_fit_reserves(fp).0 as f64 / (1u64 << 30) as f64,
-            vram.available as f64 / (1u64 << 30) as f64,
-            if vram.live { ", live" } else { ", total heap" },
+             {:.2} GiB allocatable); set INFR_CTX to override",
+            fixed as f64 / (1u64 << 30) as f64,
+            room as f64 / (1u64 << 30) as f64,
         );
         Ok(fit)
     }
 
     /// The VRAM-fit KV capacity in tokens: the LARGEST context whose KV cache — priced as the
     /// exact allocation the runner will make — plus activation/runtime room still fits the
-    /// device's AVAILABLE memory. Dense models reserve the full weight footprint. MoE models
+    /// device's allocatable room. Dense models reserve the exact resident weight layout. MoE models
     /// reserve only their fixed resident footprint and the pager's exact one-layer elastic floor;
     /// pageable expert payload bytes do not masquerade as resident VRAM here.
     ///
@@ -715,7 +728,7 @@ impl SeamModel {
     /// rung is the reader of that. `None` for a pure recurrent-state arch (no per-token KV).
     /// Extra KV slots (INFR_KV_SLOTS forks) aren't modeled — the alloc-time budget guard remains
     /// the backstop.
-    fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Option<usize> {
+    fn kv_fit_ctx(&self, vk: &infr_vulkan::VulkanBackend) -> Result<Option<usize>> {
         // Price whatever the runner will actually allocate: the auto-q8 pin (if the placement
         // ladder set it earlier in this process) or the automatic/explicit formats.
         self.kv_fit_ctx_fmt(vk, crate::seam::kv_auto_q8())
@@ -726,39 +739,45 @@ impl SeamModel {
     /// clamp's auto-q8 rung asks "would the trained window fit if we quantized the cache?"
     /// BEFORE pinning that choice process-wide.
     ///
-    /// All the arithmetic lives in [`crate::seam::kv_fit_ctx_for`] (GPU-free, unit-tested); this
-    /// only collects the device's VRAM figures and this model's weight footprint and dtypes.
-    fn kv_fit_ctx_fmt(&self, vk: &infr_vulkan::VulkanBackend, auto_q8: bool) -> Option<usize> {
-        let vram = vk.vram();
-        let fp = self.footprint();
+    /// Collect the exact upload layout and the backend's allocatable room before fitting KV.
+    fn kv_fit_ctx_fmt(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        auto_q8: bool,
+    ) -> Result<Option<usize>> {
+        let plan = super::vulkan_weight_plan(vk, &self.gguf, &self.cfg, &self.ecfg)?;
+        Ok(self.kv_fit_ctx_fmt_in_plan(vk, auto_q8, &plan, vk.alloc_room()))
+    }
+
+    /// Reuse one device-specific layout and room snapshot across the default/Q8 fit and diagnostics.
+    fn kv_fit_ctx_fmt_in_plan(
+        &self,
+        vk: &infr_vulkan::VulkanBackend,
+        auto_q8: bool,
+        plan: &super::VulkanWeightPlan,
+        room: u64,
+    ) -> Option<usize> {
         let (k_fmt, v_fmt) = self.kv_fit_fmts(auto_q8);
-        // The snapshot goes in whole: `kv_fit_ctx_for` derives its budget from the allocator's OWN
-        // ceiling (`VramInfo::alloc_room`), not from the raw free figure — the VRAM guard reserves
-        // a fixed headroom below it and refuses anything reaching into it. Budgeting against
-        // `vram.available` planned a context 256 MiB past what could ever be allocated, and — now
-        // that the rest of this math is exact rather than 5%-shy — that overhang landed as a
-        // mid-prefill alloc failure. The placement sweeps derive from the same function, so the
-        // context this validates is one placement will actually take (`seam`'s drift tests).
         let caps = vk.capabilities();
         if self.cfg.moe.is_some() {
-            let (fixed, minimum_elastic) = self.ctx_fit_reserves(fp);
-            crate::seam::kv_fit_ctx_for_moe(
+            let (fixed, minimum_elastic) = self.ctx_fit_reserves(plan);
+            crate::seam::kv_fit_ctx_for_moe_in_room(
                 &self.cfg,
                 &caps,
                 &self.ecfg,
                 fixed,
                 minimum_elastic,
-                &vram,
+                room,
                 k_fmt,
                 v_fmt,
             )
         } else {
-            crate::seam::kv_fit_ctx_for(
+            crate::seam::kv_fit_ctx_for_in_room(
                 &self.cfg,
                 &caps,
                 &self.ecfg,
-                fp.total(),
-                &vram,
+                plan.resident_bytes,
+                room,
                 k_fmt,
                 v_fmt,
             )
@@ -920,7 +939,7 @@ impl SeamModel {
         prompt_tokens: &[u32],
         prefixes: crate::seam::TurnCheckpointPrefixes<'_>,
     ) -> Result<Option<crate::seam::TurnCheckpoint>> {
-        if prefixes.agent.is_none() && prefixes.edit.is_none() {
+        if prefixes.agent.is_none() && prefixes.edit.is_none() && !prefixes.benchmark_frontier {
             return Ok(None);
         }
         let boundary = |prefix: Option<&str>| -> Result<Option<usize>> {
@@ -930,9 +949,14 @@ impl SeamModel {
             let tokens = self.encode(prefix)?;
             Ok(checkpoint_boundary(prompt_tokens, &tokens))
         };
+        let edit = if prefixes.benchmark_frontier {
+            benchmark_frontier_boundary(prompt_tokens.len())
+        } else {
+            boundary(prefixes.edit)?
+        };
         Ok(Some(crate::seam::TurnCheckpoint::new(
             boundary(prefixes.agent)?,
-            boundary(prefixes.edit)?,
+            edit,
         )))
     }
 
@@ -1019,14 +1043,16 @@ impl SeamModel {
     ) -> Result<usize> {
         let n_slots = n_slots.max(1);
         // An explicit token count is the user's demand — honour it verbatim, at any N.
-        if let Some(infr_core::SizeSpec::Bytes(c)) = want {
+        if let Some(infr_core::SizeSpec::Bytes(c) | infr_core::SizeSpec::FrozenAutomaticBytes(c)) =
+            want
+        {
             return Ok((c as usize).max(1));
         }
         if n_slots == 1 && want.is_none() {
             return self.clamp_default_ctx(vk, self.cfg.n_ctx_train);
         }
         let trained = self.cfg.n_ctx_train;
-        let Some(fit) = self.kv_fit_ctx(vk) else {
+        let Some(fit) = self.kv_fit_ctx(vk)? else {
             return Ok(trained); // pure recurrent-state arch: no per-token KV to divide.
         };
         let fitted = match want {
@@ -1047,15 +1073,12 @@ impl SeamModel {
         Ok(ctx)
     }
 
-    /// Detokenize ids back to text (`encode`'s twin, `skip_special_tokens=true` — matches
-    /// [`crate::stream_token`]'s convention so a thinking model's `<|channel>thought`/`<channel|>`
-    /// markers, which aren't in the tokenizer's added-specials set, still come through as text) —
+    /// Detokenize ids back to text (`encode`'s twin). Like [`crate::stream_token`], preserve chat
+    /// protocol syntax even when it is marked special, while filtering other special tokens —
     /// for callers that drive a decode loop directly on token ids (the diffusion decode loop's own
     /// tests) instead of through one of the `generate_*` string-in/string-out helpers.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        self.tokenizer
-            .decode(ids, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, ids).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// DiffusionGemma Phase-1 validation: a causal prefill of `tokens` on the CPU reference
@@ -1210,9 +1233,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-level Vulkan greedy generation: prefill the given prompt token ids and stream each
@@ -1267,9 +1288,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_dense_vulkan_pipeline`](Self::generate_dense_vulkan_pipeline)
@@ -1318,9 +1337,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_dense_vulkan_tp`](Self::generate_dense_vulkan_tp) — raw ids for
@@ -1369,9 +1386,7 @@ impl SeamModel {
             max_new,
             |_| {},
         )?;
-        self.tokenizer
-            .decode(&generated, true)
-            .map_err(|e| anyhow!("decode: {e}"))
+        crate::decode_output(&self.tokenizer, &generated).map_err(|e| anyhow!("decode: {e}"))
     }
 
     /// Token-id twin of [`generate_moe_vulkan_ep`](Self::generate_moe_vulkan_ep) — raw ids for the
@@ -2136,7 +2151,7 @@ impl DiffusionGemmaCpuSession {
         let bind = crate::seam::cpu_upload_bind(&self.be);
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2180,7 +2195,7 @@ impl DiffusionGemmaCpuSession {
         let bind = crate::seam::cpu_upload_bind(&self.be);
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2233,7 +2248,7 @@ impl DiffusionGemmaVulkanSession {
         )?;
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2296,7 +2311,7 @@ impl DiffusionGemmaVulkanSession {
         )?;
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2348,7 +2363,7 @@ impl DiffusionGemmaMetalSession {
         let bind = crate::seam::metal_upload_bind(&self.be);
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2386,7 +2401,7 @@ impl DiffusionGemmaMetalSession {
         let bind = crate::seam::metal_upload_bind(&self.be);
         crate::seam::generate_dense_backend(
             &self.be,
-            &*bind,
+            &bind,
             &model.gguf,
             &model.cfg,
             &model.ecfg,
@@ -2735,7 +2750,7 @@ mod pick_continuation_tests {
 
 #[cfg(test)]
 mod checkpoint_boundary_tests {
-    use super::checkpoint_boundary;
+    use super::{benchmark_frontier_boundary, checkpoint_boundary};
 
     #[test]
     fn accepts_an_exact_strict_prefix() {
@@ -2766,5 +2781,13 @@ mod checkpoint_boundary_tests {
         assert_eq!(checkpoint_boundary(&[10, 20], &[]), None);
         assert_eq!(checkpoint_boundary(&[10, 20], &[10, 20]), None);
         assert_eq!(checkpoint_boundary(&[10, 20], &[99]), None);
+    }
+
+    #[test]
+    fn benchmark_frontier_stops_before_the_unfed_prompt_token() {
+        assert_eq!(benchmark_frontier_boundary(0), None);
+        assert_eq!(benchmark_frontier_boundary(1), None);
+        assert_eq!(benchmark_frontier_boundary(2), Some(1));
+        assert_eq!(benchmark_frontier_boundary(6_144), Some(6_143));
     }
 }

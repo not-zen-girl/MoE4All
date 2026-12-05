@@ -16,6 +16,31 @@ fn main() {
     gen_grids(&out);
     // (source stem, output stem, extra glslc defines)
     let builds: &[(&str, &str, &[&str])] = &[
+        (
+            "native_gemm_mmq_iq4_nl",
+            "native_gemm_mmq_iq4_nl_pair_xp",
+            &["-DIQ4_PAIR_LUT", "-DEXPERT_GRID"],
+        ),
+        (
+            "native_gemm_mmq_iq4_nl",
+            "native_gemm_mmq_iq4_nl_pair_xp32",
+            &["-DIQ4_PAIR_LUT", "-DEXPERT_GRID", "-DBM_TILE=32u"],
+        ),
+        (
+            "native_gemm_mmq_iq4_nl",
+            "native_gemm_mmq_iq4_nl_pair_xpg",
+            &["-DIQ4_PAIR_LUT", "-DEXPERT_GRID", "-DPAGED"],
+        ),
+        (
+            "native_gemm_mmq_iq4_nl",
+            "native_gemm_mmq_iq4_nl_pair_xpg32",
+            &[
+                "-DIQ4_PAIR_LUT",
+                "-DEXPERT_GRID",
+                "-DPAGED",
+                "-DBM_TILE=32u",
+            ],
+        ),
         ("gemm_coopmat_tiled", "gemm_coopmat_tiled", &[]),
         ("gemm_warp", "gemm_warp", &[]),
         ("quant_q8", "quant_q8", &[]),
@@ -256,6 +281,50 @@ fn main() {
         ),
         (
             "attn_decode",
+            "attn_decode_hd256_q8_dynac",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DQ8_CHUNK1024",
+                "-DUSE_PARAMS",
+                "-DSELF_CHUNK",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_i8_dynac",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_I8",
+                "-DPV_F16",
+                "-DQ8_CHUNK1024",
+                "-DUSE_PARAMS",
+                "-DSELF_CHUNK",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_i8_c512_dynac",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_I8",
+                "-DPV_F16",
+                "-DUSE_PARAMS",
+                "-DSELF_CHUNK",
+            ],
+        ),
+        (
+            "attn_decode",
             "attn_decode_hd256_q8_gqa2",
             &[
                 "-DDHD4=64",
@@ -280,6 +349,22 @@ fn main() {
                 "-DPV_F16",
                 "-DQ8_CHUNK1024",
                 "-DGQA4",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_gqa4_dynac",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DQ8_CHUNK1024",
+                "-DGQA4",
+                "-DUSE_PARAMS",
+                "-DSELF_CHUNK",
             ],
         ),
         (
@@ -590,6 +675,15 @@ fn main() {
         // subgroups plus safe final-tile staging fit in 30,912 B; this is a separate shader so
         // the established hd=128 variants remain byte-for-byte untouched.
         ("attn_flash_warp_hd256", "attn_flash_warp_hd256_bm16", &[]),
+        (
+            // Twin WITHOUT `[[unroll]]`: the fully-unrolled IR faults amdvlk's LLPC inside
+            // vkCreateComputePipelines (0xc0000005, amdvlk64.dll+0x2b65705). The recorder picks
+            // this build on the AMD proprietary driver and the unrolled one everywhere else, so
+            // conforming drivers keep the unrolled performance.
+            "attn_flash_warp_hd256",
+            "attn_flash_warp_hd256_bm16_nounroll",
+            &["-DNO_UNROLL"],
+        ),
         ("attn_flash_reg", "attn_flash_reg", &[]),
         // BR=64 tile: 29440 B shared (vs 58880 B) for sub-64 KiB shared devices (NVIDIA, MoltenVK).
         ("attn_flash_reg", "attn_flash_reg_br64", &["-DBR_TILE=64"]),
@@ -621,6 +715,22 @@ fn main() {
             "attn_flash_reg",
             "attn_flash_reg_hd256_br64_cw4",
             &["-DHEAD_DIM=256", "-DBR_TILE=64", "-DCW4"],
+        ),
+        (
+            "attn_flash_reg",
+            "attn_flash_reg_hd256_br64_cw4_pvreuse",
+            &["-DHEAD_DIM=256", "-DBR_TILE=64", "-DCW4", "-DPV_REUSE"],
+        ),
+        (
+            "attn_flash_reg",
+            "attn_flash_reg_hd256_br128_f16score_qk4_pvreuse",
+            &[
+                "-DHEAD_DIM=256",
+                "-DBR_TILE=128",
+                "-DF16_SCORE",
+                "-DQK_ROWS4",
+                "-DPV_REUSE",
+            ],
         ),
         (
             "attn_flash_reg",
@@ -658,6 +768,62 @@ fn main() {
             ],
         ),
         ("attn_flash_combine", "attn_flash_combine", &[]),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_seg_d8",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DKV_SEGMENTED",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_seg_d8_c1024",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DKV_SEGMENTED",
+                "-DQ8_CHUNK1024",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_seg_gqa4",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DKV_SEGMENTED",
+                "-DGQA4",
+            ],
+        ),
+        (
+            "attn_decode",
+            "attn_decode_hd256_q8_seg_gqa4_c1024",
+            &[
+                "-DDHD4=64",
+                "-DKVQ8",
+                "-DKVQ8_D8",
+                "-DLS256",
+                "-DQK_F16",
+                "-DPV_F16",
+                "-DKV_SEGMENTED",
+                "-DGQA4",
+                "-DQ8_CHUNK1024",
+            ],
+        ),
         ("attn_flash_combine_hd256", "attn_flash_combine_hd256", &[]),
         ("attn_softmax", "attn_softmax", &[]),
         ("attn_pv", "attn_pv", &[]),
@@ -690,9 +856,14 @@ fn main() {
         // Decode twin of `rmsnorm`: 1024 threads + vec4 loads in the single rows==1 workgroup, to
         // buy back the memory-level parallelism the 256-thread build lacks (see rmsnorm.comp).
         ("rmsnorm", "rmsnorm_wide", &["-DWIDE"]),
-        // Fused per-head RMSNorm + SiLU gate multiply (qwen35 DeltaNet z-gate, Op::GatedRmsNorm) —
-        // same reduction as `rmsnorm`, one extra buffer + the gate multiply on store.
+        // Fused per-head RMSNorm + gate multiply (Op::GatedRmsNorm): Qwen3.5 uses SiLU and
+        // Qwen3.8 uses Sigmoid. Both preserve the base reduction and fold the gate into the store.
         ("rmsnorm", "rmsnorm_gate", &["-DGATE"]),
+        (
+            "rmsnorm",
+            "rmsnorm_gate_sigmoid",
+            &["-DGATE", "-DGATE_SIGMOID"],
+        ),
         ("rmsnorm", "rmsnorm_add", &["-DADD"]),
         // f16-in/f16-out RMSNorm (llama4's post-rope weightless Q/K L2-norm, `Op::QkNorm` on the
         // f16 rope scratch — `w` stays f32).
@@ -719,6 +890,14 @@ fn main() {
         ("dsv4_indexer_score", "dsv4_indexer_score", &[]),
         ("dsv4_indexer_topk", "dsv4_indexer_topk", &[]),
         ("dsv4_gather", "dsv4_gather", &[]),
+        ("qsa_prepare", "qsa_prepare", &[]),
+        ("qsa_prepare", "qsa_prepare_mrope", &["-DQSA_MROPE"]),
+        ("qsa_prepare", "qsa_prepare_seg", &["-DKV_SEGMENTED"]),
+        (
+            "qsa_prepare",
+            "qsa_prepare_mrope_seg",
+            &["-DQSA_MROPE", "-DKV_SEGMENTED"],
+        ),
         ("qsa_indexer_compress", "qsa_indexer_compress", &[]),
         (
             "qsa_indexer_compress",
@@ -752,6 +931,16 @@ fn main() {
             &["-DKV_SEGMENTED", "-DQSA_SCORE_H4"],
         ),
         (
+            "qsa_indexer_score_tile8",
+            "qsa_indexer_score_h4_t32_seg",
+            &["-DBLOCK_TILE=32", "-DKV_SEGMENTED"],
+        ),
+        (
+            "qsa_indexer_score_tile8",
+            "qsa_indexer_score_h4_t64_seg",
+            &["-DBLOCK_TILE=64", "-DKV_SEGMENTED"],
+        ),
+        (
             "qsa_indexer_score",
             "qsa_indexer_score_decode8",
             &["-DQSA_SCORE_DECODE8"],
@@ -772,9 +961,72 @@ fn main() {
             &["-DQSA_SCORE_DECODE8", "-DQSA_SCORE_H4", "-DKV_SEGMENTED"],
         ),
         ("qsa_indexer_topk", "qsa_indexer_topk", &[]),
+        ("linear_native_q8_pair", "linear_native_q8_pair", &[]),
+        ("silu_mul_quant_q8", "silu_mul_quant_q8", &[]),
+        ("silu_mul_quant_q8", "silu_mul_quant_q8_gu", &["-DFUSED_GU"]),
+        (
+            "qwen_hc_up_mix_e14_wave32",
+            "qwen_hc_up_mix_e14_wave32",
+            &[],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_ordered",
+            &["-DORDERED_COLLECT"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_ordered_scan",
+            &["-DORDERED_COLLECT", "-DPARALLEL_SCAN"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_mask",
+            &["-DORDERED_COLLECT", "-DCOLLECT_MASK"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_mask_scan",
+            &["-DORDERED_COLLECT", "-DCOLLECT_MASK", "-DPARALLEL_SCAN"],
+        ),
+        (
+            "qsa_indexer_topk",
+            "qsa_indexer_topk_scan",
+            &["-DPARALLEL_SCAN"],
+        ),
         ("qsa_indexer_topk_hist", "qsa_indexer_topk_hist", &[]),
         ("qsa_indexer_topk_select", "qsa_indexer_topk_select", &[]),
+        (
+            "qsa_indexer_topk_select",
+            "qsa_indexer_topk_select_scan",
+            &["-DPARALLEL_SCAN"],
+        ),
         ("qsa_indexer_topk_collect", "qsa_indexer_topk_collect", &[]),
+        (
+            "qsa_indexer_topk_collect",
+            "qsa_indexer_topk_collect_ordered",
+            &["-DORDERED_COLLECT"],
+        ),
+        (
+            "qsa_indexer_topk_collect",
+            "qsa_indexer_topk_collect_ordered_scan",
+            &["-DORDERED_COLLECT", "-DPARALLEL_SCAN"],
+        ),
+        (
+            "qsa_indexer_topk_collect",
+            "qsa_indexer_topk_collect_mask",
+            &["-DORDERED_COLLECT", "-DCOLLECT_MASK"],
+        ),
+        (
+            "qsa_indexer_topk_collect",
+            "qsa_indexer_topk_collect_mask_scan",
+            &["-DORDERED_COLLECT", "-DCOLLECT_MASK", "-DPARALLEL_SCAN"],
+        ),
+        (
+            "qsa_indexer_topk_collect",
+            "qsa_indexer_topk_collect_scan",
+            &["-DPARALLEL_SCAN"],
+        ),
         ("qsa_gather", "qsa_gather", &[]),
         ("qsa_gather", "qsa_gather_kq8", &["-DKQ8"]),
         ("qsa_gather", "qsa_gather_vq8", &["-DVQ8"]),
@@ -823,6 +1075,31 @@ fn main() {
             "qsa_attention_batch_q8_seg",
             &["-DKQ8", "-DVQ8", "-DKV_SEGMENTED"],
         ),
+        (
+            "qsa_attention_batch",
+            "qsa_attention_batch_q8_seg_gqa2",
+            &["-DKQ8", "-DVQ8", "-DKV_SEGMENTED", "-DGQA_HEADS=2"],
+        ),
+        (
+            "qsa_attention_batch_gqa12",
+            "qsa_attention_batch_q8_seg_gqa12",
+            &[],
+        ),
+        (
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa12_flash",
+            &[],
+        ),
+        (
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk",
+            &["-DCOOP_QK"],
+        ),
+        (
+            "qsa_attention_batch_gqa12_flash",
+            "qsa_attention_batch_q8_seg_gqa12_flash_cm_qk_pv",
+            &["-DCOOP_QK", "-DCOOP_PV"],
+        ),
         // DeepSeek V4 Sinkhorn hyper-connections (Op::HyperConnectMix / Pre / Post). `-DGATES`
         // adds the `post` + `comb` outputs; without it the mix kernel is `build_hc_head`'s
         // pre-only form, whose `mixes` is the pre chunk alone.
@@ -835,8 +1112,26 @@ fn main() {
         ("gelu", "gelu", &[]),
         ("qk_norm_rope_mrope", "qk_norm_rope_mrope", &[]),
         ("qwen_hc_mix", "qwen_hc_mix", &[]),
+        ("qwen_hc_norm", "qwen_hc_norm", &[]),
         ("qwen_hc_inject", "qwen_hc_inject", &[]),
+        ("qwen_hc_inject_norm", "qwen_hc_inject_norm", &[]),
+        ("qwen_hc_down_inject", "qwen_hc_down_inject", &[]),
+        (
+            "qwen_hc_down_inject",
+            "qwen_hc_down_inject_pf4",
+            &["-DHC_PF=4"],
+        ),
         ("qwen_ple_gate", "qwen_ple_gate", &[]),
+        (
+            "qwen_ple_gate_norm_o07",
+            "qwen_ple_gate_norm_lds2560",
+            &["-DPLE_CACHE_LDS", "-DPLE_DIM_MAX=2560"],
+        ),
+        (
+            "qwen_hc_down_inject",
+            "qwen_hc_down_inject_q8",
+            &["-DHC_INJECT_Q8"],
+        ),
         ("softmax", "softmax", &[]),
         // DiffusionGemma denoise self-conditioning perf: scale read from a device buffer instead
         // of a push constant (see `Op::Softmax::scale_buf`'s doc + `Recorder::softmax_dyn`).
@@ -845,6 +1140,12 @@ fn main() {
         ("kda", "kda", &[]),
         // Strided variant: q/k/v read from single convout buffer with offsets (env-gated).
         ("deltanet_strided", "deltanet_strided", &[]),
+        ("deltanet_fused_chain", "deltanet_fused_norm", &[]),
+        (
+            "deltanet_fused_chain",
+            "deltanet_fused_norm_sigmoid",
+            &["-DGATE_SIGMOID"],
+        ),
         ("deltanet_chunked", "deltanet_chunked", &[]),
         ("deltanet_prep", "deltanet_prep", &[]),
         ("deltanet_gates", "deltanet_gates", &[]),
@@ -860,6 +1161,187 @@ fn main() {
         ("conv1d_silu_par", "conv1d_silu_par", &[]),
         ("conv1d_shift", "conv1d_shift", &[]),
         ("copy_strided", "copy_strided", &[]),
+        ("gpu_resident_check", "gpu_resident_check", &[]),
+        ("gpu_owned_recovery_seed", "gpu_owned_recovery_seed", &[]),
+        ("gpu_resident_dispatch", "gpu_resident_dispatch", &[]),
+        ("gpu_resident_hit_check", "gpu_resident_hit_check", &[]),
+        (
+            "gpu_resident_hit_check_pair",
+            "gpu_resident_hit_check_pair",
+            &[],
+        ),
+        (
+            "gpu_resident_copy_prepare",
+            "gpu_resident_copy_prepare",
+            &[],
+        ),
+        ("gpu_owned_prepare", "gpu_owned_prepare", &[]),
+        ("gpu_owned_prepare_fused", "gpu_owned_prepare_fused", &[]),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused_many_row",
+            &["-DOWNER_TOPK_FUSED", "-DOWNER_TOPK_MANY_ROW"],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused_many_row_overlap",
+            &[
+                "-DOWNER_TOPK_FUSED",
+                "-DOWNER_TOPK_MANY_ROW",
+                "-DCOPY_OVERLAP",
+            ],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_topk_many_row_classify_probe",
+            &[
+                "-DOWNER_TOPK_FUSED",
+                "-DOWNER_TOPK_MANY_ROW",
+                "-DOWNER_TOPK_MANY_ROW_CLASSIFY_PROBE",
+            ],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused_two_row",
+            &["-DOWNER_TOPK_FUSED", "-DOWNER_TOPK_TWO_ROW"],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused_two_row_overlap",
+            &[
+                "-DOWNER_TOPK_FUSED",
+                "-DOWNER_TOPK_TWO_ROW",
+                "-DCOPY_OVERLAP",
+            ],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused",
+            &["-DOWNER_TOPK_FUSED"],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_topk_fused_overlap",
+            &["-DOWNER_TOPK_FUSED", "-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_fused",
+            "gpu_owned_prepare_fused_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        ("gpu_owned_prepare_fast", "gpu_owned_prepare_fast", &[]),
+        (
+            "gpu_owned_prepare_fast",
+            "gpu_owned_prepare_fast_split",
+            &["-DOWNER_SPLIT_PREFLIGHT"],
+        ),
+        (
+            "gpu_owned_prepare_fast",
+            "gpu_owned_prepare_fast_split_overlap",
+            &["-DOWNER_SPLIT_PREFLIGHT", "-DCOPY_OVERLAP"],
+        ),
+        ("gpu_owned_prepare_slow", "gpu_owned_prepare_slow", &[]),
+        (
+            "gpu_owned_prepare_slow",
+            "gpu_owned_prepare_slow_subgroup",
+            &["-DOWNER_SUBGROUP_SCAN"],
+        ),
+        (
+            "gpu_owned_prepare_slow",
+            "gpu_owned_prepare_slow_subgroup_overlap",
+            &["-DOWNER_SUBGROUP_SCAN", "-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_fast",
+            "gpu_owned_prepare_fast_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_slow",
+            "gpu_owned_prepare_slow_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare_reference",
+            "gpu_owned_prepare_reference",
+            &[],
+        ),
+        (
+            "gpu_owned_prepare_reference",
+            "gpu_owned_prepare_reference_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_owned_prepare",
+            "gpu_owned_prepare_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        ("gpu_owned_publish", "gpu_owned_publish", &[]),
+        ("gpu_owned_copy_publish", "gpu_owned_copy_publish", &[]),
+        ("gpu_owned_indirect_jobs", "gpu_owned_indirect_jobs", &[]),
+        (
+            "gpu_owned_copy_publish",
+            "gpu_owned_copy_publish1024",
+            &["-DCOPY_LOCAL=1024"],
+        ),
+        (
+            "gpu_resident_copy_prepare",
+            "gpu_resident_copy_prepare_pair",
+            &["-DVERIFY_PAIR"],
+        ),
+        (
+            "native_gemv_id_verify_pair",
+            "verify_pair_iq2s_nr8",
+            &["-DPAGED", "-DUSE_GRID", "-DFMT_IQ2S", "-DNR=8"],
+        ),
+        (
+            "native_gemv_id_verify_pair",
+            "verify_pair_iq3s_nr1",
+            &["-DPAGED", "-DUSE_GRID", "-DFMT_IQ3S", "-DNR=1"],
+        ),
+        (
+            "native_gemv_id_verify_pair",
+            "verify_pair_iq3s_nr1_shared",
+            &[
+                "-DPAGED",
+                "-DUSE_GRID",
+                "-DFMT_IQ3S",
+                "-DNR=1",
+                "-DSHARED_Q8",
+            ],
+        ),
+        (
+            "gpu_resident_copy_prepare",
+            "gpu_resident_copy_prepare_overlap",
+            &["-DCOPY_OVERLAP"],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "gpu_resident_copy_payload",
+            &[],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "gpu_resident_copy_payload1024",
+            &["-DCOPY_LOCAL=1024"],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "gpu_owned_role_copy",
+            &["-DCOPY_ROLE_FILTER"],
+        ),
+        (
+            "gpu_resident_copy_payload",
+            "gpu_owned_role_copy1024",
+            &["-DCOPY_ROLE_FILTER", "-DCOPY_LOCAL=1024"],
+        ),
+        ("gpu_resident_silu", "gpu_resident_silu", &[]),
+        (
+            "gpu_resident_silu",
+            "gpu_resident_silu_misses",
+            &["-DMOE_MASK_MISSES"],
+        ),
+        ("zero_words", "zero_words", &[]),
         ("mul_sigmoid", "mul_sigmoid", &[]),
         ("add", "add", &[]),
         ("add_bias", "add_bias", &[]),
@@ -875,6 +1357,9 @@ fn main() {
         ("silu_mul_fused", "gelu_mul_fused", &["-DGELU"]),
         ("store_f16", "store_f16", &[]),
         ("store_f16", "store_f16_dyn", &["-DUSE_PARAMS"]),
+        // Narrow projection: exact native-weight widening into bounded F32 scratch.
+        ("weight_f32", "weight_f32_q8_0", &["-DFMT_Q8_0"]),
+        ("weight_f32", "weight_f32_bf16", &["-DFMT_BF16"]),
         // Quantize a KV row into the Q8_0 cache. f32 source (V) + f16 source (un-fused roped K),
         // each with a record-once (pos from params) variant.
         ("store_q8", "store_q8", &[]),
@@ -1013,6 +1498,23 @@ fn main() {
             "linear_f32r_mrow8_v4",
             &["-DMROW=8", "-DVEC4"],
         ),
+        ("linear_f32r", "linear_f32r_pair", &["-DPAIR"]),
+        ("linear_f32r", "linear_f32r_pair_v4", &["-DPAIR", "-DVEC4"]),
+        (
+            "linear_f32r",
+            "linear_f32r_pair_mrow8",
+            &["-DPAIR", "-DMROW=8"],
+        ),
+        (
+            "linear_f32r",
+            "linear_f32r_pair_mrow4_v4",
+            &["-DPAIR", "-DMROW=4", "-DVEC4"],
+        ),
+        (
+            "linear_f32r",
+            "linear_f32r_pair_mrow8_v4",
+            &["-DPAIR", "-DMROW=8", "-DVEC4"],
+        ),
         ("e2b_gate", "e2b_gate", &[]),
         // e2b_proj (fused E2B per-layer proj GEMV+RMSNorm+Add) landed but was NEVER wired into
         // production — the E2B proj side runs unfused; only tests/weight_addr_parity.rs's
@@ -1025,6 +1527,11 @@ fn main() {
         ("attn_combine", "attn_combine", &[]),
         ("attn_combine", "attn_combine_sg", &["-DSUBGROUP_REDUCE"]),
         ("attn_combine", "attn_combine_live", &["-DUSE_LIVE"]),
+        (
+            "attn_combine",
+            "attn_combine_live_hybrid",
+            &["-DUSE_LIVE", "-DSUBGROUP_REDUCE", "-DHYBRID_REDUCE"],
+        ),
         ("attn_live", "attn_live", &[]),
         ("attention_kv", "attention_kv", &[]),
         ("attention_kv", "attention_kv_dyn", &["-DUSE_PARAMS"]),
@@ -1126,6 +1633,16 @@ fn main() {
         ),
         ("qk_norm_rope", "qk_norm_rope_bda", &["-DKV_BDA"]),
         (
+            "qk_norm_rope_q8_segmented",
+            "qk_norm_rope_q8_segmented_q8",
+            &["-DDIRECT_Q8"],
+        ),
+        (
+            "qk_norm_rope_q8_segmented",
+            "qk_norm_rope_q8_segmented_mrope_q8",
+            &["-DMROPE", "-DDIRECT_Q8"],
+        ),
+        (
             "qk_norm_rope",
             "qk_norm_rope_seg",
             &["-DKV_BDA", "-DKV_SEGMENTED"],
@@ -1134,6 +1651,11 @@ fn main() {
             "qk_norm_rope",
             "qk_norm_rope_dyn_bda",
             &["-DUSE_PARAMS", "-DKV_BDA"],
+        ),
+        (
+            "qk_norm_rope",
+            "qk_norm_rope_dyn_q8_bda",
+            &["-DUSE_PARAMS", "-DKV_BDA", "-DKV_Q8"],
         ),
         (
             "qk_norm_rope",
@@ -1162,6 +1684,32 @@ fn main() {
         ),
         // Native-block dequant GEMVs: one .spv per (quant format, residual) from one source.
         ("native_gemv", "native_q8_0", &["-DFMT_Q8_0"]),
+        ("native_gemv_wave32", "native_q8_0_wave32", &["-DFMT_Q8_0"]),
+        (
+            "native_gemv_wave32",
+            "native_q8_0_wave32_nr2",
+            &["-DFMT_Q8_0", "-DNR=2"],
+        ),
+        (
+            "native_gemv_wave32",
+            "native_q8_0_wave32_nr4",
+            &["-DFMT_Q8_0", "-DNR=4"],
+        ),
+        (
+            "native_gemv_wave32",
+            "native_q8_0_wave32_res",
+            &["-DFMT_Q8_0", "-DUSE_RES"],
+        ),
+        (
+            "native_gemv_wave32",
+            "native_q8_0_wave32_nr2_res",
+            &["-DFMT_Q8_0", "-DNR=2", "-DUSE_RES"],
+        ),
+        (
+            "native_gemv_wave32",
+            "native_q8_0_wave32_nr4_res",
+            &["-DFMT_Q8_0", "-DNR=4", "-DUSE_RES"],
+        ),
         ("native_gemv", "native_f16", &["-DFMT_F16"]),
         ("native_gemv", "native_f16_res", &["-DFMT_F16", "-DUSE_RES"]),
         ("native_gemv", "native_bf16", &["-DFMT_BF16"]),
@@ -1413,6 +1961,11 @@ fn main() {
             "native_gemv_mrow",
             "native_mrow_q8_0_m2",
             &["-DFMT_Q8_0", "-DMR=2"],
+        ),
+        (
+            "native_gemv_mrow",
+            "native_mrow_q8_0_m4",
+            &["-DFMT_Q8_0", "-DMR=4"],
         ),
         ("native_gemv_mrow", "native_mrow_bf16", &["-DFMT_BF16"]),
         ("native_gemv_mrow", "native_mrow_q4_0", &["-DFMT_Q4_0"]),
@@ -1756,6 +2309,123 @@ fn main() {
             "native_idm_iq4xs_paged",
             &["-DFMT_IQ4XS", "-DPAGED"],
         ),
+        // Paged IQ codebooks shared by workgroups instead of repeated LDS initialization.
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_paged",
+            &["-DFMT_IQ2S", "-DIQ2_GRID_BUFFER", "-DPAGED"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr2_paged",
+            &["-DFMT_IQ2S", "-DIQ2_GRID_BUFFER", "-DPAGED", "-DNR=2"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr4_paged",
+            &["-DFMT_IQ2S", "-DIQ2_GRID_BUFFER", "-DPAGED", "-DNR=4"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr8_paged",
+            &["-DFMT_IQ2S", "-DIQ2_GRID_BUFFER", "-DPAGED", "-DNR=8"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_paged_shexp",
+            &["-DFMT_IQ2S", "-DIQ2_GRID_BUFFER", "-DPAGED", "-DSHARED_Q8"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr2_paged_shexp",
+            &[
+                "-DFMT_IQ2S",
+                "-DIQ2_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=2",
+            ],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr4_paged_shexp",
+            &[
+                "-DFMT_IQ2S",
+                "-DIQ2_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=4",
+            ],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_buffer_nr8_paged_shexp",
+            &[
+                "-DFMT_IQ2S",
+                "-DIQ2_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=8",
+            ],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_paged",
+            &["-DFMT_IQ3S", "-DIQ3_GRID_BUFFER", "-DPAGED"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr2_paged",
+            &["-DFMT_IQ3S", "-DIQ3_GRID_BUFFER", "-DPAGED", "-DNR=2"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr4_paged",
+            &["-DFMT_IQ3S", "-DIQ3_GRID_BUFFER", "-DPAGED", "-DNR=4"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr8_paged",
+            &["-DFMT_IQ3S", "-DIQ3_GRID_BUFFER", "-DPAGED", "-DNR=8"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_paged_shexp",
+            &["-DFMT_IQ3S", "-DIQ3_GRID_BUFFER", "-DPAGED", "-DSHARED_Q8"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr2_paged_shexp",
+            &[
+                "-DFMT_IQ3S",
+                "-DIQ3_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=2",
+            ],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr4_paged_shexp",
+            &[
+                "-DFMT_IQ3S",
+                "-DIQ3_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=4",
+            ],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq3s_buffer_nr8_paged_shexp",
+            &[
+                "-DFMT_IQ3S",
+                "-DIQ3_GRID_BUFFER",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=8",
+            ],
+        ),
         // Qwen shared-expert decode: routed slots keep their native quant while the final slot
         // reads one fixed Q8_0 shared-expert matrix by BDA. Keep the format set aligned with
         // `paged_moe_shared_at`; Qwen3.8 uses IQ2_S/IQ4_NL/IQ3_S across its mixed-quant banks.
@@ -1783,6 +2453,17 @@ fn main() {
             "native_gemv_id_multi",
             "native_idm_iq2s_paged_shexp",
             &["-DFMT_IQ2S", "-DUSE_GRID", "-DPAGED", "-DSHARED_Q8"],
+        ),
+        (
+            "native_gemv_id_multi",
+            "native_idm_iq2s_nr8_paged_shexp",
+            &[
+                "-DFMT_IQ2S",
+                "-DUSE_GRID",
+                "-DPAGED",
+                "-DSHARED_Q8",
+                "-DNR=8",
+            ],
         ),
         (
             "native_gemv_id_multi",
@@ -2074,6 +2755,11 @@ fn main() {
         ("moe_accumulate", "moe_accumulate", &[]),
         ("moe_accumulate_scaled", "moe_accumulate_scaled", &[]),
         ("moe_accumulate_shared", "moe_accumulate_shared", &[]),
+        (
+            "moe_accumulate_shared",
+            "moe_accumulate_shared_cpu",
+            &["-DCPU_MISS_RESULT"],
+        ),
         ("native_mmv_id_q4k", "native_mmv_id_q4k", &[]),
         // Int8 dp4a decode GEMV (m=1, NUM_ROWS=2): one .spv per (format, residual).
         ("native_mmv", "native_mmv_q4k", &["-DFMT_Q4K"]),
@@ -2708,6 +3394,41 @@ fn main() {
         ("native_gemm_mmq_q5_1", "native_gemm_mmq_q5_1", &[]),
         ("native_gemm_mmq_q2_k", "native_gemm_mmq_q2_k", &[]),
         ("native_gemm_mmq_q3_k", "native_gemm_mmq_q3_k", &[]),
+        (
+            "native_gemm_mmq_q3_k",
+            "native_gemm_mmq_q3_k_packed_xp32",
+            &["-DEXPERT_GRID", "-DBM_TILE=32u", "-DPACKED_DECODE"],
+        ),
+        (
+            "native_gemm_mmq_q3_k",
+            "native_gemm_mmq_q3_k_packed_xpg32",
+            &[
+                "-DEXPERT_GRID",
+                "-DPAGED",
+                "-DBM_TILE=32u",
+                "-DPACKED_DECODE",
+            ],
+        ),
+        (
+            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6k_packed_xpg32",
+            &[
+                "-DEXPERT_GRID",
+                "-DPAGED",
+                "-DBM_TILE=32u",
+                "-DPACKED_DECODE",
+            ],
+        ),
+        (
+            "native_gemm_mmq_q6k",
+            "native_gemm_mmq_q6k_packed_xp32w",
+            &[
+                "-DEXPERT_GRID",
+                "-DBM_TILE=32u",
+                "-DBN_TILE=128u",
+                "-DPACKED_DECODE",
+            ],
+        ),
         ("native_gemm_mmq_q4_0", "native_gemm_mmq_q4_0", &[]),
         ("native_gemm_mmq_q4_1", "native_gemm_mmq_q4_1", &[]),
         ("native_gemm_mmq_iq4_nl", "native_gemm_mmq_iq4_nl", &[]),
@@ -3234,6 +3955,18 @@ fn main() {
         ("moe_scatter_reduce", "moe_scatter_reduce", &[]),
         ("moe_topk", "moe_topk", &[]),
         ("moe_topk", "moe_topk_sg", &["-DSUBGROUP_REDUCE"]),
+        ("moe_topk", "moe_topk_tap", &["-DCPU_INPUT_TAP"]),
+        (
+            "moe_topk",
+            "moe_topk_sg_tap",
+            &["-DSUBGROUP_REDUCE", "-DCPU_INPUT_TAP"],
+        ),
+        ("moe_topk_sigmoid_wave32", "moe_topk_sigmoid_wave32", &[]),
+        (
+            "moe_topk_sigmoid_wave32",
+            "moe_topk_sigmoid_wave32_tap",
+            &["-DCPU_INPUT_TAP"],
+        ),
         // Embedding-row gather+dequant (Op::EmbedGather): one .spv per table format.
         ("embed_gather", "embed_gather_q8_0", &["-DFMT_Q8_0"]),
         ("embed_gather", "embed_gather_bf16", &["-DFMT_BF16"]),
@@ -3261,6 +3994,7 @@ fn main() {
         ("params_advance", "params_advance", &[]),
         // Two-stage vocab-scale stochastic sampler (Op::Sample): per-slice top-k candidates,
         // then select+softmax+nucleus+CDF over the union.
+        ("sampling_penalty", "sampling_penalty", &[]),
         ("sample_topk", "sample_topk_part", &[]),
         ("sample_topk", "sample_topk", &["-DPASS2"]),
         // Chained-decode variant: stage 2 reads `u` from a 64-slot ring keyed by the self-advancing
@@ -3365,6 +4099,11 @@ fn main() {
         ),
         (
             "native_gemm_warp",
+            "native_gemm_warp_q6k_n128_ag_bm128",
+            &["-DFMT_Q6K", "-DNARROW_N", "-DA_GLOBAL", "-DBM128"],
+        ),
+        (
+            "native_gemm_warp",
             "native_gemm_warp_q6k_sk_ag",
             &["-DFMT_Q6K", "-DNARROW_N", "-DSPLIT_K", "-DA_GLOBAL"],
         ),
@@ -3377,6 +4116,11 @@ fn main() {
             "native_gemm_warp",
             "native_gemm_warp_q8_0_n128_ag",
             &["-DFMT_Q8_0", "-DNARROW_N", "-DA_GLOBAL"],
+        ),
+        (
+            "native_gemm_warp",
+            "native_gemm_warp_q8_0_n128_ag_bm128",
+            &["-DFMT_Q8_0", "-DNARROW_N", "-DA_GLOBAL", "-DBM128"],
         ),
         (
             // Qwen3.8 recurrent projection: N=320 is divisible by 64 but not 128, so it used to
@@ -3407,6 +4151,26 @@ fn main() {
             "native_gemm_warp_bf16_n128",
             &["-DFMT_BF16", "-DNARROW_N"],
         ),
+        // A_GLOBAL twins of the bf16 warptiles. Bf16 is the Qwen3.8-Flash-Next IQ3_S mix's dense
+        // weight type (HC projections 10240x320 / 320x10240, MoE router 2560x512): without these
+        // the HC GEMMs sat on the 64x64 `native_gemm_bf16` fallback (2.6 ms per 10240x320 dispatch
+        // at m=4096, 254 ms over the model) while the f16-clamp decode is unchanged — A_GLOBAL only
+        // lifts occupancy (LDS to Bs-only, 2->3 wgs/WGP) exactly as for every quant sibling.
+        (
+            "native_gemm_warp",
+            "native_gemm_warp_bf16_ag",
+            &["-DFMT_BF16", "-DA_GLOBAL"],
+        ),
+        (
+            "native_gemm_warp",
+            "native_gemm_warp_bf16_n128_ag",
+            &["-DFMT_BF16", "-DNARROW_N", "-DA_GLOBAL"],
+        ),
+        (
+            "native_gemm_warp",
+            "native_gemm_warp_bf16_n64_ag",
+            &["-DFMT_BF16", "-DN64", "-DA_GLOBAL", "-DWG_THREADS=128"],
+        ),
         // NATIVE bf16 cooperative-matrix (WMMA) variant of the SAME production warptile above —
         // gated behind INFR_BF16_COOPMAT=1 + caps.bf16_coopmat (RDNA4 native bf16 WMMA; see
         // adapter.rs `bf16cm_ok` / native_gemm_warp.comp's BF16CM doc). -DBF16CM swaps ONLY the
@@ -3416,9 +4180,9 @@ fn main() {
         // speed while keeping bf16's full exponent range. Replaces the old standalone
         // native_gemm_bf16cm.comp measurement kernel (retired: this variant subsumes it).
         // Default-off; correctness UNVALIDATED on this box (no bf16 coopmat hardware here —
-        // compile-checked only), pending an RDNA4 run. No A_GLOBAL variant: the existing
-        // `native_gemm_warp_bf16` f16-clamp path doesn't use A_GLOBAL either (Bf16 isn't in
-        // `native_gemm_warp_ag_build_spv`'s dtype match), so there's nothing to mirror there.
+        // compile-checked only), pending an RDNA4 run. No A_GLOBAL variant of THIS one: the bf16
+        // A_GLOBAL twins above are the f16-clamp path (plain `-DFMT_BF16`), which is what the
+        // 7900 XTX actually dispatches; a BF16CM+AGLOBAL combination has no caller yet.
         (
             "native_gemm_warp",
             "native_gemm_warp_bf16cm",
@@ -3855,7 +4619,7 @@ fn main() {
         "native_mmv_mw",
         "quant_q8_row",
     ];
-    let builds: Vec<(String, String, Vec<String>)> = builds
+    let mut builds: Vec<(String, String, Vec<String>)> = builds
         .iter()
         .flat_map(|(src_stem, dst_stem, defines)| {
             let base = (
@@ -3875,6 +4639,64 @@ fn main() {
             }
         })
         .collect();
+    for (name, defines) in [
+        (
+            "gpu_owned_hit_splitk_iq2s_32",
+            vec!["-DFMT_IQ2S", "-DDOWN_IQ4NL", "-DUSE_GRID"],
+        ),
+        (
+            "gpu_owned_hit_splitk_iq3s_32",
+            vec!["-DFMT_IQ3S", "-DDOWN_IQ4NL", "-DUSE_GRID"],
+        ),
+        (
+            "gpu_owned_hit_splitk_reduce_32",
+            vec!["-DSPLITK_REDUCE", "-DTREE32_REDUCE"],
+        ),
+    ] {
+        let mut defines: Vec<String> = defines.into_iter().map(str::to_owned).collect();
+        defines.extend(["-DLOCAL_SIZE=128".to_owned(), "-DSPLIT_K=32".to_owned()]);
+        builds.push((
+            "gpu_owned_hit_ffn_splitk".to_owned(),
+            name.to_owned(),
+            defines,
+        ));
+    }
+    for format in ["q4k", "q5k", "q6k", "iq2s", "iq3s"] {
+        for local in [64, 128, 256] {
+            for nr in [1, 2, 4, 8] {
+                if local == 64 && nr > 2 {
+                    continue;
+                }
+                let mut defines = vec![
+                    format!("-DFMT_{}", format.to_ascii_uppercase()),
+                    format!("-DLOCAL={local}"),
+                    format!("-DNR={nr}"),
+                ];
+                if matches!(format, "iq2s" | "iq3s") {
+                    defines.push("-DUSE_GRID".to_owned());
+                }
+                builds.push((
+                    "owned_gu_tree64".to_owned(),
+                    format!("gpu_owned_miss_gu_tree64_{format}_{local}_nr{nr}"),
+                    defines,
+                ));
+            }
+        }
+    }
+    for (format, grid) in [("iq2s", "IQ2_GRID_BUFFER"), ("iq3s", "IQ3_GRID_BUFFER")] {
+        for nr in [1, 2] {
+            builds.push((
+                "owned_gu_tree64".to_owned(),
+                format!("gpu_owned_miss_gu_tree64_grid_buffer_{format}_64_nr{nr}"),
+                vec![
+                    format!("-DFMT_{}", format.to_ascii_uppercase()),
+                    format!("-D{grid}"),
+                    "-DLOCAL=64".to_owned(),
+                    format!("-DNR={nr}"),
+                ],
+            ));
+        }
+    }
     // STREAMED weight builds (resident-BDA): the `-DSTREAMED` build reads the weight from a
     // `bufferDeviceAddress` arena pool (native_weight_addr.glsl) instead of a bound SSBO, lifting the
     // ~4 GiB `maxStorageBufferRange` cap one SSBO binding imposes. `wants_streamed_twin` marks the
@@ -4050,6 +4872,11 @@ fn main() {
         let src = format!("shaders/{src_stem}.comp");
         let dst = format!("{out}/{dst_stem}.spv");
         println!("cargo:rerun-if-changed={src}");
+        if src_stem == "gpu_owned_prepare_fused" {
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_route.glsl");
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_two_row_route.glsl");
+            println!("cargo:rerun-if-changed=shaders/gpu_owned_topk_many_row_route.glsl");
+        }
         let mut args: Vec<String> = vec![
             "-fshader-stage=comp".into(),
             "--target-env=vulkan1.3".into(),
@@ -4058,6 +4885,26 @@ fn main() {
         ];
         for d in defines {
             args.push(d.clone());
+        }
+        if src_stem == "gpu_resident_check"
+            || src_stem == "gpu_owned_recovery_seed"
+            || src_stem == "gpu_resident_hit_check"
+            || src_stem == "gpu_resident_hit_check_pair"
+            || src_stem == "gpu_resident_copy_prepare"
+            || src_stem == "gpu_resident_copy_payload"
+            || src_stem == "gpu_owned_prepare"
+            || src_stem == "gpu_owned_prepare_fused"
+            || src_stem == "gpu_owned_prepare_fast"
+            || src_stem == "gpu_owned_prepare_slow"
+            || src_stem == "gpu_owned_prepare_reference"
+            || src_stem == "gpu_owned_publish"
+            || src_stem == "gpu_owned_copy_publish"
+            || src_stem == "gpu_owned_indirect_jobs"
+        {
+            args.push(format!(
+                "-DINFR_MAX_DECODE_ROWS={}",
+                infr_core::backend::MAX_DECODE_ROWS
+            ));
         }
         args.push(src.clone());
         args.push("-o".into());
